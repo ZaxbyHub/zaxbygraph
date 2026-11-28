@@ -7,8 +7,11 @@
   command's intended exit code and machine-output contract, including default
   JSON selection when stdout is unavailable. Help/version with stdout unavailable
   exit 0 without a traceback; help/version on a dead pipe exit quietly.
-  Non-dead-stream write/flush errors still propagate. These one-shot stream
-  replacements are scoped to the CLI; the MCP stdio server is not covered.
+  Non-dead-stream write/flush errors still propagate. Not covered: the MCP
+  stdio server, and `export-corpus` without `--out` when stdout is `None` (its
+  binary artifact needs `sys.stdout.buffer`, so it answers a `runtime` error,
+  exit 1). The stderr redirection after a broken stream is a one-shot CLI
+  behavior for the rest of the process.
 
 ## [0.6.0] - 2026-11-25
 

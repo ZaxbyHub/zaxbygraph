@@ -20,7 +20,77 @@ import runpy
 import sys
 
 mode = sys.argv.pop(1)
-if mode.startswith("stdout-") or mode.startswith("stderr-"):
+if mode == "hang":
+    import time
+
+    time.sleep(30)
+elif mode == "dup2-fails":
+    import errno
+
+    from zaxbygraph.cli import main
+    import zaxbygraph.cli as cli_mod
+
+    original_dup2 = os.dup2
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    original_dup2(write_fd, 1)
+    os.close(write_fd)
+    cli_mod.os.dup2 = lambda *args: (_ for _ in ()).throw(
+        OSError(errno.EBADF, "forced dup2 failure")
+    )
+    try:
+        code = main(sys.argv[1:])
+        outcome = f"MAIN_RETURNED:{code}"
+    except Exception as exc:
+        outcome = f"MAIN_RAISED:{type(exc).__name__}:{exc}"
+    finally:
+        cli_mod.os.dup2 = original_dup2
+        try:
+            sys.stdout.flush()
+        except OSError:
+            pass
+        try:
+            sys.stdout.detach()
+        except (AttributeError, OSError, ValueError):
+            pass
+        safe_stdout = open(os.devnull, "w", encoding="utf-8")
+        sys.stdout = safe_stdout
+        sys.__stdout__ = safe_stdout
+    print(outcome, file=sys.stderr)
+    raise SystemExit(0)
+elif mode == "repeat-silence-stdout":
+    from zaxbygraph.cli import main
+
+    os.close(1)
+    first = main(sys.argv[1:])
+    os.close(1)
+    second = main(sys.argv[1:])
+    try:
+        sys.stdout.write("after-repeat\\n")
+        sys.stdout.flush()
+        print("WRITE_OK", file=sys.stderr)
+        print(f"CODES:{first},{second}", file=sys.stderr)
+        raise SystemExit(0)
+    except Exception as exc:
+        print(f"WRITE_FAILED:{exc}", file=sys.stderr)
+        raise SystemExit(7)
+elif mode == "repeat-silence-stderr":
+    from zaxbygraph.cli import main
+
+    os.close(2)
+    first = main(sys.argv[1:])
+    os.close(2)
+    second = main(sys.argv[1:])
+    print(f"CODES:{first},{second}", file=sys.stdout)
+    try:
+        sys.stderr.write("after-repeat\\n")
+        sys.stderr.flush()
+        print("WRITE_OK", file=sys.stdout)
+        raise SystemExit(0)
+    except Exception as exc:
+        print(f"WRITE_FAILED:{exc}", file=sys.stdout)
+        raise SystemExit(7)
+elif mode.startswith("stdout-") or mode.startswith("stderr-"):
     import errno
 
     class ConfigurableWriter:
@@ -108,7 +178,9 @@ class StreamBoundaryFileDescriptorTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def run_cli(self, mode: str, *args: str) -> subprocess.CompletedProcess[str]:
+    def run_cli(
+        self, mode: str, *args: str, timeout: float = 120
+    ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONPATH"] = os.pathsep.join(
@@ -123,6 +195,7 @@ class StreamBoundaryFileDescriptorTests(unittest.TestCase):
             errors="replace",
             capture_output=True,
             check=False,
+            timeout=timeout,
         )
 
     def missing_corpus_args(self, *, include_format: bool = True) -> tuple[str, ...]:
@@ -237,6 +310,40 @@ class StreamBoundaryFileDescriptorTests(unittest.TestCase):
         self.assertNotIn("WRITE_FAILED", result.stderr)
         self.assertIn("WRITE_OK", result.stderr)
         self.assert_no_shutdown_noise(result)
+
+    def test_stdout_survives_two_silencing_calls_when_fd_reopens_as_devnull(self) -> None:
+        result = self.run_cli(
+            "repeat-silence-stdout", "where", "--repo", "acme/widgets",
+            "--format", "json",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CODES:0,0", result.stderr)
+        self.assertNotIn("WRITE_FAILED", result.stderr)
+        self.assertIn("WRITE_OK", result.stderr)
+        self.assert_no_shutdown_noise(result)
+
+    def test_stderr_survives_two_silencing_calls_when_fd_reopens_as_devnull(self) -> None:
+        result = self.run_cli(
+            "repeat-silence-stderr", *self.missing_corpus_args()
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CODES:3,3", result.stdout)
+        self.assertNotIn("WRITE_FAILED", result.stdout)
+        self.assertIn("WRITE_OK", result.stdout)
+        self.assertNotIn("Exception ignored", result.stderr)
+
+    def test_dup2_failure_keeps_command_exit_code(self) -> None:
+        result = self.run_cli("dup2-fails", *self.missing_corpus_args())
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("MAIN_RETURNED:3", result.stderr)
+        self.assertNotIn("MAIN_RAISED", result.stderr)
+
+    def test_subprocess_launcher_timeout_is_enforced(self) -> None:
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.run_cli("hang", timeout=2)
 
     def test_none_stdout_help_and_version_exit_quietly(self) -> None:
         for args in (("--help",), ("--version",)):

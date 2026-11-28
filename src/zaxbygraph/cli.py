@@ -4523,27 +4523,14 @@ def _silence_broken_stream(name: str) -> None:
         devnull = os.open(os.devnull, os.O_WRONLY)
     except OSError:
         return
-    if devnull != fd:
-        try:
-            os.dup2(devnull, fd)
-        finally:
-            os.close(devnull)
+    if devnull == fd:
         return
     try:
-        replacement = os.fdopen(
-            devnull,
-            "w",
-            encoding=getattr(stream, "encoding", None) or "utf-8",
-            errors=getattr(stream, "errors", None) or "replace",
-        )
+        os.dup2(devnull, fd)
     except (OSError, ValueError):
-        os.close(devnull)
-        return
-    setattr(sys, name, replacement)
-    try:
-        stream.detach().close()
-    except (AttributeError, BrokenPipeError, OSError, ValueError):
         pass
+    finally:
+        os.close(devnull)
 
 
 def _silence_broken_stderr() -> None:
