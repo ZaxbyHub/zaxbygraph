@@ -2900,9 +2900,11 @@ _TOOL_SHAPES: dict[str, dict] = {
         "description": "Active and stale work-claim comments over the repo's"
         " open issues, newest first, with parsed evidence (token, author,"
         " association, age, named issues) and the matched text wrapped as"
-        " untrusted_text. Derived from stored comments by default (ages from"
-        " the store's last sync time); live=true reads the repo-wide"
-        " comments feed from GitHub with wall-clock ages.",
+        " untrusted_text. Derived from stored comments by default (ages use"
+        " the last incremental listing stamp, or the latest completed full"
+        " sync's stamp when no incremental stamp exists; later-dated claims"
+        " use their issue's latest observation proof); live=true reads the"
+        " repo-wide comments feed from GitHub with wall-clock ages.",
         # FB-024: `claims`/`stale_claims` are CONDITIONAL, not
         # always-present. A live read that FAILED must not fabricate an empty
         # listing out of a read that never happened (the rule
@@ -3291,7 +3293,7 @@ _TOOLS: list[dict] = [
     },
     {
         "name": "claims",
-        "description": "Active and stale work-claim comments with parsed evidence (the CLI claims command; derived from stored comments by default, live=true reads GitHub with wall-clock ages)",
+        "description": "Active and stale work-claim comments with parsed evidence (the CLI claims command; derived ages use the last incremental listing stamp, or the latest completed full sync's stamp when no incremental stamp exists; later-dated claims use their issue's latest observation proof; live=true reads GitHub with wall-clock ages)",
         "inputSchema": _schema(
             {
                 "live": {

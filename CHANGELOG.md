@@ -1,7 +1,33 @@
 # Changelog
 
-## Unreleased
+## [0.6.1] - 2026-11-28
 
+Claim observation ages and CLI stream boundaries on schema v12
+(CURRENT_USER_VERSION 12; no schema change, and the 20-tool MCP registry
+digest is unchanged from 0.6.0).
+
+- **#100** A trusted claim ingested by a targeted refresh (`sync --numbers`)
+  is reported active with a truthful, non-negative age when the store holds
+  a proof that it observed the claim: the derived claims listing shows it
+  active, and triage, bundle, brief, and their MCP surfaces gate its issue.
+  The proof is the newest
+  successful fetch of its issue, selected in ingestion order (never by the
+  greatest timestamp), or that issue's stored update time when it is later
+  and at or after the claim. The stored update time counts only beside a
+  readable logged fetch: it proves the claim existed by then, not when the
+  store observed it. A claim dated after the listing stamp that has no such
+  proof remains inactive and gates nothing; a claim dated at or before the
+  stamp keeps the stamp as its anchor, as before. A caller-supplied as-of
+  view remains strict. A storage fault while reading the proof (for example
+  a missing `fetch_log` table or a locked store) is reported as an
+  unreadable store, never read as no proof. (Acceptance criteria AC1, AC2,
+  AC5 and AC8 of the issue.)
+- **Clock skew, stated because it is visible.** Beside a logged fetch the
+  reported age is exact when the local clock is synchronized with GitHub. On
+  a clock that runs behind the age is understated by at most the clock's lag,
+  so a claim that is truly past the window can read active for up to that
+  lag; on a clock that runs ahead, ages are overstated and expiry can come
+  early.
 - **CLI stream boundaries:** A stdout or stderr descriptor closed after process
   start, or a standard stream that is `None` at CLI start, now preserves the
   command's intended exit code and machine-output contract, including default
