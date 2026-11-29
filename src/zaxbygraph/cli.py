@@ -90,11 +90,22 @@ def _force_utf8_streams() -> None:
             pass
 
 
+def _stdout_is_tty() -> bool:
+    """A missing or unusable stdout is non-interactive."""
+    stream = sys.stdout
+    if stream is None:
+        return False
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def _format_of(args: argparse.Namespace) -> str:
     fmt = getattr(args, "format", None)
     if fmt in ("json", "compact", "jsonl", "text"):
         return fmt
-    return "text" if sys.stdout.isatty() else "json"
+    return "text" if _stdout_is_tty() else "json"
 
 
 def _fields_of(args: argparse.Namespace) -> list[str]:
@@ -399,14 +410,15 @@ def _write_stdout(text: str) -> None:
     no-op), and the caller returns normally so the command keeps its OWN
     exit code instead of a flattened 0."""
     global _STDOUT_DEAD
-    if _STDOUT_DEAD:
+    if _STDOUT_DEAD or sys.stdout is None:
+        _STDOUT_DEAD = True
         return
     try:
         sys.stdout.write(text)
     except BrokenPipeError:
         _STDOUT_DEAD = True
     except OSError as exc:
-        if exc.errno in (errno.EINVAL, errno.EPIPE):
+        if exc.errno in (errno.EINVAL, errno.EPIPE, errno.EBADF):
             _STDOUT_DEAD = True
             return
         raise
@@ -420,17 +432,20 @@ def _render_json(env: dict, indent: int | None) -> None:
 def _echo_stderr(text: str) -> None:
     """One best-effort stderr write (review F1, issues #92/#93 AC1): the
     human echo must never decide the process outcome. A dead stderr pipe
-    — BrokenPipeError, or the same Windows OSError(EINVAL)/POSIX EPIPE
-    shape _write_stdout translates — is absorbed HERE so the command still
-    renders its envelope on a live stdout and returns its OWN exit code
-    instead of feeding the dispatch-level dead-pipe arm a bare 0."""
+    — BrokenPipeError, or Windows OSError(EINVAL)/POSIX EPIPE/closed-fd
+    EBADF — is absorbed HERE so the command still renders its envelope on a
+    live stdout and returns its OWN exit code instead of feeding the
+    dispatch-level dead-pipe arm a bare 0."""
+    if sys.stderr is None:
+        return
     try:
         print(text, file=sys.stderr)
     except BrokenPipeError:
-        pass
+        _silence_broken_stderr()
     except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EPIPE):
+        if exc.errno not in (errno.EINVAL, errno.EPIPE, errno.EBADF):
             raise
+        _silence_broken_stderr()
 
 
 def emit_result(
@@ -2360,15 +2375,14 @@ def _claims_query(
 ) -> dict:
     """The derived `claims` listing: stored comments of the repo's open
     issues, classified under the [claims] values in effect. Ages use the last
-    incremental listing stamp (the latest completed full sync's when no
-    incremental sync has run) or, for a claim dated after it, the newest
-    successful issue fetch or its stored update time when later and at/after
-    the claim. Fetch
-    recency is ingestion order, never timestamp order; the update time counts
-    only beside a readable logged fetch, since it proves existence but not
-    when the store observed it. Without that fetch there is no proof, and a
-    request-gap comment on a lagging clock can stay inactive until a later
-    fetch or listing. Never the wall clock."""
+    incremental listing stamp (the latest completed full sync's stamp when
+    the store has no incremental listing stamp) or, for a claim dated after it,
+    the newest successful issue fetch or its stored update time when later and
+    at/after the claim. Fetch recency is ingestion order, never timestamp
+    order; the update time counts only beside a readable logged fetch, since it
+    proves existence but not when the store observed it. Without that fetch
+    there is no proof, and a request-gap comment on a lagging clock can stay
+    inactive until a later fetch or listing. Never the wall clock."""
     store_cfg, cwd_cfg, explicit = _resolve_weight_config(db_path, config)
     cfg = claims_mod.load_claims_config(store_cfg, cwd_cfg, explicit)
     return claims_mod.claims_listing(conn, repo, cfg)
@@ -4485,7 +4499,7 @@ def _usage_envelope_exit(
         elif name == "--repo" and (sep or i + 1 < len(argv)):
             repo = value if sep else (argv[i + 1] if i + 1 < len(argv) else None)
     if fmt is None:
-        fmt = "json" if not sys.stdout.isatty() else "text"
+        fmt = "json" if not _stdout_is_tty() else "text"
     error = {"code": "bad_request", "message": exc.message}
     if exc.hint:
         error["hint"] = exc.hint
@@ -4499,35 +4513,53 @@ def _usage_envelope_exit(
     return 2
 
 
-def _silence_broken_stdout() -> int:
-    """Give the dying process a valid stdout: point fd 1 at os.devnull so the
-    interpreter's own shutdown flush (the buffered tail of whatever was
-    already written) succeeds quietly instead of raising the unraisable
-    'Exception ignored in' noise and a nonzero shutdown exit (issue #71,
-    check C24). Narrowly scoped: only reached from a broken-stdout shape."""
+def _silence_broken_stream(name: str) -> None:
+    """Give a broken standard stream a valid destination for shutdown."""
+    stream = getattr(sys, name)
+    if stream is None:
+        return
     try:
-        sys.stdout.flush()
-    except (BrokenPipeError, OSError):
+        stream.flush()
+    except (AttributeError, BrokenPipeError, OSError):
         pass
     try:
-        fd = sys.stdout.fileno()
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return
+    try:
         devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, fd)
-        finally:
-            os.close(devnull)
-    except (BrokenPipeError, OSError, ValueError):
+    except OSError:
+        return
+    if devnull == fd:
+        return
+    try:
+        os.dup2(devnull, fd)
+    except (OSError, ValueError):
         pass
+    finally:
+        os.close(devnull)
+
+
+def _silence_broken_stderr() -> None:
+    """Give the dying process a valid stderr so its shutdown flush is quiet."""
+    _silence_broken_stream("stderr")
+
+
+def _silence_broken_stdout() -> int:
+    """Give the dying process a valid stdout so interpreter shutdown does not
+    raise unraisable 'Exception ignored in' noise (issue #71, check C24).
+    Narrowly scoped: only reached from a broken-stdout shape."""
+    _silence_broken_stream("stdout")
     return 0
 
 
 def _is_broken_stdout_flush(exc: OSError) -> bool:
     """Windows reports the dead pipe at flush time as a plain OSError with
-    errno EINVAL (22), not BrokenPipeError; POSIX raises EPIPE. Only a
-    failure flushing sys.stdout is this shape — the guard that consults this
-    predicate wraps the stdout flush alone, never the dispatch, so unrelated
-    storage/runtime OSErrors keep propagating."""
-    return exc.errno in (errno.EINVAL, errno.EPIPE)
+    errno EINVAL (22), not BrokenPipeError; POSIX raises EPIPE. A closed
+    descriptor raises EBADF. Only a failure flushing sys.stdout is this shape
+    — the guard that consults this predicate wraps the stdout flush alone,
+    never the dispatch, so unrelated storage/runtime OSErrors keep propagating."""
+    return exc.errno in (errno.EINVAL, errno.EPIPE, errno.EBADF)
 
 
 def _runtime_catchall(args: argparse.Namespace, exc: Exception) -> int:
@@ -4578,10 +4610,12 @@ def _quiet_flush_exit(code: int) -> int:
     OSError ('Exception ignored ... [Errno 22]') and the process exited
     120 instead of the arm's code. Here the dead flush is silenced
     (devnull on fd 1) and the arm's OWN code returns."""
+    if sys.stdout is None:
+        return code
     try:
         sys.stdout.flush()
-    except (BrokenPipeError, OSError) as exc:
-        if isinstance(exc, BrokenPipeError) or _is_broken_stdout_flush(exc):
+    except (AttributeError, BrokenPipeError, OSError) as exc:
+        if isinstance(exc, (AttributeError, BrokenPipeError)) or _is_broken_stdout_flush(exc):
             _silence_broken_stdout()
             return code
         raise
@@ -4598,6 +4632,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code == 0:
+            _quiet_flush_exit(0)
+        raise
     except UsageError as exc:
         # A failed parse answers the structured envelope under a machine
         # format (issue #72 AC12); text mode on a TTY keeps the human line.
@@ -4645,15 +4683,17 @@ def main(argv: list[str] | None = None) -> int:
             # cannot turn the coded runtime exit 1 into the interpreter's
             # unraisable-flush 120.
             return _quiet_flush_exit(_runtime_catchall(args, exc))
+        if sys.stdout is None:
+            return code
         try:
             sys.stdout.flush()
-        except (BrokenPipeError, OSError) as exc:
+        except (AttributeError, BrokenPipeError, OSError) as exc:
             # The shutdown-time shape: the output sat buffered past dispatch
             # and the interpreter's exit flush hit the dead pipe (Windows
             # EINVAL). The dispatched command's OWN code survives the dead
             # flush (issues #92/#93 AC1): a failure keeps 1/2/3/4/5/6, a
             # success 0.
-            if isinstance(exc, BrokenPipeError) or _is_broken_stdout_flush(exc):
+            if isinstance(exc, (AttributeError, BrokenPipeError)) or _is_broken_stdout_flush(exc):
                 _silence_broken_stdout()
                 return code
             raise

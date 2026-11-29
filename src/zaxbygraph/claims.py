@@ -528,14 +528,16 @@ def collect_claims(
     selection.
 
     Derived ages use the store's last incremental listing sync time (the
-    latest completed full sync's when no incremental sync has run), or for a
+    latest completed full sync's stamp when the store has no incremental
+    listing stamp), or for a
     claim dated after that anchor, the newest successful fetch of its issue
     or that issue's stored update time when later and at/after the claim.
     "Newest" means newest row in fetch-log ingestion order, never the
     greatest timestamp. The update time is admitted only beside a readable
     logged fetch: it proves the claim existed by then but does not say when
     the store observed it. Without a readable logged fetch there is no
-    proof, and the stamp remains the anchor.
+    proof, and the stamp remains the anchor. A storage fault in either proof
+    query propagates and is reported as an unreadable store, never as no proof.
     This is never the wall clock. A lagging clock can leave a request-gap
     comment without a qualifying proof until a later fetch or listing supplies
     one. Beside a logged fetch, age is exact on a synchronized clock or
@@ -660,39 +662,32 @@ def _issue_proofs(
     clock steps backwards. The issue's ``updated_at`` is considered only
     beside a readable logged fetch: a comment bumps that GitHub timestamp, so
     it proves the claim existed by then, but does not say when the store
-    observed it. Without the fetch row there is no observation proof.
+    observed it. No eligible fetch row means there is no observation proof.
 
     Each timestamp is parsed here; the caller qualifies both independently
-    against each claim's creation time. A failed fetch query or unreadable
-    fetch timestamp means there is no proof. A failed item query only removes
-    the update-time candidate, leaving a readable fetch usable.
+    against each claim's creation time. Unreadable or empty timestamps and a
+    NULL or missing update time are not proof. A SQLite storage fault in
+    either query propagates to the caller and is never read as no proof.
     """
     if conn is None:
         return None
-    try:
-        row = conn.execute(
-            "SELECT fetched_at FROM fetch_log"
-            " WHERE repo = ? AND resource = 'item' AND resource_id = ?"
-            " AND http_status = 200 AND note IS NULL ORDER BY id DESC LIMIT 1",
-            (repo, str(number)),
-        ).fetchone()
-    except sqlite3.Error:
-        return None
+    row = conn.execute(
+        "SELECT fetched_at FROM fetch_log"
+        " WHERE repo = ? AND resource = 'item' AND resource_id = ?"
+        " AND http_status = 200 AND note IS NULL ORDER BY id DESC LIMIT 1",
+        (repo, str(number)),
+    ).fetchone()
     if row is None:
         return None
     fetched = _parse_instant(row[0])
     if fetched is None:
         return None
-    updated = None
-    try:
-        row = conn.execute(
-            "SELECT updated_at FROM items"
-            " WHERE repo = ? AND number = ? AND kind = 'issue'",
-            (repo, number),
-        ).fetchone()
-        updated = _parse_instant(row[0]) if row is not None else None
-    except sqlite3.Error:
-        pass
+    row = conn.execute(
+        "SELECT updated_at FROM items"
+        " WHERE repo = ? AND number = ? AND kind = 'issue'",
+        (repo, number),
+    ).fetchone()
+    updated = _parse_instant(row[0]) if row is not None else None
     return fetched, updated
 
 

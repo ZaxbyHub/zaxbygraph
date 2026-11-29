@@ -2,25 +2,42 @@
 
 ## [0.6.1] - 2026-11-28
 
-Claim observation ages on schema v12 (CURRENT_USER_VERSION 12; no schema
-change, and the 20-tool MCP registry digest is unchanged from 0.6.0).
+Claim observation ages and CLI stream boundaries on schema v12
+(CURRENT_USER_VERSION 12; no schema change, and the 20-tool MCP registry
+digest is unchanged from 0.6.0).
 
 - **#100** A trusted claim ingested by a targeted refresh (`sync --numbers`)
-  is reported active with a truthful, non-negative age and gates its issue
-  across the derived claims listing, triage, bundle, brief, and MCP surfaces
-  when the store holds a proof that it observed the claim: the newest
-  successful fetch of its issue, selected in ingestion order, or that issue's
-  stored update time when it is later and at or after the claim. The stored
-  update time counts only beside a readable logged fetch: it proves the claim
-  existed by then, not when the store observed it. A claim without such proof
-  remains inactive and gates nothing, and a caller-supplied as-of view remains
-  strict. (Acceptance criteria AC1, AC2, AC5 and AC8 of the issue.)
+  is reported active with a truthful, non-negative age when the store holds
+  a proof that it observed the claim: the derived claims listing shows it
+  active, and triage, bundle, brief, and their MCP surfaces gate its issue.
+  The proof is the newest
+  successful fetch of its issue, selected in ingestion order (never by the
+  greatest timestamp), or that issue's stored update time when it is later
+  and at or after the claim. The stored update time counts only beside a
+  readable logged fetch: it proves the claim existed by then, not when the
+  store observed it. A claim dated after the listing stamp that has no such
+  proof remains inactive and gates nothing; a claim dated at or before the
+  stamp keeps the stamp as its anchor, as before. A caller-supplied as-of
+  view remains strict. A storage fault while reading the proof (for example
+  a missing `fetch_log` table or a locked store) is reported as an
+  unreadable store, never read as no proof. (Acceptance criteria AC1, AC2,
+  AC5 and AC8 of the issue.)
 - **Clock skew, stated because it is visible.** Beside a logged fetch the
   reported age is exact when the local clock is synchronized with GitHub. On
   a clock that runs behind the age is understated by at most the clock's lag,
   so a claim that is truly past the window can read active for up to that
   lag; on a clock that runs ahead, ages are overstated and expiry can come
   early.
+- **CLI stream boundaries:** A stdout or stderr descriptor closed after process
+  start, or a standard stream that is `None` at CLI start, now preserves the
+  command's intended exit code and machine-output contract, including default
+  JSON selection when stdout is unavailable. Help/version with stdout unavailable
+  exit 0 without a traceback; help/version on a dead pipe exit quietly.
+  Non-dead-stream write/flush errors still propagate. Not covered: the MCP
+  stdio server, and `export-corpus` without `--out` when stdout is `None` (its
+  binary artifact needs `sys.stdout.buffer`, so it answers a `runtime` error,
+  exit 1). The stderr redirection after a broken stream is a one-shot CLI
+  behavior for the rest of the process.
 
 ## [0.6.0] - 2026-11-25
 

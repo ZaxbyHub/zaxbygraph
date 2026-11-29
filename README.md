@@ -509,10 +509,10 @@ every open PR whose closing references name one of the given issues
 first, untrusted claims included with `trusted: false` (they never gate) —
 derived from stored comments (`derived: true`). Derived ages are measured from
 the store's last incremental listing sync time (or the latest completed full
-sync's when no incremental sync has run) or, for a claim dated after that
-anchor, from the store's latest proof that it observed that claim: the newest
-successful fetch of its
-issue, or its issue's stored update time when that is later and at or after the
+sync's when the store has no incremental listing stamp) or, for a claim dated
+after that anchor, from the store's latest proof that it observed that claim: the newest
+successful fetch of its issue in ingestion order (never the greatest timestamp),
+or its issue's stored update time when that is later and at or after the
 claim. Never the wall clock. An issue with no logged fetch whose time is readable
 gives no proof: such a claim stays inactive until that issue is fetched again or
 the listing stamp passes it. On a lagging clock, a comment landing between the

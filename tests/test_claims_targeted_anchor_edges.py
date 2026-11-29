@@ -26,6 +26,7 @@ from zaxbygraph.claims import (
     collect_claims,
     load_claims_config,
 )
+from zaxbygraph.mcp_server import _TOOL_SHAPES, _TOOLS
 from zaxbygraph.store import mark_sync_finished
 from zaxbygraph.sync import sync_repo
 
@@ -158,6 +159,24 @@ class CandidateHScenarioTests(_TargetedRefreshBase):
 class TwoAnchorBoundaryTests(_TargetedRefreshBase):
     CLAIM_AT = ts(600)
     ISSUE_UPDATED_AT = ts(610)
+
+    def test_claim_created_at_listing_stamp_keeps_zero_age_and_gates(self) -> None:
+        self._build_store(
+            claim_at=T0,
+            issue_updated_at=ts(73 * HOUR),
+            refresh_finish=ts(73 * HOUR),
+        )
+        self._assert_claim_stored_and_trusted()
+        self.assertEqual(self.listing_stamp, T0)
+        fetch = self.conn.execute(OBSERVATION_SQL, (REPO, str(CLAIMED))).fetchone()
+        self.assertEqual(fetch[0], ts(73 * HOUR))
+        entry = self._claim_entry(self._claims_listing(), tag="STAMP-EQUALITY")
+
+        self.assertEqual(entry.get("created_at"), self.listing_stamp)
+        self.assertEqual(entry.get("age_hours"), 0.0)
+        self.assertIs(entry.get("active"), True)
+        gated = (self._triage_payload().get("gated") or {}).get("by_gate") or {}
+        self.assertIn(CLAIMED, gated.get("claimed") or [])
 
     def test_claim_after_older_fetch_but_not_after_stamp_follows_the_stamp(self) -> None:
         src = _NumberedSource()
@@ -417,13 +436,6 @@ class ReAnchorPreservationTests(_TargetedRefreshBase):
         self.conn.commit()
         self.assertGreater(self._eligible_fetch_rows(), 0, "AC-PRE: the row is still eligible")
         self._assert_stamp_governed(self._entry(self._listing()["claims"], "BAD-TIME"), "BAD-TIME")
-
-    def test_missing_fetch_table_fails_closed(self) -> None:
-        """Kills: a lookup that lets the failed query raise."""
-        self._unproven()
-        self.conn.execute("DROP TABLE fetch_log")
-        self.conn.commit()
-        self._assert_stamp_governed(self._entry(self._listing()["claims"], "NO-TABLE"), "NO-TABLE")
 
     def test_foreign_marked_and_failed_rows_supply_no_anchor(self) -> None:
         """Kills: dropping the repo, the resource, the issue, the status or
@@ -735,14 +747,6 @@ class HistoryLossStaysInactiveTests(_HistoryLossBase):
         self.conn.commit()
         self._assert_inactive("EMPTY", STAMP_AGE)
 
-    def test_missing_fetch_table_stays_inactive(self) -> None:
-        """Kills: a lookup that lets the failed query raise, or that reads updated_at anyway."""
-        self._proven(claim_at=ts(600), issue_updated_at=ts(610), refresh_finish=ts(300))
-        self._premises("NO-TABLE")
-        self.conn.execute("DROP TABLE fetch_log")
-        self.conn.commit()
-        self._assert_inactive("NO-TABLE", STAMP_AGE)
-
 
 class ClockAndExpiryTests(_TargetedRefreshBase):
     CLAIM_AT = ts(10)
@@ -797,7 +801,7 @@ class ClockAndExpiryTests(_TargetedRefreshBase):
         self._assert_age("LAG-EXPIRED", 72.5)
         self.assertIs(self._gated(), False, "LAG-EXPIRED: an expired claim gates nothing")
 
-    def test_the_critics_executed_case_a_clock_111_hours_behind(self) -> None:
+    def test_claim_age_uses_fetch_290_seconds_after_claim(self) -> None:
         self._state(ts(300))
         stored_updated = self.conn.execute(
             "SELECT updated_at FROM items WHERE repo = ? AND number = ?", (REPO, CLAIMED)
@@ -1056,6 +1060,20 @@ class TargetedRefreshSurfaceTests(_TargetedRefreshBase):
         self.assertIn("claimed", features.get("gates") or [],
                       "SURFACE-MCP-BRIEF: brief reports claimed gate")
         session.stop()
+
+
+class McpClaimsDescriptionTests(unittest.TestCase):
+    def test_claims_descriptions_name_the_anchor_and_full_sync_fallback(self) -> None:
+        shape_description = _TOOL_SHAPES["claims"]["description"]
+        listed_description = next(
+            tool["description"] for tool in _TOOLS if tool["name"] == "claims"
+        )
+
+        self.assertTrue(listed_description.strip(), "tools/list claims description is non-empty")
+        for description in (shape_description, listed_description):
+            self.assertIn("incremental listing stamp", description.lower())
+            self.assertIn("full sync", description.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
