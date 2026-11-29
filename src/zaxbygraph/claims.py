@@ -441,21 +441,24 @@ def _now() -> datetime:
 
 
 def _sync_stamp(conn: sqlite3.Connection | None, repo: str) -> str | None:
-    """The store's latest sync stamp for ``repo`` (the derived tier's asof
-    anchor -- never the wall clock)."""
+    """The later listing stamp for ``repo`` (never the wall clock).
+
+    Ages use the later of the last incremental listing stamp and the last
+    completed full sync's stamp. With no stamp, a claim is dated by its
+    logged-fetch proof. A storage fault in the stamp or open-numbers read
+    propagates as an unreadable store.
+    """
     if conn is None:
         return None
-    try:
-        row = conn.execute(
-            "SELECT last_incr_sync_at, last_full_sync_at FROM sync_state"
-            " WHERE repo = ?",
-            (repo,),
-        ).fetchone()
-    except sqlite3.Error:
-        return None
+    row = conn.execute(
+        "SELECT last_incr_sync_at, last_full_sync_at FROM sync_state"
+        " WHERE repo = ?",
+        (repo,),
+    ).fetchone()
     if row is None:
         return None
-    return row[0] or row[1]
+    stamps = [stamp for stamp in (row[0], row[1]) if stamp is not None]
+    return max(stamps) if stamps else None
 
 
 # ---------------------------------------------------------------------------
@@ -527,18 +530,20 @@ def collect_claims(
     flags); they simply gate nothing. Open-ness is the caller's row
     selection.
 
-    Derived ages use the store's last incremental listing sync time (the
-    latest completed full sync's stamp when the store has no incremental
-    listing stamp), or for a
-    claim dated after that anchor, the newest successful fetch of its issue
-    or that issue's stored update time when later and at/after the claim.
+    Derived ages use the later of the store's last incremental listing stamp
+    and its last completed full sync's stamp. With no stamp, a claim is dated
+    by the newest successful fetch of its issue or that issue's stored update
+    time when later and at/after the claim. For a claim dated after a listing
+    stamp, the same proof-based re-anchor applies.
     "Newest" means newest row in fetch-log ingestion order, never the
     greatest timestamp. The update time is admitted only beside a readable
     logged fetch: it proves the claim existed by then but does not say when
     the store observed it. Without a readable logged fetch there is no
     proof, and the stamp remains the anchor. A storage fault in either proof
     query propagates and is reported as an unreadable store, never as no proof.
-    This is never the wall clock. A lagging clock can leave a request-gap
+    A storage fault in the listing-stamp or open-numbers read also propagates
+    as an unreadable store. This is never the wall clock. A lagging clock can
+    leave a request-gap
     comment without a qualifying proof until a later fetch or listing supplies
     one. Beside a logged fetch, age is exact on a synchronized clock or
     understated by at most the lag when the clock is behind; expiry can then
@@ -619,9 +624,11 @@ def collect_claims(
             if (
                 reanchor_newer_rows
                 and conn is not None
-                and asof_dt is not None
                 and created is not None
-                and created > asof_dt
+                and (
+                    asof is None
+                    or (asof_dt is not None and created > asof_dt)
+                )
             ):
                 if number not in proofs_by_issue:
                     proofs_by_issue[number] = _issue_proofs(conn, repo, number)
@@ -734,7 +741,10 @@ def claims_gate_by_number(
     """The ``claimed`` gate map, DERIVED from the canonical claim list:
     for every gated issue number, the evidence of the EARLIEST active
     trusted claim covering it (a claim posted on the issue's own thread,
-    or one naming it in its ``issues=``/prose references)."""
+    or one naming it in its ``issues=``/prose references). Ages use the later
+    listing stamp; with no stamp a claim is dated by its logged-fetch proof.
+    Storage faults in the stamp or open-numbers read propagate as an
+    unreadable store."""
     if cfg is None:
         cfg = load_claims_config()
     derived_default = asof is None
@@ -746,18 +756,14 @@ def claims_gate_by_number(
     full = collect_claims(
         conn, repo, rows, cfg, asof, reanchor_newer_rows=derived_default
     )
-    open_numbers: set[int] = set()
-    try:
-        open_numbers = {
-            int(r[0])
-            for r in conn.execute(
-                "SELECT number FROM items WHERE repo = ? AND kind = 'issue'"
-                " AND state = 'open'",
-                (repo,),
-            )
-        }
-    except sqlite3.Error:
-        pass
+    open_numbers = {
+        int(r[0])
+        for r in conn.execute(
+            "SELECT number FROM items WHERE repo = ? AND kind = 'issue'"
+            " AND state = 'open'",
+            (repo,),
+        )
+    }
     gate: dict[int, dict] = {}
     for claim in full:  # ascending (created_at, github_id)
         if not claim.get("active") or not claim.get("trusted"):

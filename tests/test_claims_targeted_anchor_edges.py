@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import unittest
+from datetime import datetime
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
@@ -473,17 +474,39 @@ class ReAnchorPreservationTests(_TargetedRefreshBase):
         )
         self._assert_stamp_governed(self._entry(self._listing()["claims"], "FOREIGN"), "FOREIGN")
 
-    # -- no anchor: there is no age -------------------------------------------
+    # -- no listing stamp: a logged proof dates the claim ----------------------
 
-    def test_missing_stamp_row_has_no_anchor(self) -> None:
-        """Kills: a missing stamp replaced by the wall clock."""
+    def _assert_proof_anchored(self, tag: str) -> None:
+        self.assertGreater(self._eligible_fetch_rows(), 0, f"{tag}: an eligible fetch proves observation")
+        fetched_at = self.conn.execute(
+            OBSERVATION_SQL, (REPO, str(CLAIMED))
+        ).fetchone()[0]
+        created_at = self._stored_claim_rows()[0]["created_at"]
+        expected_age = round(
+            (datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+             - datetime.fromisoformat(created_at.replace("Z", "+00:00"))).total_seconds()
+            / HOUR,
+            4,
+        )
+        entry = self._entry(self._listing()["claims"], tag)
+        self.assertIs(
+            entry.get("active"), True,
+            f"{tag}: the logged-fetch proof anchors the claim; entry={entry}",
+        )
+        self.assertAlmostEqual(
+            entry.get("age_hours"), expected_age, places=4,
+            msg=f"{tag}: age must use the stored proof, not the wall clock; entry={entry}",
+        )
+
+    def test_missing_stamp_row_anchors_on_the_proof(self) -> None:
+        """Kills: a wall-clock substitute, or ignoring the proof when no row exists."""
         self._proven()
         self.conn.execute("DELETE FROM sync_state WHERE repo = ?", (REPO,))
         self.conn.commit()
-        self._assert_no_age(self._entry(self._listing()["claims"], "NO-STAMP"), "NO-STAMP")
+        self._assert_proof_anchored("NO-STAMP")
 
-    def test_null_stamps_have_no_anchor(self) -> None:
-        """Kills: null stamps replaced by the wall clock."""
+    def test_null_stamps_anchor_on_the_proof(self) -> None:
+        """Kills: a wall-clock substitute, or ignoring the proof when both stamps are NULL."""
         self._proven()
         self.conn.execute(
             "UPDATE sync_state SET last_incr_sync_at = NULL, last_full_sync_at = NULL"
@@ -491,7 +514,7 @@ class ReAnchorPreservationTests(_TargetedRefreshBase):
             (REPO,),
         )
         self.conn.commit()
-        self._assert_no_age(self._entry(self._listing()["claims"], "NULL-STAMP"), "NULL-STAMP")
+        self._assert_proof_anchored("NULL-STAMP")
 
     def test_malformed_stamp_has_no_anchor(self) -> None:
         """Kills: an unparseable stamp replaced by the wall clock."""
