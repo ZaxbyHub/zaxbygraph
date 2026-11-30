@@ -1028,7 +1028,7 @@ zaxbygraph mcp [--stale-seconds N]
   threshold (`--stale-seconds`, default 900, env
   `ZAXBYGRAPH_MCP_STALE_SECONDS`), the answer still comes from current data
   and one background incremental sync starts (guarded by the sync lock);
-  `freshness.refreshing` is `true` on the answer that started or joined a background refresh; the key is absent otherwise (it never reads `false`).
+  `freshness.refreshing` is `true` on the answer that started or joined a background refresh; the key is absent otherwise (it never reads `false`). While it is `true`, `complete: false` is expected for the ordinary refresh in progress, not evidence that the prior sync stopped early.
   An injected background failure that made no sync writes is restored to its
   pre-run snapshot. A real ordinary listing failure instead retains its
   recovery floor and error, so the store honestly becomes incomplete until a

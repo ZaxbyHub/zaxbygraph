@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.6.2 hash=4a03c857969c03c44beb47abc1653ad95bb014432d1ef1aceb00b85ce62fe6f7 -->
+<!-- zaxbygraph skill-version: 0.6.2 hash=e467a40fd19da0fc89ddbdea790900c762568d25ecf6097e040b555e268b32b9 -->
 
 # ZaxbyGraph
 
@@ -43,12 +43,14 @@ install gh, or `gh auth login`), runs the first sync through the same
 locked path as `sync`, and prints the MCP registration line
 (`claude mcp add zaxbygraph -- zaxbygraph mcp`).
 
-If a corpus exists but `complete: false` or `last_error` is non-null, the
-last sync stopped early — including an ordinary listing that has committed a
-prefix but still has an active recovery floor. Re-run the same `sync`: it
-re-drains from that run's durable start floor (which may be broader than the
-advanced per-item watermark) and do not draw conclusions from the DB until it
-finishes clean.
+For an MCP answer with `freshness.refreshing: true`, `complete: false` is
+expected while its ordinary background refresh is in progress; use
+`graph_status` to watch it rather than starting another sync. When no refresh
+is in progress, `complete: false` or a non-null `last_error` means the last
+sync stopped early — including an ordinary listing that committed a prefix but
+still has an active recovery floor. Re-run the same `sync`: it re-drains from
+that run's durable start floor (which may be broader than the advanced per-item
+watermark) and do not draw conclusions from the DB until it finishes clean.
 If a `--max-age` read fails after starting its refresh, its envelope carries
 `freshness.observation: "pre_refresh"`: interpret that freshness as the state
 seen before the failed attempt, not as proof that any partially committed
@@ -142,7 +144,9 @@ registers it.
   a structured error naming `repo`.)
 - Stale reads (default threshold 15 minutes) answer immediately and start one
   background sync; `freshness.refreshing: true` tells you new data is landing.
-  Use `graph_status` for sync progress. When a background refresh FAILS, the
+  While it is true, `freshness.complete: false` is expected for that ordinary
+  refresh in progress, not a stopped-early signal; use `graph_status` for sync
+  progress instead of starting another sync. When a background refresh FAILS, the
   wrapper isolates an injected failure that made no sync writes; a real failed
   ordinary listing instead retains its recovery floor and error, so the store
   truthfully reads incomplete until a clean ordinary sync re-drains it. In
@@ -181,8 +185,10 @@ registers it.
 | Feed a graph viewer or join to a code graph | `export-graph` |
 | Pin exactly which corpus an answer was computed from | `export-corpus` — deterministic hash-stamped JSONL snapshot (artifact bytes, not an envelope) |
 
-Start with `status`. `complete: false` or a non-null `last_error` means the
-last sync stopped early and the DB is incomplete — re-run `sync` (the
+Start with `status`. For an MCP answer with `freshness.refreshing: true`,
+`complete: false` is normal while the ordinary background refresh runs. When
+no refresh is in progress, `complete: false` or a non-null `last_error` means
+the last sync stopped early and the DB is incomplete — re-run `sync` (the
 watermark resumes it) before drawing conclusions from counts.
 
 ## Workflow recipe: triage → bundle → brief

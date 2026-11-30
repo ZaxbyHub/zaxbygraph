@@ -418,6 +418,14 @@ class _AdoptionRejected(Exception):
         self.reason = reason
 
 
+class _DestinationRejected(Exception):
+    """The live destination cannot be safely normalized for adoption."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 #: tables copied on adoption -> the autoincrement pk column to omit (None =
 #: keep every column; GitHub-assigned ids in items/releases/reviews are kept).
 #: Issue #25/#40: `revisions` adopt per item through the dedicated per-item
@@ -647,7 +655,7 @@ def _faithful_copy(path: Path, copy: Path) -> bool:
     return False
 
 
-def inspect(path: Path, repo: str) -> dict | None:
+def inspect(path: Path, repo: str, *, live: bool = False) -> dict | None:
     """Per-DB stats for one slug, read from a temp copy. None = unreadable."""
     repo_l = repo.lower()
     with tempfile.TemporaryDirectory() as td:
@@ -668,37 +676,50 @@ def inspect(path: Path, repo: str) -> dict | None:
                     return None
                 pend = _has_column(conn, "sync_state", "full_sync_pending")
                 floor = _has_column(conn, "sync_state", "listing_floor_active")
-                complete_expr = "last_full_sync_at IS NOT NULL"
-                if pend:
-                    complete_expr += " AND full_sync_pending = 0"
-                if floor:
-                    complete_expr += " AND COALESCE(listing_floor_active, 0) = 0"
-                # Deterministic winner rule (issue #52): a case-split
-                # candidate's sync_state rows are read through the same
-                # freshest-first ordering the fold's merge uses, so
-                # completeness/watermark never depend on scan order.
-                # COALESCE matches _fold_sync_state's (issues_since or "")
-                # ranking, where NULL and empty string tie.
-                state = conn.execute(
-                    "SELECT issues_since"
+                # The watermark has a deterministic freshest winner, but
+                # readiness does not: a pending run or active listing floor
+                # on *any* case spelling is an obligation that survives
+                # `_fold_sync_state`.  Selecting only the winner's flags here
+                # could rank a candidate complete and then reject its folded
+                # staged copy, without trying a valid peer.  It could also
+                # make an incomplete destination suppress the active-floor
+                # fallback.  Inspect the same aggregate readiness that the
+                # eventual fold preserves, while retaining the winner's
+                # watermark for ranking.  A staged candidate is folded before
+                # admission, so any non-empty completed-listing timestamp
+                # survives its fold.  A live destination has not been folded,
+                # however, and must have a non-empty completion timestamp on
+                # every spelling before it suppresses the recovery fallback.
+                # COALESCE matches the fold's (issues_since or "") ordering,
+                # where NULL and empty tie.
+                state_rows = conn.execute(
+                    "SELECT issues_since, last_full_sync_at"
+                    + (", full_sync_pending" if pend else "")
                     + (", listing_floor_active" if floor else "")
                     + " FROM sync_state WHERE lower(repo) = ?"
-                    " ORDER BY COALESCE(issues_since, '') DESC, rowid DESC LIMIT 1",
+                    " ORDER BY COALESCE(issues_since, '') DESC, rowid DESC",
                     (repo_l,),
-                ).fetchone()
+                ).fetchall()
+                state = state_rows[0] if state_rows else None
                 items = conn.execute(
                     "SELECT COUNT(*) AS c FROM items WHERE lower(repo) = ?", (repo_l,)
                 ).fetchone()["c"]
                 garbled = _count_garbled(conn, repo_l)
-                complete = False
-                if state is not None:
-                    row = conn.execute(
-                        f"SELECT ({complete_expr}) AS c FROM sync_state"
-                        " WHERE lower(repo) = ?"
-                        " ORDER BY COALESCE(issues_since, '') DESC, rowid DESC LIMIT 1",
-                        (repo_l,),
-                    ).fetchone()
-                    complete = bool(row["c"])
+                completed_rows = [
+                    isinstance(row["last_full_sync_at"], str)
+                    and bool(row["last_full_sync_at"])
+                    for row in state_rows
+                ]
+                has_full_sync = bool(state_rows) and (
+                    all(completed_rows) if live else any(completed_rows)
+                )
+                pending_sync = pend and any(
+                    bool(row["full_sync_pending"]) for row in state_rows
+                )
+                active_floor = floor and any(
+                    bool(row["listing_floor_active"]) for row in state_rows
+                )
+                complete = has_full_sync and not pending_sync and not active_floor
             except sqlite3.DatabaseError:
                 return None
             return {
@@ -707,9 +728,7 @@ def inspect(path: Path, repo: str) -> dict | None:
                 "garbled": int(garbled),
                 "complete": complete,
                 "issues_since": None if state is None else state["issues_since"],
-                "listing_floor_active": bool(
-                    state is not None and floor and state["listing_floor_active"]
-                ),
+                "listing_floor_active": bool(active_floor),
             }
         finally:
             conn.close()
@@ -1110,9 +1129,15 @@ def _rechecked_sync_state(
     source before this is called, but the same aggregate rule keeps the race
     check faithful for both sides.
     """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(sync_state)")}
+    if "repo" not in columns:
+        return "", False, False
     states = conn.execute(
-        "SELECT issues_since, last_full_sync_at, full_sync_pending, last_error,"
-        " listing_floor_active FROM sync_state WHERE lower(repo) = ?"
+        "SELECT issues_since, last_full_sync_at, "
+        + ("full_sync_pending" if "full_sync_pending" in columns else "0")
+        + " AS full_sync_pending, "
+        + ("listing_floor_active" if "listing_floor_active" in columns else "0")
+        + " AS listing_floor_active FROM sync_state WHERE lower(repo) = ?"
         " ORDER BY COALESCE(issues_since, '') DESC, rowid DESC",
         (repo_l,),
     ).fetchall()
@@ -1121,13 +1146,88 @@ def _rechecked_sync_state(
     freshest = states[0]["issues_since"]
     watermark = freshest if isinstance(freshest, str) else ""
     complete = all(
-        row["last_full_sync_at"] is not None
+        isinstance(row["last_full_sync_at"], str)
+        and bool(row["last_full_sync_at"])
         and row["full_sync_pending"] == 0
         and row["listing_floor_active"] == 0
         for row in states
     )
     has_active_floor = any(row["listing_floor_active"] == 1 for row in states)
     return watermark, complete, has_active_floor
+
+
+def _staged_item_count(conn: sqlite3.Connection, repo_l: str) -> int:
+    """Return the live item count for one folded repo spelling."""
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM items WHERE lower(repo) = ?", (repo_l,)
+        ).fetchone()[0]
+    )
+
+
+def _destination_admission_snapshot(
+    conn: sqlite3.Connection, repo_l: str
+) -> tuple[str, bool, int]:
+    """Capture the readiness facts that a legacy migration may rewrite."""
+    issues_since, complete, _has_active_floor = _rechecked_sync_state(conn, repo_l)
+    return issues_since, complete, _staged_item_count(conn, repo_l)
+
+
+def _validate_staged_admission(
+    src: sqlite3.Connection,
+    dst: sqlite3.Connection,
+    repo_l: str,
+    *,
+    fallback: bool,
+    validate_winner: bool,
+    destination_snapshot: tuple[str, bool, int] | None = None,
+) -> None:
+    """Revalidate a staged candidate against the destination under its lock.
+
+    The scanner's state and item count are only an initial observation.  A
+    candidate may lose either before its staged copy is admitted, and legacy
+    destinations must be refused before a schema migration folds case variants
+    into a misleadingly complete row.
+    """
+    candidate_since, candidate_complete, candidate_has_floor = _rechecked_sync_state(
+        src, repo_l
+    )
+    if destination_snapshot is None:
+        destination_snapshot = _destination_admission_snapshot(dst, repo_l)
+    destination_since, destination_complete, destination_items = destination_snapshot
+    candidate_items = _staged_item_count(src, repo_l)
+    if fallback:
+        if validate_winner and not candidate_has_floor:
+            raise _FallbackRejected(
+                "fallback candidate no longer has an active listing floor"
+            )
+        if validate_winner and candidate_items <= 0:
+            raise _FallbackRejected(
+                "fallback candidate no longer contains items for this repository"
+            )
+        if destination_complete or (
+            destination_items > 0 and destination_since >= candidate_since
+        ):
+            raise _FallbackRejected(
+                "fallback candidate is not strictly fresher than the destination"
+            )
+        return
+    if validate_winner and not candidate_complete:
+        raise _AdoptionRejected(
+            "candidate is no longer a complete, floor-free corpus"
+        )
+    if validate_winner and candidate_items <= 0:
+        raise _AdoptionRejected(
+            "candidate no longer contains items for this repository"
+        )
+    if (
+        validate_winner
+        and destination_complete
+        and destination_since > candidate_since
+    ):
+        raise _AdoptionRejected(
+            "complete candidate is not strictly fresher than the destination"
+        )
 
 
 def consolidate(
@@ -1204,53 +1304,71 @@ def consolidate(
     with _migrated_copy(path, repo_l) as copy:
         src = open_existing(copy.path)
         dst = connect(store_db)
-        init_schema(dst)  # the store may not exist yet; doctor may create it
         try:
+            # `init_schema` migrates legacy stores and its v1 migration folds
+            # case variants.  Refuse a stale fallback before that write, or a
+            # newer complete spelling could erase an older NULL completion and
+            # leave a rejected doctor run having changed the destination.
+            destination_version = int(
+                dst.execute("PRAGMA user_version").fetchone()[0]
+            )
+            has_legacy_sync_state = dst.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'sync_state'"
+            ).fetchone() is not None
+            legacy_destination_snapshot: tuple[str, bool, int] | None = None
+            if (
+                destination_version < CURRENT_USER_VERSION
+                and has_legacy_sync_state
+                and (fallback or validate_winner)
+            ):
+                legacy_destination_snapshot = _destination_admission_snapshot(
+                    dst, repo_l
+                )
+                _validate_staged_admission(
+                    src,
+                    dst,
+                    repo_l,
+                    fallback=fallback,
+                    validate_winner=validate_winner,
+                    destination_snapshot=legacy_destination_snapshot,
+                )
+            init_schema(dst)  # the store may not exist yet; doctor may create it
             dst.execute("BEGIN IMMEDIATE")
             try:
-                # The live destination is not a staged copy.  Normalize all
-                # case variants inside this same transaction BEFORE the
-                # recheck and every exact-repo preservation/delete below, so
-                # a duplicate spelling cannot strand its floor, error, or
-                # retry obligation during an otherwise successful adoption.
-                # A rejected winner rolls this fold back with the transaction.
-                fold_repo_casings(dst, repo_l)
                 if fallback or validate_winner:
                     # The candidate was inspected before doctor took the
                     # destination's sync lock. Read the actual staged copy
                     # here rather than trusting that earlier observation.
-                    candidate_since, candidate_complete, candidate_has_floor = (
-                        _rechecked_sync_state(src, repo_l)
+                    # The live destination is deliberately rechecked BEFORE
+                    # folding: a newer clean casing must not hide an older
+                    # casing that never completed a listing when deciding
+                    # whether an active-floor fallback may replace it.
+                    _validate_staged_admission(
+                        src,
+                        dst,
+                        repo_l,
+                        fallback=fallback,
+                        validate_winner=validate_winner,
+                        destination_snapshot=legacy_destination_snapshot,
                     )
-                    destination_since, destination_complete, _destination_has_floor = (
-                        _rechecked_sync_state(dst, repo_l)
-                    )
-                if fallback:
-                    if validate_winner and not candidate_has_floor:
-                        raise _FallbackRejected(
-                            "fallback candidate no longer has an active listing floor"
-                        )
-                    destination_items = dst.execute(
-                        "SELECT COUNT(*) FROM items WHERE repo = ?", (repo_l,)
-                    ).fetchone()[0]
-                    if destination_complete or (
-                        destination_items > 0 and destination_since >= candidate_since
-                    ):
-                        raise _FallbackRejected(
-                            "fallback candidate is not strictly fresher than the destination"
-                        )
-                elif validate_winner and not candidate_complete:
-                    raise _AdoptionRejected(
-                        "candidate is no longer a complete, floor-free corpus"
-                    )
-                elif (
-                    validate_winner
-                    and destination_complete
-                    and destination_since > candidate_since
-                ):
-                    raise _AdoptionRejected(
-                        "complete candidate is not strictly fresher than the destination"
-                    )
+                # The live destination is not a staged copy.  Normalize all
+                # case variants inside this same transaction AFTER admission
+                # and before every exact-repo preservation/delete below, so a
+                # duplicate spelling cannot strand its floor, error, or retry
+                # obligation during an otherwise successful adoption.  A
+                # rejected winner rolls this fold back with the transaction.
+                try:
+                    fold_repo_casings(dst, repo_l)
+                except sqlite3.DatabaseError as exc:
+                    # This is the live destination, not a staged candidate:
+                    # report a safe refusal rather than letting malformed
+                    # case-split state escape the CLI as an internal error.
+                    # The surrounding transaction rolls back every partial
+                    # fold write before doctor exposes the reason.
+                    raise _DestinationRejected(
+                        "destination cannot be safely case-folded: " + str(exc)
+                    ) from exc
                 # The store's own recovery floor for this repo, captured
                 # BEFORE the copy loop replaces sync_state (issue #65 AC1):
                 # adoption folds the EARLIEST unresolved floor of the store
@@ -1667,7 +1785,7 @@ def doctor(
     adopted: str | None = None
     best: tuple[str, dict] | None = None  # (issues_since, entry)
     fallback: tuple[str, dict] | None = None  # all-incomplete fallback
-    destination = inspect(store_db, repo_l)
+    destination = inspect(store_db, repo_l, live=True)
     destination_healthy = bool(
         destination is not None
         and destination["complete"]
@@ -1782,6 +1900,8 @@ def doctor(
                     winner["fallback_rejected"] = rejected.reason
                 except _AdoptionRejected as rejected:
                     winner["adoption_rejected"] = rejected.reason
+                except _DestinationRejected as rejected:
+                    winner["consolidation_refused"] = rejected.reason
                 except _UnreadableCandidate as unreadable:
                     # The winner passed inspection but cannot be adopted (its schema
                     # defeated the fold). Report the scan without adopting — one
