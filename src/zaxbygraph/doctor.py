@@ -676,6 +676,49 @@ def inspect(path: Path, repo: str, *, live: bool = False) -> dict | None:
                     return None
                 pend = _has_column(conn, "sync_state", "full_sync_pending")
                 floor = _has_column(conn, "sync_state", "listing_floor_active")
+                error = _has_column(conn, "sync_state", "last_error")
+                # Candidate selection must not let a malformed TEXT/INTEGER
+                # state field merely look incomplete and fall out of the
+                # winner set: doing so suppresses the staged preflight that
+                # would report it as unreadable.  Check the columns present
+                # in this (possibly legacy) shape before deriving readiness;
+                # absent newer columns remain migration-compatible.
+                state_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(sync_state)")
+                }
+                storage_issues: list[tuple[str, int]] = []
+                invalid_boolean_columns: set[str] = set()
+                for column, (declared, not_null) in current_column_rules().get(
+                    "sync_state", {}
+                ).items():
+                    if column not in state_columns or declared not in ("TEXT", "INTEGER"):
+                        continue
+                    allowed = (
+                        ("text",) if declared == "TEXT" and not_null
+                        else ("text", "null") if declared == "TEXT"
+                        else ("integer",) if not_null
+                        else ("integer", "null")
+                    )
+                    bad = conn.execute(
+                        f"SELECT COUNT(*) FROM sync_state WHERE lower(repo) = ?"
+                        f" AND typeof({_quote_ident(column)}) NOT IN"
+                        f" ({', '.join(repr(value) for value in allowed)})",
+                        (repo_l,),
+                    ).fetchone()[0]
+                    if bad:
+                        storage_issues.append((column, int(bad)))
+                for column in ("full_sync_pending", "listing_floor_active"):
+                    if column not in state_columns:
+                        continue
+                    bad = conn.execute(
+                        f"SELECT COUNT(*) FROM sync_state WHERE lower(repo) = ?"
+                        f" AND typeof({_quote_ident(column)}) = 'integer'"
+                        f" AND {_quote_ident(column)} NOT IN (0, 1)",
+                        (repo_l,),
+                    ).fetchone()[0]
+                    if bad:
+                        storage_issues.append((column, int(bad)))
+                        invalid_boolean_columns.add(column)
                 # The watermark has a deterministic freshest winner, but
                 # readiness does not: a pending run or active listing floor
                 # on *any* case spelling is an obligation that survives
@@ -696,6 +739,7 @@ def inspect(path: Path, repo: str, *, live: bool = False) -> dict | None:
                     "SELECT issues_since, last_full_sync_at"
                     + (", full_sync_pending" if pend else "")
                     + (", listing_floor_active" if floor else "")
+                    + (", last_error" if error else "")
                     + " FROM sync_state WHERE lower(repo) = ?"
                     " ORDER BY COALESCE(issues_since, '') DESC, rowid DESC",
                     (repo_l,),
@@ -714,15 +758,31 @@ def inspect(path: Path, repo: str, *, live: bool = False) -> dict | None:
                     all(completed_rows) if live else any(completed_rows)
                 )
                 pending_sync = pend and any(
-                    bool(row["full_sync_pending"]) for row in state_rows
+                    type(row["full_sync_pending"]) is int
+                    and row["full_sync_pending"] == 1
+                    for row in state_rows
                 )
                 active_floor = floor and any(
-                    bool(row["listing_floor_active"]) for row in state_rows
+                    type(row["listing_floor_active"]) is int
+                    and row["listing_floor_active"] == 1
+                    for row in state_rows
                 )
-                complete = has_full_sync and not pending_sync and not active_floor
+                candidate_complete = (
+                    has_full_sync
+                    and not pending_sync
+                    and not active_floor
+                )
+                readiness_issue_columns = {
+                    column for column, _count in storage_issues
+                } & {
+                    "last_full_sync_at",
+                    "full_sync_pending",
+                    "listing_floor_active",
+                }
+                complete = candidate_complete and not readiness_issue_columns
             except sqlite3.DatabaseError:
                 return None
-            return {
+            result = {
                 "path": str(path),
                 "items": int(items),
                 "garbled": int(garbled),
@@ -730,6 +790,69 @@ def inspect(path: Path, repo: str, *, live: bool = False) -> dict | None:
                 "issues_since": None if state is None else state["issues_since"],
                 "listing_floor_active": bool(active_floor),
             }
+            if storage_issues:
+                bad_columns = {column for column, _count in storage_issues}
+                storage_issue = "; ".join(
+                    f"sync_state.{column} "
+                    f"{'has an invalid boolean value' if column in invalid_boolean_columns else 'holds a divergent storage class'}"
+                    f" in {count} row(s)"
+                    for column, count in storage_issues
+                )
+                result["unreadable"] = True
+                result["unreadable_reason"] = storage_issue
+                # Keep a private selection class: malformed state stays
+                # reported, but only a class that could compete blocks a
+                # healthy peer.  A known pending/error, floor-free corpus is
+                # neither complete nor fallback; a malformed full timestamp
+                # or pending flag could still be complete, while a malformed
+                # floor can still be fallback-only.
+                if items <= 0:
+                    selection_class = "none"
+                # Known readiness facts constrain malformed fields: an
+                # active floor can only compete as a fallback, and a known
+                # pending, floor-free run cannot compete at all.  Do this
+                # before treating a malformed timestamp or pending bit as an
+                # unknown completed run.
+                elif candidate_complete:
+                    selection_class = "complete"
+                elif active_floor:
+                    selection_class = "fallback"
+                elif pending_sync:
+                    selection_class = (
+                        "fallback"
+                        if "listing_floor_active" in bad_columns else "none"
+                    )
+                elif (
+                    "last_full_sync_at" in bad_columns
+                    or (
+                        "full_sync_pending" in bad_columns
+                        and has_full_sync
+                    )
+                ):
+                    selection_class = "complete"
+                elif "listing_floor_active" in bad_columns:
+                    selection_class = "fallback"
+                else:
+                    selection_class = "none"
+                result["_selection_class"] = selection_class
+                # Do not coerce arbitrary malformed SQLite values into the
+                # user-visible watermark.  An INTEGER has no meaningful
+                # ordering against an ISO TEXT watermark, so keep it as an
+                # unreadable rejected candidate with the lowest comparison
+                # key (AC13).  BLOBs and every other non-scalar selected
+                # value have no safe freshness meaning and stay unknown.
+                selection_key: str | None = None
+                raw_issues_since = result["issues_since"]
+                if type(raw_issues_since) in (int, float):
+                    selection_key = ""
+                result["_selection_key"] = selection_key
+                result["_selection_unknown_watermark"] = (
+                    "issues_since" in bad_columns
+                    and raw_issues_since is not None
+                    and not isinstance(raw_issues_since, str)
+                    and type(raw_issues_since) not in (int, float)
+                )
+            return result
         finally:
             conn.close()
 
@@ -1785,11 +1908,29 @@ def doctor(
     adopted: str | None = None
     best: tuple[str, dict] | None = None  # (issues_since, entry)
     fallback: tuple[str, dict] | None = None  # all-incomplete fallback
+    unreadable_complete_freshest: str | None = None
+    unreadable_complete_unknown = False
+    unreadable_fallback_freshest: str | None = None
+    unreadable_fallback_unknown = False
     destination = inspect(store_db, repo_l, live=True)
     destination_healthy = bool(
         destination is not None
         and destination["complete"]
     )
+    destination_unreadable = bool(
+        destination is not None
+        and destination.get("unreadable")
+    )
+    if destination_unreadable:
+        destination_report = dict(destination)
+        destination_report.pop("_selection_class", None)
+        destination_report.pop("_selection_key", None)
+        destination_report.pop("_selection_unknown_watermark", None)
+        destination_report["adopted"] = False
+        destination_report["consolidation_refused"] = (
+            "destination is unreadable; refusing adoption"
+        )
+        scanned.append(destination_report)
     destination_key = (
         destination["issues_since"]
         if destination is not None and isinstance(destination["issues_since"], str)
@@ -1841,10 +1982,37 @@ def doctor(
                                      " database for this repo",
             })
             continue
+        selection_class = entry.pop("_selection_class", "none")
+        selection_unknown_watermark = bool(
+            entry.pop("_selection_unknown_watermark", False)
+        )
+        selection_key = entry.pop("_selection_key", None)
         entry["adopted"] = False
         scanned.append(entry)
         raw_key = entry["issues_since"]
-        key = raw_key if isinstance(raw_key, str) else ""
+        key = (
+            selection_key
+            if isinstance(selection_key, str)
+            else raw_key if isinstance(raw_key, str) else ""
+        )
+        if entry.get("unreadable"):
+            if selection_class == "complete":
+                if selection_unknown_watermark:
+                    unreadable_complete_unknown = True
+                elif (
+                    unreadable_complete_freshest is None
+                    or key > unreadable_complete_freshest
+                ):
+                    unreadable_complete_freshest = key
+            elif selection_class == "fallback":
+                if selection_unknown_watermark:
+                    unreadable_fallback_unknown = True
+                elif (
+                    unreadable_fallback_freshest is None
+                    or key > unreadable_fallback_freshest
+                ):
+                    unreadable_fallback_freshest = key
+            continue
         if entry["complete"] and entry["items"] > 0:
             # A candidate whose sync_state.issues_since lost its TEXT
             # affinity can hold an INTEGER (or other) value; comparing
@@ -1872,7 +2040,27 @@ def doctor(
     # with complete candidates, though.  Otherwise a --scan containing the
     # destination plus an older database could silently roll the watermark
     # backwards merely because the identity check skipped the destination.
-    if best is not None and destination_healthy and destination_key > best[0]:
+    if destination_unreadable:
+        winner = None
+    elif unreadable_complete_unknown or (
+        unreadable_complete_freshest is not None
+        and (
+            best is None
+            or unreadable_complete_freshest >= best[0]
+        )
+    ):
+        winner = None
+    elif best is None and (
+        unreadable_fallback_unknown
+        or (
+            unreadable_fallback_freshest is not None
+            and unreadable_fallback_freshest >= (
+                fallback[0] if fallback is not None else ""
+            )
+        )
+    ):
+        winner = None
+    elif best is not None and destination_healthy and destination_key > best[0]:
         winner = None
     else:
         winner = (
