@@ -401,7 +401,7 @@ class EnvelopeContractTests(unittest.TestCase):
                 ["sql", "SELECT 'FROM items' AS x, no_such_col FROM pr_files",
                  "--repo", REPO, "--db", self.db, "--format", "json"]
             )
-        self.assertEqual(code, 1, err.getvalue())
+        self.assertEqual(code, 2, err.getvalue())
         error = json.loads(out.getvalue())["error"]
         self.assertEqual(error["code"], "no_such_column")
         self.assertIn("columns of pr_files:", error.get("hint", ""))
