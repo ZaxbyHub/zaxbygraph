@@ -2382,8 +2382,8 @@ def _claims_query(
     Fetch recency is ingestion order, never timestamp order; the update time
     counts only beside a readable logged fetch. Without that fetch there is no
     proof, and a request-gap comment on a lagging clock can stay inactive until
-    a later fetch or listing. Storage faults in the stamp or open-numbers read
-    propagate as an unreadable store. Never the wall clock."""
+    a later fetch or listing. A storage fault in the listing-stamp read
+    propagates as an unreadable store. Never the wall clock."""
     store_cfg, cwd_cfg, explicit = _resolve_weight_config(db_path, config)
     cfg = claims_mod.load_claims_config(store_cfg, cwd_cfg, explicit)
     return claims_mod.claims_listing(conn, repo, cfg)

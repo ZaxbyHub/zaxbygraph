@@ -63,8 +63,12 @@ class NoListingStampAnchorTests(_TargetedRefreshBase):
         entry = matching[0]
         self.assertIs(entry.get("trusted"), True, f"FIXTURE: claim is trusted: {entry}")
         self.assertIs(entry.get("active"), True, f"AC2-ACTIVE: proof anchors the claim: {entry}")
-        self.assertIsInstance(entry.get("age_hours"), (int, float), f"AC2-AGE: {entry}")
-        self.assertGreaterEqual(entry["age_hours"], 0.0, f"AC2-AGE: non-negative age: {entry}")
+        self.assertAlmostEqual(
+            entry["age_hours"],
+            1.0 / 60.0,
+            places=4,
+            msg=f"AC2-AGE: proof-derived age should match the fetch: {entry}",
+        )
 
         gate = claims_gate_by_number(self.conn, REPO, cfg)
         self.assertIn(CLAIMED, gate, f"AC2-GATE: the active claim gates its issue: {gate}")

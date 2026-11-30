@@ -445,8 +445,8 @@ def _sync_stamp(conn: sqlite3.Connection | None, repo: str) -> str | None:
 
     Ages use the later of the last incremental listing stamp and the last
     completed full sync's stamp. With no stamp, a claim is dated by its
-    logged-fetch proof. A storage fault in the stamp or open-numbers read
-    propagates as an unreadable store.
+    logged-fetch proof. A storage fault in the stamp read propagates as an
+    unreadable store.
     """
     if conn is None:
         return None
@@ -541,8 +541,9 @@ def collect_claims(
     the store observed it. Without a readable logged fetch there is no
     proof, and the stamp remains the anchor. A storage fault in either proof
     query propagates and is reported as an unreadable store, never as no proof.
-    A storage fault in the listing-stamp or open-numbers read also propagates
-    as an unreadable store. This is never the wall clock. A lagging clock can
+    The caller's ``claims_listing`` performs the listing-stamp read, while
+    ``claims_gate_by_number`` performs the open-numbers read; faults in either
+    propagate as an unreadable store. This is never the wall clock. A lagging clock can
     leave a request-gap
     comment without a qualifying proof until a later fetch or listing supplies
     one. Beside a logged fetch, age is exact on a synchronized clock or
