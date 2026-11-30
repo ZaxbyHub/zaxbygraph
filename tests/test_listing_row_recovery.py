@@ -593,11 +593,12 @@ def test_older_floor_still_honored():
     try:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
-            "INSERT INTO sync_state(repo, listing_floor, listing_floor_active,"
-            " last_error) VALUES (?, ?, 1, ?)",
-            (REPO, OLDER_FLOOR, PIN_MESSAGE))
+            "INSERT INTO sync_state(repo, issues_since, listing_floor,"
+            " listing_floor_active, last_error) VALUES (?, ?, ?, 1, ?)",
+            (REPO, OLDER_FLOOR, OLDER_FLOOR, PIN_MESSAGE))
         conn.commit()
-        # The malformed row's updated_at (ts(20) = 2026-01-01T12:00:20Z) is
+        # This is an incremental run. The malformed row's updated_at
+        # (ts(20) = 2026-01-01T12:00:20Z) is
         # NEWER than the seeded floor; the pin must keep the older value.
         result = sync_repo(
             conn, PageSource([issue(1), _bad_number_row(), issue(3)]), REPO)

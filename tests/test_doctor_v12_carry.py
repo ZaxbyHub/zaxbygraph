@@ -30,14 +30,18 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from zaxbygraph.db import connect, init_schema  # noqa: E402
+from zaxbygraph import doctor as doctor_module  # noqa: E402
+from zaxbygraph.sync import acquire_sync_lock  # noqa: E402
 
 REPO = "probe/carry"
 STAMP = "2026-02-01T00:00:00Z"
+CANDIDATE_STAMP = "2026-02-02T00:00:00Z"
 
 
 def _rmtree(path: Path) -> None:
@@ -123,6 +127,10 @@ class _CarryCase(unittest.TestCase):
             )
         for login, bot in actors:
             self._seed_actor(conn, login, bot)
+        conn.execute(
+            "UPDATE sync_state SET issues_since = ? WHERE repo = ?",
+            (CANDIDATE_STAMP, REPO),
+        )
         conn.commit()
         conn.close()
         return path
@@ -145,6 +153,44 @@ class _CarryCase(unittest.TestCase):
         conn.commit()
         conn.close()
         return path
+
+    def _downgrade_sync_state(
+        self, path: Path, *, version: int, without: set[str]
+    ) -> None:
+        """Make a faithful historical sync_state shape for staged migration."""
+        columns = [
+            ("repo", "TEXT PRIMARY KEY"),
+            ("issues_since", "TEXT"),
+            ("last_full_sync_at", "TEXT"),
+            ("last_incr_sync_at", "TEXT"),
+            ("last_error", "TEXT"),
+            ("item_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("comment_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("edge_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("include_patches", "INTEGER NOT NULL DEFAULT 0"),
+            ("full_sync_pending", "INTEGER NOT NULL DEFAULT 0"),
+            ("rate_limit_remaining", "INTEGER"),
+            ("rate_limit_reset_at", "TEXT"),
+            ("fetch_source", "TEXT"),
+            ("listing_floor", "TEXT"),
+            ("listing_floor_active", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        retained = [(name, ddl) for name, ddl in columns if name not in without]
+        names = ", ".join(name for name, _ in retained)
+        conn = connect(path)
+        conn.execute("ALTER TABLE sync_state RENAME TO sync_state_current")
+        conn.execute(
+            "CREATE TABLE sync_state ("
+            + ", ".join(f"{name} {ddl}" for name, ddl in retained)
+            + ")"
+        )
+        conn.execute(
+            f"INSERT INTO sync_state ({names}) SELECT {names} FROM sync_state_current"
+        )
+        conn.execute("DROP TABLE sync_state_current")
+        conn.execute(f"PRAGMA user_version = {version}")
+        conn.commit()
+        conn.close()
 
     def _consolidate(self, store: Path, candidate: Path) -> dict:
         scan = self.scratch / "scan"
@@ -311,7 +357,7 @@ class PendingSetCarryTests(_CarryCase):
         conn.execute(
             "INSERT INTO sync_state(repo, issues_since, last_full_sync_at)"
             " VALUES (?, ?, ?)",
-            (REPO, STAMP, STAMP),
+            (REPO, CANDIDATE_STAMP, CANDIDATE_STAMP),
         )
         conn.execute(
             "INSERT INTO sync_pending(repo, number, reason, computed_at)"
@@ -344,6 +390,485 @@ class PendingSetCarryTests(_CarryCase):
             "an adopted corpus keeps the retry debts it owes, with their"
             " reasons and the time they were recorded",
         )
+
+
+class FloorReadinessSelectionTests(_CarryCase):
+    def test_equal_complete_watermark_candidate_is_adopted(self) -> None:
+        """Equal watermarks are a merge, not evidence that a candidate is stale."""
+        store = self._store()
+        candidate = self._candidate()
+        conn = connect(candidate)
+        conn.execute(
+            "UPDATE sync_state SET issues_since = ? WHERE repo = ?",
+            (STAMP, REPO),
+        )
+        conn.commit()
+        conn.close()
+        with mock.patch.object(doctor_module, "candidates", return_value=[candidate]):
+            result = doctor_module.doctor(
+                None, REPO, store, extra_scans=[], consolidate_flag=True
+            )
+        self.assertEqual(result["adopted"], str(candidate))
+
+    def test_complete_candidate_stale_to_destination_in_scan_is_not_adopted(self) -> None:
+        """Skipping the destination's alias must not remove it from ranking."""
+        store = self._store()
+        candidate = self._candidate()
+        conn = connect(candidate)
+        conn.execute(
+            "UPDATE sync_state SET issues_since = ? WHERE repo = ?",
+            ("2026-01-01T00:00:00Z", REPO),
+        )
+        conn.commit()
+        conn.close()
+        with mock.patch.object(
+            doctor_module, "candidates", return_value=[store, candidate]
+        ):
+            result = doctor_module.doctor(
+                None, REPO, store, extra_scans=[], consolidate_flag=True
+            )
+        self.assertIsNone(result["adopted"])
+        conn = connect(store)
+        try:
+            self.assertEqual(
+                1,
+                conn.execute(
+                    "SELECT id FROM items WHERE repo = ? AND number = 1", (REPO,)
+                ).fetchone()["id"],
+            )
+        finally:
+            conn.close()
+
+    def test_complete_candidate_that_gains_floor_before_copy_is_rejected(self) -> None:
+        """The under-lock staged-copy check closes inspect-to-copy races."""
+        store = self._store()
+        candidate = self._candidate()
+        initial = doctor_module.inspect(candidate, REPO)
+        self.assertTrue(initial and initial["complete"])
+        conn = connect(candidate)
+        conn.execute(
+            "UPDATE sync_state SET listing_floor = NULL, listing_floor_active = 1"
+            " WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        with self.assertRaises(doctor_module._AdoptionRejected):
+            doctor_module.consolidate(
+                store, candidate, REPO, validate_winner=True
+            )
+        conn = connect(store)
+        try:
+            self.assertEqual(
+                1,
+                conn.execute(
+                    "SELECT id FROM items WHERE repo = ? AND number = 1", (REPO,)
+                ).fetchone()["id"],
+            )
+        finally:
+            conn.close()
+
+    def test_complete_adoption_rechecks_destination_watermark(self) -> None:
+        """A destination that advances after selection cannot be rolled back."""
+        store = self._store()
+        candidate = self._candidate()
+        initial = doctor_module.inspect(candidate, REPO)
+        self.assertTrue(initial and initial["complete"])
+        conn = connect(store)
+        conn.execute(
+            "UPDATE sync_state SET issues_since = ? WHERE repo = ?",
+            ("2026-03-01T00:00:00Z", REPO),
+        )
+        conn.commit()
+        conn.close()
+        with self.assertRaises(doctor_module._AdoptionRejected):
+            doctor_module.consolidate(
+                store, candidate, REPO, validate_winner=True
+            )
+        conn = connect(store)
+        try:
+            self.assertEqual(
+                "2026-03-01T00:00:00Z",
+                conn.execute(
+                    "SELECT issues_since FROM sync_state WHERE repo = ?", (REPO,)
+                ).fetchone()["issues_since"],
+            )
+        finally:
+            conn.close()
+
+    def test_complete_adoption_rechecks_mixed_case_destination_watermark(self) -> None:
+        """The lock-time race check sees every case spelling of the slug."""
+        store = self._store()
+        candidate = self._candidate()
+        initial = doctor_module.inspect(candidate, REPO)
+        self.assertTrue(initial and initial["complete"])
+        conn = connect(store)
+        conn.execute(
+            "UPDATE sync_state SET repo = ?, issues_since = ? WHERE repo = ?",
+            ("Probe/Carry", "2026-03-01T00:00:00Z", REPO),
+        )
+        conn.commit()
+        conn.close()
+        with self.assertRaises(doctor_module._AdoptionRejected):
+            doctor_module.consolidate(
+                store, candidate, REPO, validate_winner=True
+            )
+
+    def test_adoption_folds_case_variants_before_preserving_obligations(self) -> None:
+        """A successful adoption retains obligations on a duplicate-cased row."""
+        store = self._store()
+        candidate = self._candidate()
+        conn = connect(store)
+        conn.execute(
+            "INSERT INTO sync_state("
+            "repo, issues_since, last_full_sync_at, last_error,"
+            " full_sync_pending, listing_floor, listing_floor_active)"
+            " VALUES (?, ?, ?, ?, 1, NULL, 1)",
+            ("Probe/Carry", "2026-01-10T00:00:00Z", STAMP,
+             "case-variant interruption"),
+        )
+        conn.execute(
+            "INSERT INTO sync_pending(repo, number, reason, computed_at)"
+            " VALUES (?, 7, 'torn', ?)",
+            ("Probe/Carry", STAMP),
+        )
+        conn.commit()
+        conn.close()
+        with mock.patch.object(doctor_module, "candidates", return_value=[candidate]):
+            result = doctor_module.doctor(
+                None, REPO, store, extra_scans=[], consolidate_flag=True
+            )
+        self.assertEqual(result["adopted"], str(candidate))
+        conn = connect(store)
+        try:
+            state = conn.execute(
+                "SELECT repo, full_sync_pending, last_error, listing_floor,"
+                " listing_floor_active FROM sync_state WHERE repo = ?",
+                (REPO,),
+            ).fetchone()
+            pending = conn.execute(
+                "SELECT repo, number FROM sync_pending WHERE number = 7"
+            ).fetchone()
+            variants = conn.execute(
+                "SELECT COUNT(*) FROM sync_state WHERE lower(repo) = ?",
+                (REPO,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(variants, 1)
+        self.assertEqual(state["repo"], REPO)
+        self.assertEqual(state["full_sync_pending"], 1)
+        self.assertEqual(state["last_error"], "case-variant interruption")
+        self.assertIsNone(state["listing_floor"])
+        self.assertEqual(state["listing_floor_active"], 1)
+        self.assertEqual((pending["repo"], pending["number"]), (REPO, 7))
+
+    def test_adoption_carries_case_variant_pending_flag_without_other_debt(self) -> None:
+        """A flag-only interrupted full sync is not inferred away by its peer."""
+        store = self._store()
+        candidate = self._candidate()
+        conn = connect(store)
+        conn.execute(
+            "INSERT INTO sync_state("
+            "repo, issues_since, last_full_sync_at, full_sync_pending)"
+            " VALUES (?, ?, ?, 1)",
+            ("Probe/Carry", "2026-01-10T00:00:00Z", STAMP),
+        )
+        conn.commit()
+        conn.close()
+        with mock.patch.object(doctor_module, "candidates", return_value=[candidate]):
+            result = doctor_module.doctor(
+                None, REPO, store, extra_scans=[], consolidate_flag=True
+            )
+        self.assertEqual(result["adopted"], str(candidate))
+        conn = connect(store)
+        try:
+            state = conn.execute(
+                "SELECT full_sync_pending, last_error, listing_floor_active"
+                " FROM sync_state WHERE repo = ?",
+                (REPO,),
+            ).fetchone()
+            pending_rows = conn.execute(
+                "SELECT COUNT(*) FROM sync_pending WHERE repo = ?", (REPO,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(state["full_sync_pending"], 1)
+        self.assertIsNone(state["last_error"])
+        self.assertEqual(state["listing_floor_active"], 0)
+        self.assertEqual(pending_rows, 0)
+
+    def test_rejected_adoption_rolls_case_fold_back(self) -> None:
+        """Admission refusal cannot leave destination casings partially folded."""
+        store = self._store()
+        candidate = self._candidate()
+        conn = connect(store)
+        conn.execute(
+            "INSERT INTO sync_state("
+            "repo, issues_since, last_full_sync_at, full_sync_pending)"
+            " VALUES (?, ?, ?, 1)",
+            ("Probe/Carry", "2026-01-10T00:00:00Z", STAMP),
+        )
+        conn.commit()
+        conn.close()
+        conn = connect(candidate)
+        conn.execute(
+            "UPDATE sync_state SET listing_floor_active = 1 WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        with self.assertRaises(doctor_module._AdoptionRejected):
+            doctor_module.consolidate(
+                store, candidate, REPO, validate_winner=True
+            )
+        conn = connect(store)
+        try:
+            rows = conn.execute(
+                "SELECT repo, full_sync_pending FROM sync_state"
+                " WHERE lower(repo) = ? ORDER BY repo",
+                (REPO,),
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(
+            [(row["repo"], row["full_sync_pending"]) for row in rows],
+            [("Probe/Carry", 1), (REPO, 0)],
+        )
+
+    def test_doctor_adopts_pre_v12_candidate_after_staged_migration(self) -> None:
+        """Admission reads the migrated copy, not the legacy raw schema."""
+        store = self._store()
+        candidate = self._candidate()
+        self._downgrade_sync_state(
+            candidate, version=11,
+            without={"listing_floor", "listing_floor_active"},
+        )
+        with mock.patch.object(doctor_module, "candidates", return_value=[candidate]):
+            result = doctor_module.doctor(
+                None, REPO, store, extra_scans=[], consolidate_flag=True
+            )
+        self.assertEqual(result["adopted"], str(candidate))
+
+    def test_doctor_adopts_pre_v2_candidate_after_staged_migration(self) -> None:
+        """A missing v2 pending marker is restored before admission reads it."""
+        store = self._store()
+        candidate = self._candidate()
+        self._downgrade_sync_state(
+            candidate, version=1, without={"full_sync_pending"}
+        )
+        with mock.patch.object(doctor_module, "candidates", return_value=[candidate]):
+            result = doctor_module.doctor(
+                None, REPO, store, extra_scans=[], consolidate_flag=True
+            )
+        self.assertEqual(result["adopted"], str(candidate))
+
+    def test_active_floor_fallback_adopts_and_null_floor_dominates(self) -> None:
+        """All-incomplete fallback is positive coverage, not only rejection."""
+        store = self._store(floor="2026-01-20T00:00:00Z", active=1)
+        candidate = self._candidate(floor=None, active=1)
+        with mock.patch.object(doctor_module, "candidates", return_value=[candidate]):
+            result = doctor_module.doctor(
+                None, REPO, store, extra_scans=[], consolidate_flag=True
+            )
+        self.assertEqual(result["adopted"], str(candidate))
+        conn = connect(store)
+        try:
+            floor, active = self._floor(conn)
+        finally:
+            conn.close()
+        self.assertIsNone(floor)
+        self.assertEqual(active, 1)
+
+    def test_fallback_rechecks_destination_before_replacing_it(self) -> None:
+        """A destination that completes after selection wins the race."""
+        store = self._store(floor="2026-01-20T00:00:00Z", active=1)
+        candidate = self._candidate(floor=None, active=1)
+        initial = doctor_module.inspect(candidate, REPO)
+        self.assertTrue(initial and initial["listing_floor_active"])
+        conn = connect(store)
+        conn.execute(
+            "UPDATE sync_state SET listing_floor = NULL, listing_floor_active = 0"
+            " WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        with self.assertRaises(doctor_module._FallbackRejected):
+            doctor_module.consolidate(
+                store, candidate, REPO, fallback=True, validate_winner=True
+            )
+
+    def test_fallback_candidate_that_loses_floor_before_copy_is_rejected(self) -> None:
+        """Fallback admission is tied to the staged active-floor obligation."""
+        store = self._store(floor="2026-01-20T00:00:00Z", active=1)
+        candidate = self._candidate(floor=None, active=1)
+        initial = doctor_module.inspect(candidate, REPO)
+        self.assertTrue(initial and initial["listing_floor_active"])
+        conn = connect(candidate)
+        conn.execute(
+            "UPDATE sync_state SET listing_floor_active = 0,"
+            " last_error = 'fixture generic incomplete' WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        with self.assertRaises(doctor_module._FallbackRejected):
+            doctor_module.consolidate(
+                store, candidate, REPO, fallback=True, validate_winner=True
+            )
+
+    def test_consolidation_refuses_while_sync_lock_is_held(self) -> None:
+        """Doctor never races the live writer it is about to replace."""
+        store = self._store()
+        candidate = self._candidate()
+        lock = acquire_sync_lock(store, wait=False)
+        self.assertIsNotNone(lock)
+        try:
+            with mock.patch.object(doctor_module, "candidates", return_value=[candidate]):
+                result = doctor_module.doctor(
+                    None, REPO, store, extra_scans=[], consolidate_flag=True
+                )
+        finally:
+            assert lock is not None
+            lock.release_owned()
+        self.assertIsNone(result["adopted"])
+        self.assertEqual(
+            result["scanned"][0]["consolidation_refused"], "sync is in progress"
+        )
+
+    def test_consolidation_creates_a_new_destination_parent_before_locking(self) -> None:
+        """A chosen candidate can initialize a previously absent --db parent.
+
+        The doctor lock is deliberately taken before any replacement work, but
+        its sidecar lives beside the destination.  Making the parent first is
+        therefore part of the non-destructive new-store path, not a retry of
+        a failed lock acquisition.
+        """
+        store = self.scratch / "new" / "nested" / "history.db"
+        candidate = self._candidate()
+        scan = self.scratch / "scan_new_destination"
+        scan.mkdir()
+        shutil.copy(candidate, scan / "history.db")
+        proc = subprocess.run(
+            [sys.executable, "-m", "zaxbygraph", "doctor", "--repo", REPO,
+             "--db", str(store), "--scan", str(scan), "--consolidate",
+             "--format", "json"],
+            capture_output=True, env=_child_env(), cwd=str(ROOT), timeout=180,
+        )
+        envelope = _parse_envelope(proc.stdout) or {}
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertEqual((envelope.get("data") or {}).get("adopted"), str(scan / "history.db"))
+        self.assertTrue(store.is_file())
+
+    def test_identity_check_error_is_reported_and_never_falls_open(self) -> None:
+        """A permission/stat fault cannot be reinterpreted as a distinct DB.
+
+        `Path.resolve()` is not an identity check for existing files (hard
+        links prove that), and a general OSError can also mean that either
+        side became inaccessible.  The candidate must be reported and
+        excluded rather than consolidated into the destination.
+        """
+        store = self._store()
+        candidate = self._candidate()
+        with (
+            mock.patch.object(doctor_module, "candidates", return_value=[candidate]),
+            mock.patch.object(Path, "samefile", side_effect=PermissionError("denied")),
+        ):
+            result = doctor_module.doctor(
+                None, REPO, store, extra_scans=[], consolidate_flag=True
+            )
+        self.assertIsNone(result["adopted"])
+        self.assertEqual(len(result["scanned"]), 1)
+        entry = result["scanned"][0]
+        self.assertTrue(entry["unreadable"])
+        self.assertIn("identity check failed", entry["unreadable_reason"])
+        self.assertFalse(entry["adopted"])
+
+    def test_stale_active_floor_candidate_cannot_replace_fresher_incomplete_store(self) -> None:
+        store = self._store(floor="2026-01-20T00:00:00Z", active=1)
+        conn = connect(store)
+        conn.execute(
+            "UPDATE sync_state SET issues_since = ? WHERE repo = ?",
+            ("2026-03-01T00:00:00Z", REPO),
+        )
+        conn.commit()
+        conn.close()
+        candidate = self._candidate(floor="2026-01-10T00:00:00Z", active=1)
+        scan = self.scratch / "scan_stale"
+        scan.mkdir()
+        shutil.copy(candidate, scan / "history.db")
+        proc = subprocess.run(
+            [sys.executable, "-m", "zaxbygraph", "doctor", "--repo", REPO,
+             "--db", str(store), "--scan", str(scan), "--consolidate",
+             "--format", "json"],
+            capture_output=True, env=_child_env(), cwd=str(ROOT), timeout=180,
+        )
+        envelope = _parse_envelope(proc.stdout) or {}
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertIsNone((envelope.get("data") or {}).get("adopted"))
+
+    def test_active_floor_candidate_cannot_replace_healthy_empty_store(self) -> None:
+        """A completed empty corpus is healthy evidence, not fallback fodder."""
+        store = self._db("empty_store")
+        conn = connect(store)
+        conn.execute(
+            "INSERT INTO sync_state(repo, issues_since, last_full_sync_at)"
+            " VALUES (?, ?, ?)",
+            (REPO, STAMP, STAMP),
+        )
+        conn.commit()
+        conn.close()
+        candidate = self._candidate(floor="2026-01-10T00:00:00Z", active=1)
+        scan = self.scratch / "scan_empty"
+        scan.mkdir()
+        shutil.copy(candidate, scan / "history.db")
+        proc = subprocess.run(
+            [sys.executable, "-m", "zaxbygraph", "doctor", "--repo", REPO,
+             "--db", str(store), "--scan", str(scan), "--consolidate",
+             "--format", "json"],
+            capture_output=True, env=_child_env(), cwd=str(ROOT), timeout=180,
+        )
+        envelope = _parse_envelope(proc.stdout) or {}
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertIsNone((envelope.get("data") or {}).get("adopted"))
+        conn = connect(store)
+        try:
+            self.assertEqual(
+                0,
+                conn.execute(
+                    "SELECT COUNT(*) FROM items WHERE repo = ?", (REPO,)
+                ).fetchone()[0],
+            )
+        finally:
+            conn.close()
+
+    def test_active_floor_candidate_cannot_replace_healthy_store(self) -> None:
+        """A recoverable candidate is adoptable only as all-incomplete fallback."""
+        store = self._store()
+        candidate = self._candidate(floor="2026-01-10T00:00:00Z", active=1)
+        scan = self.scratch / "scan"
+        scan.mkdir()
+        shutil.copy(candidate, scan / "history.db")
+        proc = subprocess.run(
+            [sys.executable, "-m", "zaxbygraph", "doctor", "--repo", REPO,
+             "--db", str(store), "--scan", str(scan), "--consolidate",
+             "--format", "json"],
+            capture_output=True, env=_child_env(), cwd=str(ROOT), timeout=180,
+        )
+        envelope = _parse_envelope(proc.stdout) or {}
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertIsNone((envelope.get("data") or {}).get("adopted"))
+        conn = connect(store)
+        try:
+            self.assertEqual(
+                1,
+                conn.execute(
+                    "SELECT id FROM items WHERE repo = ? AND number = 1", (REPO,)
+                ).fetchone()["id"],
+            )
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

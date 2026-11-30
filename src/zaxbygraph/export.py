@@ -329,12 +329,18 @@ def _check_completeness(
         )
     pending = bool(state["full_sync_pending"])
     errored = state["last_error"] is not None
-    if require_complete and (pending or errored):
+    floor_active = (
+        "listing_floor_active" in state.keys()
+        and bool(state["listing_floor_active"])
+    )
+    if require_complete and (pending or errored or floor_active):
         why = []
         if pending:
             why.append("a full sync has not completed")
         if errored:
             why.append("the last sync recorded an error")
+        if floor_active:
+            why.append("an ordinary listing is incomplete or still running")
         raise ExportError(
             "incomplete_store",
             f"store for {repo} is incomplete: {'; '.join(why)}",
@@ -831,8 +837,17 @@ def write_corpus(
                 "corpus_sha256": corpus_sha256,
                 "store": {
                     "complete": not bool(state["full_sync_pending"])
-                    and state["last_error"] is None,
+                    and state["last_error"] is None
+                    and not (
+                        "listing_floor_active" in state.keys()
+                        and state["listing_floor_active"]
+                    ),
                     "full_sync_pending": int(state["full_sync_pending"]),
+                    "listing_floor_active": int(
+                        state["listing_floor_active"]
+                        if "listing_floor_active" in state.keys()
+                        else 0
+                    ),
                     "last_error": state["last_error"],
                     "schema_version": version,
                     "issues_since": state["issues_since"],

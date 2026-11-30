@@ -167,6 +167,38 @@ def _malformed_listing(list_raw: object) -> tuple[str | None, int | None]:
     return None, number
 
 
+def _pin_listing_floor(
+    conn: sqlite3.Connection, repo: str, candidate: str | None
+) -> bool:
+    """Persist the earliest recovery floor for incomplete listing coverage.
+
+    ``None`` is the from-beginning sentinel and dominates every timestamp. An
+    active floor therefore remains when it is earlier than a later failed
+    candidate, except that a run which must re-drain from the beginning keeps
+    that broader boundary. The caller owns the transaction so the pin can
+    commit with its failure observation.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
+    if "listing_floor_active" not in cols:
+        return False
+    row = conn.execute(
+        "SELECT listing_floor, listing_floor_active FROM sync_state WHERE repo = ?",
+        (repo,),
+    ).fetchone()
+    if row is not None and row["listing_floor_active"]:
+        current = row["listing_floor"]
+        if current is None or candidate is None:
+            candidate = None
+        else:
+            candidate = min(current, candidate)
+    conn.execute(
+        "UPDATE sync_state SET listing_floor = ?, listing_floor_active = 1"
+        " WHERE repo = ?",
+        (candidate, repo),
+    )
+    return True
+
+
 def _pin_malformed_floor(
     conn: sqlite3.Connection,
     repo: str,
@@ -185,27 +217,33 @@ def _pin_malformed_floor(
     False on a pre-v12 store (no floor columns); the caller still records and
     keeps the error.
     """
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
-    if "listing_floor_active" not in cols:
-        return False
     stamp = list_raw.get("updated_at") if isinstance(list_raw, dict) else None
     candidate = stamp if isinstance(stamp, str) and stamp else run_floor
-    row = conn.execute(
-        "SELECT listing_floor, listing_floor_active FROM sync_state WHERE repo = ?",
-        (repo,),
-    ).fetchone()
-    if row is not None and row["listing_floor_active"]:
-        current = row["listing_floor"]
-        if current is None or candidate is None:
-            candidate = None
-        else:
-            candidate = min(current, candidate)
-    conn.execute(
-        "UPDATE sync_state SET listing_floor = ?, listing_floor_active = 1"
-        " WHERE repo = ?",
-        (candidate, repo),
-    )
-    return True
+    return _pin_listing_floor(conn, repo, candidate)
+
+
+def _record_listing_interruption(
+    conn: sqlite3.Connection,
+    repo: str,
+    run_floor: str | None,
+    exc: BaseException,
+) -> None:
+    """Atomically retain an interrupted listing's coverage obligation.
+
+    Earlier rows may already have committed when a streaming listing fails.
+    Its ordinary error marker prevents an immediate false-complete verdict,
+    but a later ``sync --numbers`` can ingest an unrelated row and would
+    otherwise clear it. The recovery floor proves that only a successful
+    non-targeted re-drain can restore completeness.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _pin_listing_floor(conn, repo, run_floor)
+        set_last_error(conn, repo, _error_text(exc))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def _record_malformed_row(
@@ -1740,7 +1778,10 @@ def sync_repo(
     ingested_numbers: set[int] = set()
     last_number: int | None = None
     jsonl_handle: TextIO | None = None
+    listing_interrupted = False
+    force_reset_open = False
     try:
+        _ensure_state_row(conn, repo, include_patches, fetch_source)
         if force and numbers is None:
             # The force reset runs first so the pending marker below is
             # computed from the watermark this run will actually use.
@@ -1750,12 +1791,15 @@ def sync_repo(
             # non-NULL watermark to the floor), and if this run then fails
             # for an unrelated reason the floor must still be there for the
             # next one. It clears on a clean finish like any other run's.
+            # Keep this reset in the same transaction as the pre-listing
+            # coverage pin below.  Committing the reset first would create a
+            # crash window that falsely advertises a clean, from-zero store.
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE sync_state SET issues_since = NULL, last_error = NULL WHERE repo = ?",
                 (repo,),
             )
-            conn.commit()
-        _ensure_state_row(conn, repo, include_patches, fetch_source)
+            force_reset_open = True
 
         row = conn.execute(
             "SELECT issues_since, full_sync_pending, last_full_sync_at FROM sync_state WHERE repo = ?",
@@ -1801,6 +1845,25 @@ def sync_repo(
             # sync that never derived deletions) or fabricate candidates.
             # The from-the-beginning walk subsumes any recovery floor.
             since = None
+        if numbers is None and floor_cols:
+            # Listing items commit independently.  Make the coverage
+            # obligation visible *before* opening the iterator, so a reader
+            # between an item commit and a later transport failure cannot
+            # mistake a partial listing for a completed one.  This survives a
+            # crash; only a clean ordinary listing clears the floor.
+            if not force_reset_open:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                _pin_listing_floor(conn, repo, since)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        elif force_reset_open:
+            # Pre-v12 stores cannot carry a floor.  Preserve their existing
+            # compatibility behavior rather than leaving a write transaction
+            # open through the listing.
+            conn.commit()
         if numbers is not None:
             # Targeted refresh (issue #23): never starts or completes a full
             # sync, and the deletion oracle never runs. A corpus that has
@@ -1934,7 +1997,19 @@ def sync_repo(
                         jsonl_handle, state=run_state,
                     )
                 else:
-                    payloads = source.list_issues(walk_since)
+                    # Keep the source iterator boundary distinct from work on
+                    # an already delivered row. Only a listing fault proves
+                    # that this run left an un-drained coverage window; child
+                    # fetch faults retain their existing pending/error paths.
+                    def listing_payloads():
+                        nonlocal listing_interrupted
+                        try:
+                            yield from source.list_issues(walk_since)
+                        except GitHubError:
+                            listing_interrupted = True
+                            raise
+
+                    payloads = listing_payloads()
                 for payload in payloads:
                     batch = _batch(payload)
                     # A non-dict element cannot contribute bulk children; the
@@ -2380,6 +2455,10 @@ def sync_repo(
                 window = _rate_attrs(exc)
                 if window is None or attempts >= _MAX_RATE_WINDOWS:
                     raise
+                # This error was retried and the next walk will establish
+                # coverage again. Do not let a later non-listing failure pin
+                # a floor for an interruption that already recovered.
+                listing_interrupted = False
                 rate_window = window
                 attempts += 1
                 _rate_sleep(exc)
@@ -2505,6 +2584,11 @@ def sync_repo(
         # hit "cannot start a transaction within a transaction".
         if conn.in_transaction:
             conn.rollback()
+        if listing_interrupted and numbers is None:
+            try:
+                _record_listing_interruption(conn, repo, since, exc)
+            except sqlite3.Error:
+                pass  # a dying database cannot record; propagate the original
         if isinstance(exc, (GitHubError, SyncError)) and getattr(
             source, "_capabilities_from_cache", False
         ):

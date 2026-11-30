@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.6.1 hash=95a569f0a4d8f6da1ea3df7392fa77643a1bb18a800ac182d7c93fa723c5f67f -->
+<!-- zaxbygraph skill-version: 0.6.1 hash=d01ad89437d91c6f90add23fe387c70e18041ea2c04a7988ad4718e4ca9e757e -->
 
 # ZaxbyGraph
 
@@ -44,8 +44,16 @@ locked path as `sync`, and prints the MCP registration line
 (`claude mcp add zaxbygraph -- zaxbygraph mcp`).
 
 If a corpus exists but `complete: false` or `last_error` is non-null, the
-last sync stopped early — re-run the same `sync` (it resumes from the
-watermark) and do not draw conclusions from the DB until it finishes clean.
+last sync stopped early — including an ordinary listing that has committed a
+prefix but still has an active recovery floor. Re-run the same `sync`: it
+re-drains from that run's durable start floor (which may be broader than the
+advanced per-item watermark) and do not draw conclusions from the DB until it
+finishes clean.
+If a `--max-age` read fails after starting its refresh, its envelope carries
+`freshness.observation: "pre_refresh"`: interpret that freshness as the state
+seen before the failed attempt, not as proof that any partially committed
+items are covered. Re-run an ordinary `sync`; an exact-number refresh cannot
+settle an unfinished listing window.
 
 Then query. After a successful sync, **never** page `gh api --paginate` of
 issues, PRs, comments, or reviews into context — that spends exactly the context
@@ -135,9 +143,12 @@ registers it.
 - Stale reads (default threshold 15 minutes) answer immediately and start one
   background sync; `freshness.refreshing: true` tells you new data is landing.
   Use `graph_status` for sync progress. When a background refresh FAILS, the
-  store's sync_state is restored untouched, retries are suppressed for the
-  backoff window (`ZAXBYGRAPH_REFRESH_BACKOFF_S`, default 300 s), and reads
-  inside that window still answer from current data but carry
+  wrapper isolates an injected failure that made no sync writes; a real failed
+  ordinary listing instead retains its recovery floor and error, so the store
+  truthfully reads incomplete until a clean ordinary sync re-drains it. In
+  either case retries are suppressed for the backoff window
+  (`ZAXBYGRAPH_REFRESH_BACKOFF_S`, default 300 s), and reads inside that
+  window still answer from current data but carry
   `freshness.refresh_failed: "<reason>"` instead of `refreshing`.
   Note the `sync` tool's own envelope
   always carries `freshness.complete: false` (the job is async — freshness is

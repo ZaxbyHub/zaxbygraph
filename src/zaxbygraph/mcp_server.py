@@ -22,12 +22,13 @@ Disclosed boundaries:
   request — resolution falls through to the server --repo pin, then the
   server cwd's git origin, and a repo-less call that resolves nothing
   answers bad_request naming the repo argument.
-- A failed staleness refresh is ISOLATED: the store's sync_state row is
-  snapshot-restored after any failed run (a background failure never
-  poisons a previously-complete store), and re-arming is backed off for
-  ZAXBYGRAPH_REFRESH_BACKOFF_S seconds (default 300) — a suppressed read
-  reports freshness.refresh_failed instead of refreshing. The explicit
-  `sync` tool keeps normal error recording (issue #71 C3).
+- An injected no-write staleness-refresh failure is ISOLATED: its sync_state
+  row is snapshot-restored and re-arming is backed off for
+  ZAXBYGRAPH_REFRESH_BACKOFF_S seconds (default 300). A real failed ordinary
+  listing retains its recovery floor and error instead of restoring a
+  false-complete snapshot; a suppressed read reports freshness.refresh_failed
+  instead of refreshing. The explicit `sync` tool keeps normal error
+  recording (issue #71 C3).
 """
 
 from __future__ import annotations
@@ -424,20 +425,58 @@ def _restore_sync_state(db_path, slug: str, snapshot: dict | None) -> None:
     restoration, not flag-threading). A None snapshot restores the
     no-row state (the failed run may have created one)."""
     conn = connect(db_path)
+    key = snapshot.get("repo", slug) if snapshot is not None else slug
     try:
+        # Serialize the observation and restoration.  In particular, another
+        # ordinary sync must not be able to pin its floor between our probe and
+        # the snapshot UPDATE.
+        conn.execute("BEGIN IMMEDIATE")
+        table_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(sync_state)")
+        }
+        floor_columns = "listing_floor_active" in table_columns
+        current = None
+        if floor_columns:
+            current = conn.execute(
+                "SELECT listing_floor, listing_floor_active, last_error"
+                " FROM sync_state WHERE repo = ?",
+                (key,),
+            ).fetchone()
+        current_active = current is not None and bool(current["listing_floor_active"])
+        snapshot_active = bool(snapshot and snapshot.get("listing_floor_active"))
+        preserve_floor = floor_columns and (current_active or snapshot_active)
         if snapshot is None:
-            conn.execute("DELETE FROM sync_state WHERE repo = ?", (slug,))
+            if not preserve_floor:
+                conn.execute("DELETE FROM sync_state WHERE repo = ?", (key,))
         else:
-            key = snapshot.get("repo", slug)
-            columns = [c for c in snapshot if c != "repo"]
+            restore_columns = [c for c in snapshot if c != "repo"]
             assignments = ", ".join(
-                f'"{c.replace(chr(34), chr(34) * 2)}" = ?' for c in columns
+                f'"{c.replace(chr(34), chr(34) * 2)}" = ?'
+                for c in restore_columns
             )
             conn.execute(
                 f"UPDATE sync_state SET {assignments} WHERE repo = ?",
-                [snapshot[c] for c in columns] + [key],
+                [snapshot[c] for c in restore_columns] + [key],
+            )
+        if preserve_floor:
+            floor_candidates = []
+            if current_active:
+                floor_candidates.append(current["listing_floor"])
+            if snapshot_active:
+                floor_candidates.append(snapshot.get("listing_floor"))
+            floor = None if None in floor_candidates else min(floor_candidates)
+            # A new active floor carries its own failure error; otherwise the
+            # restored snapshot's error remains authoritative.
+            error = current["last_error"] if current_active else snapshot.get("last_error")
+            conn.execute(
+                "UPDATE sync_state SET listing_floor = ?, listing_floor_active = 1,"
+                " last_error = ? WHERE repo = ?",
+                (floor, error, key),
             )
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -2977,6 +3016,10 @@ def _output_schema_for(tool_name: str) -> dict:
                     "synced_at": _STR_NULL,
                     "age_s": _INT_NULL,
                     "complete": _BOOL,
+                    "observation": {
+                        "type": "string",
+                        "enum": ["pre_refresh"],
+                    },
                     "refreshed": _BOOL,
                     "refreshing": _BOOL,
                     "refresh_failed": _STR_NULL,
