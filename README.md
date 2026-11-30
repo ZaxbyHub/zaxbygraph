@@ -191,7 +191,19 @@ inspected
 schema validation; a divergent candidate that is not the winner is not
 schema-probed — it is simply not adopted. If the winner itself is refused,
 nothing is adopted and the next candidate is NOT tried: the report says why
-nothing was adopted instead of falling back.
+nothing was adopted instead of falling back. If there is no complete candidate
+and the destination is itself incomplete, consolidation may instead adopt the
+freshest non-empty candidate with an active listing recovery floor so that
+specific pending obligation can be folded; a generic incomplete candidate is
+never eligible for this fallback, and an active-floor candidate never replaces
+a complete destination, including a completed empty corpus. Selection is a
+read-only snapshot: immediately before the transactional replacement, doctor
+takes the destination's sync lock and rechecks both the staged candidate and
+destination. A complete candidate must still be floor-free and must not be
+older than a complete destination (equal-watermark adoption remains a valid
+merge); an active-floor fallback must still be strictly newer than its
+incomplete destination. A lock holder or either lost race
+refuses consolidation and leaves both DBs untouched.
 `where`'s `db`/`exists`/`items`/`watermark`/`complete` describe the
 user-level store for the slug, while `serving` names the DB reads
 actually use (they differ while a legacy DB is being served);
@@ -202,7 +214,7 @@ a dead machine (different host) is never stolen; delete
 `<db>.sync.lock` by hand to clear it. `doctor --db` overrides the
 consolidation DESTINATION (the store), not the scan sources.
 Doctor also reports the runtime SQLite library version and a read-only
-`journal_mode` for every readable candidate. Its WAL-reset advisory links to
+`journal_mode` for every inspected candidate. Its WAL-reset advisory links to
 the upstream matrix and is deliberately only a recovery-planning hint: a
 version or journal mode cannot prove database damage, and vendor backports may
 not change the reported version.
@@ -583,7 +595,7 @@ zaxbygraph sync --repo OWNER/REPO [--force] [--numbers N,M] [--include-patches] 
 | `--source` | `graphql` (default) or `rest`. Both stream the listing one page per call and commit each page as it arrives; `graphql` additionally fetches each page's comments, reviews, review comments, files and pull details in bulk GraphQL queries (one per up to 40 items, so a full 100-item page costs about three), with a per-item REST fallback for any connection that overflowed its page. The GraphQL query travels on stdin, and a cached capability probe (one introspection per host+gh version, persisted in the store's `meta` table) omits root fields the host's schema lacks — so drift on a field known at probe time cannot abort a sync. Caveats: drift on *nested* selections, or drift that appears *after* the probe was cached, can still produce a fatal validation error (a fatal error while running on a cached map clears the cache so the next sync re-probes); a probe that itself fails logs `probe failed:` to `fetch_log` and continues with the full field set. A runtime per-field error drops only that section for the affected items (rate-limit errors always surface to the retry ladder). Patches always come from REST (`pulls/{n}/files`), so `--include-patches` forces that fallback for files.  A run that states no source inherits the store's recorded profile (`sync_state.fetch_source`), so a deliberately-rest store never profile-drifts; stating `--source` re-stamps the profile. |
 | `--wait` | Wait for the sync lock instead of returning `joined: true` when another sync holds it. |
 | `--force` | Ignore the watermark and do a full pull. Needed when you suspect updates that did not bump `updated_at` (review-only changes), and required to backfill patches after a no-patch sync. |
-| `--numbers N,M` | Refresh exactly these items (GraphQL source: through the bulk children path; `--source rest` fetches each item's children per item over REST). Each token must be a canonical issue number: ASCII digits only (a sign, an underscore, or a non-ASCII digit is refused), at least `1` (issue numbers start at 1), and leading zeros are accepted and normalized (`007` means 7); an oversized digit run is refused the same way rather than raising. The watermark and freshness stamps are untouched, the deletion oracle never runs, and the run never completes a full sync: a store that has never had one stays marked pending, so a numbers-only corpus reads incomplete. A targeted run that ingests nothing leaves a previous `last_error` standing. A number that 404/410s marks that stored item `deleted` (recorded in the sidecar); a never-stored missing number only leaves a `fetch_log` note. Cannot be combined with `--force`. |
+| `--numbers N,M` | Refresh exactly these items (GraphQL source: through the bulk children path; `--source rest` fetches each item's children per item over REST). Each token must be a canonical issue number: ASCII digits only (a sign, an underscore, or a non-ASCII digit is refused), at least `1` (issue numbers start at 1), and leading zeros are accepted and normalized (`007` means 7); an oversized digit run is refused the same way rather than raising. The watermark and freshness stamps are untouched, the deletion oracle never runs, and the run never completes a full sync: a store that has never had one stays marked pending, so a numbers-only corpus reads incomplete. A targeted run cannot clear an active ordinary-listing recovery floor, and one that ingests nothing leaves a previous `last_error` standing. A number that 404/410s marks that stored item `deleted` (recorded in the sidecar); a never-stored missing number only leaves a `fetch_log` note. Cannot be combined with `--force`. |
 | `--include-patches` | Store unified diffs in `pr_files.patch`. A fresh store starts without patches — they dominate the database size — but a store that has stored patches keeps storing them on later runs (the recorded flag is inherited, and there is no `--no-patches`; disclosed in the PR body). |
 | `--jsonl [DIR]` | Also append one `item_bundle` record per ingested item to `DIR/events.jsonl` (default: a `jsonl/` directory beside the database). Each record is an envelope `{"resource": "item_bundle", "payload": {...}}` whose payload carries `number`, `item`, `pull`, every child section, the timeline, `children_complete` (the exact per-section completeness map the ingest saw, since schema v8), and `gone`/`gone_status` (present on every bundle; `gone: true` marks a recorded deletion, with `gone_note` carrying the exact deletion reason). Every deletion shape is recorded — first-sighting 404/410, an already-stored item that later disappears, the deletion oracle, and targeted refreshes. **Do not deduplicate bundles by `(number, item.updated_at)`**: that pair is not unique — a resumed sync may duplicate lines (collapse only *adjacent* byte-identical records for a number), and distinct same-timestamp observations are real history that LAST-WINS would silently discard. Replay (`JsonlReplaySource`, in the repository's `tests/replay.py`, not part of the installed package) treats bundles as ordered observations, keeps nonconsecutive repeats, serves each version with its own children, applies `children_complete` verbatim, and fails pre-v8 bundles (no `children_complete` key) closed so replay never fabricates deletion evidence the original run did not observe. Replay does not support `--include-patches` replays. The format replaced the pre-0.4.x per-resource records — pre-upgrade `events.jsonl` files contain no bundles and cannot be replayed (start a fresh sidecar file). Releases are appended as separate `release` records. |
 
@@ -1021,11 +1033,12 @@ zaxbygraph mcp [--stale-seconds N]
   threshold (`--stale-seconds`, default 900, env
   `ZAXBYGRAPH_MCP_STALE_SECONDS`), the answer still comes from current data
   and one background incremental sync starts (guarded by the sync lock);
-  `freshness.refreshing` is `true` on the answer that started or joined a background refresh; the key is absent otherwise (it never reads `false`).
-  A background refresh that FAILS is isolated from the store (its
-  `sync_state` writes are restored to the pre-run snapshot, so a complete
-  store stays complete), retries for that store are suppressed for the
-  backoff window (`ZAXBYGRAPH_REFRESH_BACKOFF_S`, default 300 s), and reads
+  `freshness.refreshing` is `true` on the answer that started or joined a background refresh; the key is absent otherwise (it never reads `false`). While it is `true`, `complete: false` is expected for the ordinary refresh in progress, not evidence that the prior sync stopped early.
+  An injected background failure that made no sync writes is restored to its
+  pre-run snapshot. A real ordinary listing failure instead retains its
+  recovery floor and error, so the store honestly becomes incomplete until a
+  clean ordinary sync re-drains it. Retries for that store are suppressed for
+  the backoff window (`ZAXBYGRAPH_REFRESH_BACKOFF_S`, default 300 s), and reads
   inside the window still answer from current data but carry
   `freshness.refresh_failed: "<reason>"` instead of `refreshing`.
 
@@ -1115,7 +1128,8 @@ Machine-readable rules, worth knowing before scripting against this:
   JSON output is a single
   self-describing object: `{"ok": true|false, "db": "<path>", "repo": "<slug>",
   "freshness": {"synced_at": iso|null, "age_s": secs|null, "complete": bool,
-                 "refreshed": true only after a --max-age refresh},
+                 "refreshed": true only after a --max-age refresh,
+                 "observation": "pre_refresh" only on a failed attempted refresh},
   "data": <payload>, "truncated": bool, "version": "0.3"}` - plus
   `"error": {"code", "message",
   "hint"?}` on failures. `version` names the envelope contract (added
@@ -1426,6 +1440,17 @@ processes before retrying.
 
 Invariants that tests enforce, and that changes must not regress, are listed in
 [`AGENTS.md`](AGENTS.md).
+
+### Doctor journal diagnostics
+
+For each scanned candidate, `doctor` returns nullable `journal_mode` and
+`journal_mode_scope`. These are inspection observations, not a synonym for
+whether the candidate is ultimately readable: an inspected candidate that
+later fails adoption retains its observation. Candidates that disappear during
+identity checks or cannot be inspected set both fields to `null`. A completed
+inspection sets the scope to `"inspection_copy_connection"`; its mode is
+observed on the isolated inspection copy, not the source database's
+connection-local setting (such as `MEMORY`, `OFF`, `PERSIST`, or `TRUNCATE`).
 
 ## License
 

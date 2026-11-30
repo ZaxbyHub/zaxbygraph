@@ -127,9 +127,7 @@ def _freshness(conn: sqlite3.Connection | None, slug: str | None) -> dict:
         return out
     try:
         row = conn.execute(
-            "SELECT last_full_sync_at, last_incr_sync_at, full_sync_pending,"
-            " last_error FROM sync_state WHERE lower(repo) = ?",
-            (slug,),
+            "SELECT * FROM sync_state WHERE lower(repo) = ?", (slug,)
         ).fetchone()
     except sqlite3.Error:
         return out
@@ -144,7 +142,14 @@ def _freshness(conn: sqlite3.Connection | None, slug: str | None) -> dict:
             out["age_s"] = max(0, int((datetime.now(timezone.utc) - parsed).total_seconds()))
         except ValueError:
             out["age_s"] = None
-    out["complete"] = not row["full_sync_pending"] and row["last_error"] is None
+    out["complete"] = (
+        not row["full_sync_pending"]
+        and row["last_error"] is None
+        and not (
+            "listing_floor_active" in row.keys()
+            and row["listing_floor_active"]
+        )
+    )
     return out
 
 
@@ -474,6 +479,16 @@ def emit_result(
     # --max-age refreshed the store on this invocation (issue #31 AC5): the
     # flag is stamped by _refresh_if_stale and merged into every dispatcher's
     # freshness block here, the one shared envelope builder.
+    if (
+        error is not None
+        and getattr(args, "_refresh_failed", False)
+        and freshness is None
+        and conn is None
+        and _INVOCATION.get("freshness") is not None
+    ):
+        # This is a pre-refresh snapshot, not a post-failure inspection.
+        # The label is additive, so success envelopes remain byte-stable.
+        freshness = {**_INVOCATION["freshness"], "observation": "pre_refresh"}
     if getattr(args, "_refreshed", False):
         if freshness is None:
             if (
@@ -933,12 +948,22 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
                     refresh_source = (
                         raw_source if raw_source in ("graphql", "rest") else "graphql"
                     )
-                    _run_refresh_sync(
-                        conn,
-                        slug,
-                        include_patches=refresh_patches,
-                        source_name=refresh_source,
-                    )
+                    # A failed refresh can commit some rows before its error
+                    # is recorded. Mark the eventual error envelope as a
+                    # pre-refresh observation rather than a post-failure one.
+                    try:
+                        _run_refresh_sync(
+                            conn,
+                            slug,
+                            include_patches=refresh_patches,
+                            source_name=refresh_source,
+                        )
+                    except BaseException:
+                        # Only the refresh's own failure makes the invocation
+                        # snapshot pre-refresh.  A later command failure must
+                        # describe the successfully refreshed state instead.
+                        setattr(args, "_refresh_failed", True)
+                        raise
                 except _EnvironmentGuard as exc:
                     # Non-retryable environment guards (schema too new,
                     # SQLite floor) exit 2 like the sync path (PR review);
@@ -3180,8 +3205,7 @@ def cmd_where(args: argparse.Namespace) -> int:
             conn = open_existing(store_path)
             try:
                 row = conn.execute(
-                    "SELECT issues_since, last_error, full_sync_pending FROM sync_state"
-                    " WHERE lower(repo) = ?",
+                    "SELECT * FROM sync_state WHERE lower(repo) = ?",
                     (repo,),
                 ).fetchone()
                 items = int(
@@ -3195,7 +3219,14 @@ def cmd_where(args: argparse.Namespace) -> int:
                 conn.close()
             if row is not None:
                 watermark = row["issues_since"]
-                complete = not row["full_sync_pending"] and row["last_error"] is None
+                complete = (
+                    not row["full_sync_pending"]
+                    and row["last_error"] is None
+                    and not (
+                        "listing_floor_active" in row.keys()
+                        and row["listing_floor_active"]
+                    )
+                )
                 exists = True
         except sqlite3.DatabaseError as exc:
             # A corrupt/unreadable store must stay distinguishable from a

@@ -386,15 +386,14 @@ def _actionable_stderr(stderr: bytes) -> str:
 
 def _check_completeness(conn: sqlite3.Connection, repo: str) -> None:
     """Refuse incomplete stores (issue #34 AC2). Completeness is derived on
-    the staged backup (finding 9): full_sync_pending must be 0 and last_error
-    must be NULL, both read from the STAGED connection.
+    the staged backup (finding 9): full_sync_pending must be 0, last_error
+    must be NULL, and no ordinary listing may have an active recovery floor.
 
     Reads are canonical (issue #91): every case-variant state row of the
     manifest repo participates, and ANY pending marker or error makes the
     store incomplete (conservative, deterministic)."""
     rows = conn.execute(
-        "SELECT full_sync_pending, last_error FROM sync_state"
-        " WHERE lower(repo) = ?",
+        "SELECT * FROM sync_state WHERE lower(repo) = ?",
         (repo.lower(),),
     ).fetchall()
     if not rows:
@@ -405,11 +404,16 @@ def _check_completeness(conn: sqlite3.Connection, repo: str) -> None:
         )
     pending = max(int(row["full_sync_pending"] or 0) for row in rows)
     errors = [row["last_error"] for row in rows if row["last_error"] is not None]
-    if pending or errors:
+    floor_active = any(
+        "listing_floor_active" in row.keys() and row["listing_floor_active"]
+        for row in rows
+    )
+    if pending or errors or floor_active:
         raise SnapshotError(
             "store_incomplete",
             f"store for {repo} is incomplete (full_sync_pending="
-            f"{pending}, last_error={errors[0] if errors else None!r})",
+            f"{pending}, listing_floor_active={floor_active}, "
+            f"last_error={errors[0] if errors else None!r})",
             hint="snapshot publish refuses incomplete stores (issue #34 AC2)",
         )
 

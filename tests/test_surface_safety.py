@@ -93,7 +93,8 @@ def _sync_state_row(db_path: Path) -> dict:
     check = connect_readonly_query(db_path)
     try:
         row = check.execute(
-            "SELECT last_error, full_sync_pending, last_full_sync_at, issues_since, item_count"
+            "SELECT last_error, full_sync_pending, last_full_sync_at, issues_since, item_count,"
+            " listing_floor, listing_floor_active"
             " FROM sync_state WHERE repo = ?",
             (REPO,),
         ).fetchone()
@@ -294,7 +295,9 @@ class _BlockingFailRunner:
 
 
 class RefreshBackoffTests(unittest.TestCase):
-    """AC3: a failing background refresh leaves a complete store's complete/last_error untouched, reports a refresh_failed reason, and starts no other refresh for that store until a backoff elapses."""
+    """AC3: an injected no-write refresh is isolated, while a real failed
+    ordinary listing retains its durable incomplete floor/error; both are
+    backed off so stale reads do not storm the source."""
 
     def test_failed_refresh_does_not_poison_or_storm(self) -> None:
         self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -304,17 +307,14 @@ class RefreshBackoffTests(unittest.TestCase):
         # --- Amend legs (fix-plan v3, CF-B): production-like RED evidence ---
         problems = _Problems()
 
-        # (a) Production-like failure: the runner is a REAL sync_repo call
-        # (the repo-sync entry the MCP layer wraps) whose source fails AFTER
-        # sync_repo has recorded the failure into sync_state. The
-        # refresh-isolation wrapper (CF-B: snapshot the sync_state row, restore
-        # it on ANY failed run) must keep a previously-complete store's state
-        # UNCHANGED. RED at base because the wrapper does not exist yet: the
-        # real failing run leaves last_error='HTTP 502...' behind.
+        # (a) Production-like failure: the runner is a REAL ordinary sync.
+        # Its source fails after sync_repo pinned the listing floor, so #107
+        # intentionally preserves that error and incomplete obligation rather
+        # than restoring a false-complete snapshot.
         prod_db = _seed_scratch_db(root / "prod-fail.db", lambda src: src.add_issue(issue(1)))
         _force_stale(prod_db)
         prod_runner = _RealSyncFailRunner()
-        with problems.leg("a: REAL sync_repo failure leaves a complete store untouched"):
+        with problems.leg("a: REAL sync_repo failure preserves the listing obligation"):
             pin_env_for(self, root, db=prod_db)
             prod_session = McpSession(self, cwd=str(root), repo=REPO, db=str(prod_db), stale_after_s=0, sync_runner=prod_runner)
             self.addCleanup(prod_session.stop)
@@ -327,20 +327,19 @@ class RefreshBackoffTests(unittest.TestCase):
             self.assertEqual(len(prod_runner.calls), 1, "AC3(a): the stale read must drive the REAL sync_repo seam exactly once")
             _wait_jobs_settled(prod_db)
             row = _sync_state_row(prod_db)
-            self.assertIsNone(row.get("last_error"), f"AC3(a): a REAL failing background refresh mutates sync_state (set_last_error) before raising; the refresh-isolation wrapper must restore the snapshot so last_error stays clean in a previously-complete store -- got {row.get('last_error')!r}")
-            self.assertFalse(bool(row.get("full_sync_pending")), f"AC3(a): a failed background refresh must not mark a previously-complete store pending; sync_state={row!r}")
+            self.assertIn("HTTP 502", str(row.get("last_error")), f"AC3(a): the real listing failure must remain visible; sync_state={row!r}")
+            self.assertTrue(bool(row.get("listing_floor_active")), f"AC3(a): a real ordinary listing failure must retain its recovery floor; sync_state={row!r}")
             self.assertIsNotNone(row.get("last_full_sync_at"), f"AC3(a): the completed full-sync stamp must survive the failed refresh; sync_state={row!r}")
             prod_session.stop()
 
         # (b) Previously-complete EMPTY store (complete=true, zero items, NULL
-        # watermark): a failed stale refresh must keep it complete. The NULL
-        # watermark is the trap — the real sync_repo marks full_sync_pending=1
-        # the moment a from-scratch walk begins, so at base the failed refresh
-        # flips the complete empty store incomplete.
+        # watermark): a failed stale refresh must retain the from-beginning
+        # floor. The NULL watermark is the trap — the active NULL floor is the
+        # durable evidence that the attempted ordinary listing did not finish.
         empty_db = _seed_scratch_db(root / "empty-complete.db", lambda src: None)
         _force_stale(empty_db)
         empty_runner = _RealSyncFailRunner()
-        with problems.leg("b: failed refresh keeps a complete EMPTY store complete"):
+        with problems.leg("b: failed refresh marks a complete EMPTY store incomplete"):
             pre = _sync_state_row(empty_db)
             self.assertIsNone(pre.get("issues_since"), f"fixture: the empty store carries a NULL watermark; sync_state={pre!r}")
             self.assertIsNotNone(pre.get("last_full_sync_at"), f"fixture: the empty store completed a full sync (complete=true); sync_state={pre!r}")
@@ -357,8 +356,9 @@ class RefreshBackoffTests(unittest.TestCase):
             self.assertEqual(len(empty_runner.calls), 1, "AC3(b): the stale read must drive the REAL sync_repo seam exactly once")
             _wait_jobs_settled(empty_db)
             row = _sync_state_row(empty_db)
-            self.assertIsNone(row.get("last_error"), f"AC3(b): a failed refresh against a previously-complete EMPTY store must not write last_error; got {row.get('last_error')!r}")
-            self.assertFalse(bool(row.get("full_sync_pending")), "AC3(b): the empty store's NULL watermark must not let a FAILED refresh flip full_sync_pending on -- complete must stay true after a failed stale refresh")
+            self.assertIn("HTTP 502", str(row.get("last_error")), f"AC3(b): the real listing failure must remain visible; sync_state={row!r}")
+            self.assertTrue(bool(row.get("listing_floor_active")), f"AC3(b): the empty store must retain a from-beginning recovery floor; sync_state={row!r}")
+            self.assertIsNone(row.get("listing_floor"), f"AC3(b): a failed full listing must replay from the beginning; sync_state={row!r}")
             self.assertIsNotNone(row.get("last_full_sync_at"), f"AC3(b): the completed full-sync stamp must survive; sync_state={row!r}")
             empty_session.stop()
 
@@ -431,7 +431,9 @@ class RefreshBackoffTests(unittest.TestCase):
 
         self.assertFalse(
             problems,
-            "AC3 amend (fix-plan v3 CF-B): a failed background refresh must be isolated from the store, backed off, and honestly reported:\n- " + "\n- ".join(problems),
+            "AC3: mocked no-write refresh failures remain isolated; real failed"
+            " ordinary listings preserve their recovery evidence; both are"
+            " backed off and honestly reported:\n- " + "\n- ".join(problems),
         )
 
         # --- Original legs (unchanged) ---------------------------------------

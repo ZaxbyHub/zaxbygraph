@@ -14,6 +14,16 @@ the self-describing envelope documented in the README ("Output and error
 contract"): `{ok, db, repo, freshness, data, truncated, version}`, plus
 `error: {code, message, hint?}` on failures.
 
+When a CLI `--max-age` refresh was attempted and fails, the envelope keeps
+the freshness captured before that refresh and adds
+`freshness.observation: "pre_refresh"`. This distinguishes that snapshot from
+the partial writes the failed sync may already have committed. MCP declares
+the same optional freshness field in every tool output schema; its stale-read
+refresh is asynchronous and isolated, so a normal MCP read reports current
+data rather than this CLI error-envelope case; while that ordinary listing is
+in progress, its durable recovery floor makes `freshness.complete` false until
+it finishes cleanly.
+
 ## Conventions
 
 - All timestamps are GitHub's ISO-8601 UTC strings (`2026-01-03T05:40:10Z`),
@@ -432,6 +442,18 @@ deletion. The mechanism that does close it:
   (`listing_floor`/`listing_floor_active`), keeps
   `full_sync_pending`, and suppresses the clean finish — so, when the
   cap trips, the run never claims coverage it did not achieve.
+- **a transport failure while streaming the listing pins the same floor
+  (issue #107).** Rows delivered before the failure are durable, but the
+  remainder of the window is unknown. The run records its error and retains
+  the run-start floor (or an earlier active floor), so `status` continues to
+  report incomplete and `export-corpus --require-complete` refuses the
+  corpus. An exact-number `sync --numbers` refresh may update the requested
+  item, but it cannot clear this obligation or its error because it never
+  re-drains the listing. Only a clean ordinary listing clears the floor and
+  returns the corpus to complete. This applies to an MCP stale-read refresh
+  too: its background wrapper still isolates an injected failure that made no
+  sync writes, but it must retain the floor and error from a real ordinary
+  listing failure rather than restore a false-complete snapshot.
 - **a listing row that cannot be parsed pins the same floor (issue #88).**
   A row the sync cannot ingest — a non-dict element, a missing or
   non-integer `number`, a missing or invalid `id` — is skipped AND
@@ -603,11 +625,11 @@ One row per repo. What `zaxbygraph status` reads.
 | `edge_count` | INTEGER | |
 | `include_patches` | INTEGER | `1` if patches were stored, so a later run can tell a genuine no-patch state from a not-yet-backfilled one. |
 | `fetch_source` | TEXT | v11. The fetch source this store's profile deliberately uses — `graphql` or `rest` — stamped at listing-sync start whenever a run EXPLICITLY stated a source (`--source`, or the `--max-age` refresh honoring the stored value); a run that did not state one (a plain `sync`, a targeted `--numbers` run without `--source`, the MCP surface) never rewrites the stamp, so a store deliberately kept on `--source rest` stays rest until the operator says otherwise. `NULL` on pre-v11 stores or where never recorded, which every reader treats as the documented graphql default. The `--max-age` refresh re-reads it under the sync lock and re-stamps the concrete value it honored; a mid-run GraphQL→REST degradation is a transient fact of one run and never rewrites the stamp. Consolidation adopts a post-v11 candidate's value with its sync_state row; a pre-v11 candidate leaves the column NULL. |
-| `full_sync_pending` | INTEGER | `1` while a full sync has been started but not completed by any clean run, AND whenever any open obligation exists — a `sync_pending` row (torn or deletion, including a torn debt from an incremental run) or a malformed listing row the run skipped (issue #88); also set by a targeted `sync --numbers` run against a store that has never completed a full sync, so a numbers-only corpus reads incomplete. `status` derives `complete` = `full_sync_pending = 0 AND last_error IS NULL` per repo. |
+| `full_sync_pending` | INTEGER | `1` while a full sync has been started but not completed by any clean run, AND whenever any open obligation exists — a `sync_pending` row (torn or deletion, including a torn debt from an incremental run) or a malformed listing row: the sync skipped a listing row it could not parse (issue #88); also set by a targeted `sync --numbers` run against a store that has never completed a full sync, so a numbers-only corpus reads incomplete. `status` derives `complete` only when `full_sync_pending = 0`, `last_error IS NULL`, **and** `listing_floor_active = 0` (when that v12 column exists) per repo. |
 | `rate_limit_remaining` | INTEGER | `0` when the last clean run observed its budget at the floor (it slept a window through, or proceeded with the floor already reached); `NULL` when the run saw no rate limit. The reset instant is in `rate_limit_reset_at`. |
 | `rate_limit_reset_at` | TEXT | When that window resets (verbatim from the source); `NULL` when the run saw no rate limit. |
-| `listing_floor` | TEXT | v12. The window a run that never quiesced — or that skipped a listing row it could not parse (issue #88) — must re-drain: the earlier of this and `issues_since`. `NULL` **with** `listing_floor_active = 1` is a full run's floor — re-drain from the beginning, which subsumes any timestamp. Cleared by the next clean, SKIP-FREE **non-targeted** finish (`sync --numbers` never re-drains the listing, so it never clears the floor, and a run that skipped a malformed row keeps the pin until a skip-free run) — the floor tracks LISTING completeness (quiescence plus parseable rows), so an item-level `sync_pending` obligation that outlives the same finish is retried through its own seam and does not keep the floor standing — and folded by `doctor --consolidate` (earliest of the store's and the candidate's). |
-| `listing_floor_active` | INTEGER | v12. `1` while an unresolved listing floor stands (a quiescence failure or a malformed-row skip, issue #88). The next non-targeted run raises a stale watermark to the floor (a targeted refresh never moves the watermark at all, never clears the floor, and cannot clear `last_error` while the flag is set); a `NULL` watermark is never narrowed by it (from-the-beginning already covers the floor's window), so `--force` still re-reads everything. |
+| `listing_floor` | TEXT | v12. The window an ordinary listing must re-drain: it is activated atomically **before** its iterator can commit an item, then remains after any ordinary-run failure or crash (including transport, child-fetch, non-quiescence, or malformed-listing faults). The next listing uses the earlier of this and `issues_since`; this run-start floor deliberately takes precedence over a later malformed-row timestamp, so recovery may replay a broader window. `NULL` **with** `listing_floor_active = 1` is a full run's floor — re-drain from the beginning, which subsumes any timestamp. While active, the store is incomplete even if `last_error` has not yet been recorded; strict export and snapshot publishing refuse it. Cleared only by the next clean, SKIP-FREE **non-targeted** finish (`sync --numbers` never re-drains the listing, so it never clears the floor). The floor tracks LISTING completeness (quiescence plus parseable rows), so an item-level `sync_pending` obligation that outlives the same finish is retried through its own seam and does not keep the floor standing — and folded by `doctor --consolidate` (earliest of the store's and the candidate's). |
+| `listing_floor_active` | INTEGER | v12. `1` from the start of every ordinary non-targeted sync until its clean, SKIP-FREE finish; it therefore remains `1` after any ordinary-run failure or crash (including transport, child-fetch, non-quiescence, or malformed-listing faults). The next non-targeted run raises a stale watermark to the floor (a targeted refresh never moves the watermark at all, never clears the floor, and cannot clear `last_error` while the flag is set); a `NULL` watermark is never narrowed by it (from-the-beginning already covers the floor's window), so `--force` still re-reads everything. |
 
 The three counts are recomputed when a sync run finishes (and by
 `doctor --consolidate` and the schema migrations), not per ingested item:
@@ -742,7 +764,7 @@ the FTS queries simply run against porter stemming they may not expect.
 
 `doctor` also emits read-only SQLite recovery diagnostics: the current
 library version at `data.sqlite.library_version`, the observed `journal_mode`
-for each readable candidate, and a WAL-reset advisory with the upstream source
+for each inspected candidate, and a WAL-reset advisory with the upstream source
 and fixed-release matrix. These fields are operational evidence, not a damage
 verdict: a database does not record which SQLite library wrote it, and a vendor
 may backport a fix without changing the reported version.
@@ -1021,6 +1043,18 @@ tables named after `FROM` or `JOIN` are in scope, so a table that appears
 only as a later member of a comma-joined `FROM` list is not attributed. The
 pass shares the statement's deadline: an expiry converts to the coded
 `timeout`, never a hint computed after the budget ended.
+
+## Doctor journal diagnostics
+
+`doctor` opens an isolated copy of each inspectable candidate before
+inspecting it. `journal_mode` and `journal_mode_scope` describe that inspection,
+not whether the candidate is ultimately readable: a candidate that later fails
+adoption retains its observation. Candidates that disappear during identity
+checks or cannot be inspected report both fields as `null`. A completed
+inspection reports `journal_mode_scope: "inspection_copy_connection"`. The
+observed mode must not be read as the source database's connection-local mode
+(`MEMORY`, `OFF`, `PERSIST`, or `TRUNCATE`); the fields are recovery context,
+not a diagnosis of source damage.
 
 ## Derived reads (issues #29, #30)
 

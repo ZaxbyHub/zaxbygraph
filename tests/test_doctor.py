@@ -48,7 +48,9 @@ from test_migrations import V1_SCHEMA_SQL
 from zaxbygraph.cli import main
 from zaxbygraph.db import CURRENT_USER_VERSION, connect, init_schema
 from zaxbygraph.doctor import (
+    _UnreadableCandidate,
     _strip_inline_code,
+    doctor,
     inspect,
     sqlite_recovery_diagnostics,
 )
@@ -165,14 +167,18 @@ class DoctorTests(unittest.TestCase):
 
         A database image does not carry the SQLite library that last wrote it,
         so doctor reports the current runtime once and each scanned image's
-        read-only journal mode separately. The supported backport releases
-        and a vendor-formatted version exercise both sides of the advisory.
+        inspection-copy journal-mode observation separately. Connection-local
+        modes such as MEMORY are not reported as source-session facts. The
+        supported backport releases and a vendor-formatted version exercise
+        both sides of the advisory.
         """
         wal = self.scan_a / "fresh" / "history.db"
         delete = self.scan_b / "stale" / "history.db"
+        memory = self.scan_b / "session-local" / "history.db"
         self._seed_complete(wal, [(501, "wal corpus", "2026-01-01T00:00:00Z")])
         self._seed_complete(delete, [(502, "delete corpus", "2026-01-02T00:00:00Z")])
-        for path, mode in ((wal, "WAL"), (delete, "DELETE")):
+        self._seed_complete(memory, [(503, "memory corpus", "2026-01-03T00:00:00Z")])
+        for path, mode in ((wal, "WAL"), (delete, "DELETE"), (memory, "MEMORY")):
             conn = sqlite3.connect(str(path))
             try:
                 got = conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0]
@@ -196,8 +202,14 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("do not establish database damage", advisory["note"])
         journal_modes = {entry["path"]: entry["journal_mode"]
                          for entry in data["scanned"]}
+        journal_scopes = {entry["path"]: entry["journal_mode_scope"]
+                          for entry in data["scanned"]}
         self.assertEqual(journal_modes[str(wal)], "wal")
         self.assertEqual(journal_modes[str(delete)], "delete")
+        self.assertEqual(
+            journal_scopes,
+            {path: "inspection_copy_connection" for path in journal_modes},
+        )
 
         with mock.patch("zaxbygraph.doctor.sqlite3.sqlite_version", "3.44.6"):
             fixed = sqlite_recovery_diagnostics()["wal_reset_advisory"]
@@ -205,6 +217,65 @@ class DoctorTests(unittest.TestCase):
         with mock.patch("zaxbygraph.doctor.sqlite3.sqlite_version", "vendor-backport"):
             unknown = sqlite_recovery_diagnostics()["wal_reset_advisory"]
         self.assertEqual(unknown["status"], "unknown")
+
+    def test_uninspected_candidate_has_null_journal_diagnostic_scope(self) -> None:
+        """Candidates with no completed inspection report null observations."""
+        unreadable = self.scan_a / "unreadable" / "history.db"
+        unreadable.parent.mkdir(parents=True)
+        unreadable.write_bytes(b"not a SQLite database")
+
+        os.chdir(self.checkout)
+        code, out, err = run_cmd([
+            "doctor", "--repo", SLUG, "--scan", str(self.scan_a),
+        ])
+
+        self.assertEqual(code, 0, err)
+        entries = {entry["path"]: entry for entry in json.loads(out)["data"]["scanned"]}
+        entry = entries[str(unreadable)]
+        self.assertTrue(entry["unreadable"])
+        self.assertIsNone(entry["journal_mode"])
+        self.assertIsNone(entry["journal_mode_scope"])
+
+    def test_identity_check_failures_have_null_journal_observations(self) -> None:
+        """Identity-check exits are uninspected, regardless of failure form."""
+        candidate = self.scan_a / "identity" / "history.db"
+        store = self.home / "store" / "history.db"
+        self._seed_complete(candidate, [(504, "candidate", "2026-01-04T00:00:00Z")])
+        self._seed_complete(store, [(505, "store", "2026-01-05T00:00:00Z")])
+
+        for failure, reason in (
+            (FileNotFoundError("gone"), "candidate disappeared during identity check"),
+            (OSError("blocked"), "candidate identity check failed"),
+        ):
+            with self.subTest(failure=type(failure).__name__), mock.patch(
+                "zaxbygraph.doctor.Path.samefile", side_effect=failure
+            ):
+                report = doctor(self.checkout, SLUG, store, [self.scan_a])
+            entry = next(item for item in report["scanned"] if item["path"] == str(candidate))
+            self.assertTrue(entry["unreadable"])
+            self.assertIn(reason, entry["unreadable_reason"])
+            self.assertIsNone(entry["journal_mode"])
+            self.assertIsNone(entry["journal_mode_scope"])
+
+    def test_late_unreadable_winner_keeps_completed_inspection_observations(self) -> None:
+        """A later adoption failure does not erase a completed inspection."""
+        candidate = self.scan_a / "late" / "history.db"
+        store = self.home / "store" / "history.db"
+        self._seed_complete(candidate, [(506, "candidate", "2026-01-06T00:00:00Z")])
+
+        with mock.patch(
+            "zaxbygraph.doctor.consolidate",
+            side_effect=_UnreadableCandidate(
+                candidate, "schema rejected after inspection"
+            ),
+        ):
+            report = doctor(self.checkout, SLUG, store, [self.scan_a], consolidate_flag=True)
+
+        entry = next(item for item in report["scanned"] if item["path"] == str(candidate))
+        self.assertTrue(entry["unreadable"])
+        self.assertIn("schema rejected after inspection", entry["unreadable_reason"])
+        self.assertIsNotNone(entry["journal_mode"])
+        self.assertEqual(entry["journal_mode_scope"], "inspection_copy_connection")
 
     def test_consolidate_adopts_freshest_complete_and_counts_garbled_rows(self) -> None:
         older = self.checkout / ".zaxbygraph" / "history.db"  # repo-local candidate
