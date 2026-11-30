@@ -41,12 +41,17 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from fixtures import FakeGitHubSource, issue
 from test_migrations import V1_SCHEMA_SQL
 from zaxbygraph.cli import main
 from zaxbygraph.db import CURRENT_USER_VERSION, connect, init_schema
-from zaxbygraph.doctor import _strip_inline_code, inspect
+from zaxbygraph.doctor import (
+    _strip_inline_code,
+    inspect,
+    sqlite_recovery_diagnostics,
+)
 from zaxbygraph.github import GhApiSource, GitHubError
 from zaxbygraph.sync import sync_repo
 
@@ -154,6 +159,52 @@ class DoctorTests(unittest.TestCase):
         )
         conn.commit()
         conn.close()
+
+    def test_reports_sqlite_recovery_diagnostics_and_candidate_journal_modes(self) -> None:
+        """Version metadata guides recovery; it never alleges corruption.
+
+        A database image does not carry the SQLite library that last wrote it,
+        so doctor reports the current runtime once and each scanned image's
+        read-only journal mode separately. The supported backport releases
+        and a vendor-formatted version exercise both sides of the advisory.
+        """
+        wal = self.scan_a / "fresh" / "history.db"
+        delete = self.scan_b / "stale" / "history.db"
+        self._seed_complete(wal, [(501, "wal corpus", "2026-01-01T00:00:00Z")])
+        self._seed_complete(delete, [(502, "delete corpus", "2026-01-02T00:00:00Z")])
+        for path, mode in ((wal, "WAL"), (delete, "DELETE")):
+            conn = sqlite3.connect(str(path))
+            try:
+                got = conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0]
+                self.assertEqual(got.lower(), mode.lower())
+            finally:
+                conn.close()
+
+        store = self.home / "github.com" / "acme" / "widget" / "history.db"
+        with mock.patch("zaxbygraph.doctor.sqlite3.sqlite_version", "3.49.1"):
+            code, out, err = run_cmd([
+                "doctor", "--repo", SLUG, "--db", str(store),
+                "--scan", str(self.scan_a), "--scan", str(self.scan_b),
+            ])
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)["data"]
+        diag = data["sqlite"]
+        self.assertEqual(diag["library_version"], "3.49.1")
+        advisory = diag["wal_reset_advisory"]
+        self.assertEqual(advisory["status"], "potentially_affected")
+        self.assertIn("sqlite.org/wal.html#the_wal_reset_bug", advisory["source"])
+        self.assertIn("do not establish database damage", advisory["note"])
+        journal_modes = {entry["path"]: entry["journal_mode"]
+                         for entry in data["scanned"]}
+        self.assertEqual(journal_modes[str(wal)], "wal")
+        self.assertEqual(journal_modes[str(delete)], "delete")
+
+        with mock.patch("zaxbygraph.doctor.sqlite3.sqlite_version", "3.44.6"):
+            fixed = sqlite_recovery_diagnostics()["wal_reset_advisory"]
+        self.assertEqual(fixed["status"], "upstream_fixed")
+        with mock.patch("zaxbygraph.doctor.sqlite3.sqlite_version", "vendor-backport"):
+            unknown = sqlite_recovery_diagnostics()["wal_reset_advisory"]
+        self.assertEqual(unknown["status"], "unknown")
 
     def test_consolidate_adopts_freshest_complete_and_counts_garbled_rows(self) -> None:
         older = self.checkout / ".zaxbygraph" / "history.db"  # repo-local candidate

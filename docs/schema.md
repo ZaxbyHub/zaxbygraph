@@ -740,6 +740,13 @@ old FTS tokenizer until its next in-place `sync` (`search` reports
 their read commands (which never call `init_schema`) still open a v3 file —
 the FTS queries simply run against porter stemming they may not expect.
 
+`doctor` also emits read-only SQLite recovery diagnostics: the current
+library version at `data.sqlite.library_version`, the observed `journal_mode`
+for each readable candidate, and a WAL-reset advisory with the upstream source
+and fixed-release matrix. These fields are operational evidence, not a damage
+verdict: a database does not record which SQLite library wrote it, and a vendor
+may backport a fix without changing the reported version.
+
 Migration 2→3 rebuilds both FTS tables in place with the porter tokenizer:
 the six sync triggers and both virtual tables are dropped and recreated with
 `tokenize = 'porter unicode61'`, then `INSERT INTO <fts>(<fts>)

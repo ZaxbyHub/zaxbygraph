@@ -34,8 +34,10 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import zlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -57,11 +59,23 @@ _CREDENTIAL_CONFIG = (
     ("credential.useHttpPath", "true"),
 )
 
-#: hard ceiling on the EXPANDED snapshot bytes a pull will allocate: a
-#: small published part can expand ~1030x, so the pull path caps the
-#: expansion before decompressing into memory (publish-side PART_MAX_BYTES
-#: bounds the compressed side only)
+#: hard ceiling on the expanded snapshot bytes a pull will accept. A small
+#: published part can expand ~1030x; the pull path applies this while it
+#: streams into a staged file rather than allocating the expansion in memory.
 PULL_MAX_DB_BYTES = 8 * 1024 * 1024 * 1024
+
+#: bounded working set for pull-side hashing and decompression. This remains
+#: deliberately small beside the 8 GiB artifact ceiling: a valid restore must
+#: work within the bounded runner's process budget.
+PULL_STREAM_CHUNK_BYTES = 1024 * 1024
+
+#: A valid gzip stream can be slightly larger than the source database.  This
+#: finite allowance covers DEFLATE framing at the 8 GiB artifact ceiling while
+#: refusing a manifest that would consume unbounded temporary disk.
+PULL_GZIP_OVERHEAD_BYTES = 8 * 1024 * 1024
+PULL_MAX_GZIP_BYTES = PULL_MAX_DB_BYTES + PULL_GZIP_OVERHEAD_BYTES
+PULL_MAX_PARTS = 1024
+PULL_MAX_MANIFEST_BYTES = 1024 * 1024
 
 #: the published ref (issue #34 AC6 default location)
 SNAPSHOT_REF = "refs/zaxbygraph/snapshot"
@@ -400,26 +414,63 @@ def _check_completeness(conn: sqlite3.Connection, repo: str) -> None:
         )
 
 
-def _parts_from_backup(staged: Path, tmp: Path) -> tuple[list[dict], bytes, int, int]:
-    """gzip the staged db (mtime 0 for determinism) and split it into
-    <=100 MB parts. Returns (parts, gz_bytes, db_size, user_version)."""
-    raw = staged.read_bytes()
-    buf = __import__("io").BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-        gz.write(raw)
-    gz_bytes = buf.getvalue()
+def _parts_from_backup(staged: Path, tmp: Path) -> tuple[list[dict], Path, int, str, str]:
+    """Stream a deterministic gzip file and calculate its part digests."""
+    gzip_path = tmp / "snapshot.gz"
+    db_digest = hashlib.sha256()
+    gzip_digest = hashlib.sha256()
+    db_size = 0
+
+    class BoundedGzipOutput:
+        def __init__(self, output):
+            self.output = output
+            self.size = 0
+
+        def write(self, data):
+            if self.size + len(data) > PULL_MAX_GZIP_BYTES:
+                raise SnapshotError("snapshot_too_large", "snapshot gzip exceeds pull transport limit")
+            written = self.output.write(data)
+            gzip_digest.update(data[:written])
+            self.size += written
+            return written
+
+        def tell(self):
+            return self.size
+
+        def flush(self):
+            self.output.flush()
+
+    with staged.open("rb") as source, gzip_path.open("wb") as compressed:
+        bounded = BoundedGzipOutput(compressed)
+        with gzip.GzipFile(filename="", fileobj=bounded, mode="wb", mtime=0) as gz:
+            while chunk := source.read(PULL_STREAM_CHUNK_BYTES):
+                db_size += len(chunk)
+                if db_size > PULL_MAX_DB_BYTES:
+                    raise SnapshotError("snapshot_too_large", "snapshot exceeds pull transport limit")
+                db_digest.update(chunk)
+                gz.write(chunk)
+
     parts = []
-    for i in range(0, len(gz_bytes), PART_MAX_BYTES):
-        piece = gz_bytes[i:i + PART_MAX_BYTES]
-        name = f"snapshot-{i // PART_MAX_BYTES:04d}.gz"
-        parts.append({
-            "name": name,
-            "sha256": hashlib.sha256(piece).hexdigest(),
-            "bytes": len(piece),
-        })
-    uv = int(sqlite3.connect(str(staged)).execute(
-        "PRAGMA user_version").fetchone()[0])
-    return parts, gz_bytes, len(raw), uv
+    with gzip_path.open("rb") as compressed:
+        while True:
+            digest = hashlib.sha256()
+            part_size = 0
+            while part_size < PART_MAX_BYTES:
+                chunk = compressed.read(min(PULL_STREAM_CHUNK_BYTES, PART_MAX_BYTES - part_size))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                part_size += len(chunk)
+            if not part_size:
+                break
+            if len(parts) >= PULL_MAX_PARTS:
+                raise SnapshotError("snapshot_too_large", "snapshot exceeds pull transport part limit")
+            parts.append({
+                "name": f"snapshot-{len(parts):04d}.gz",
+                "sha256": digest.hexdigest(),
+                "bytes": part_size,
+            })
+    return parts, gzip_path, db_size, db_digest.hexdigest(), gzip_digest.hexdigest()
 
 
 #: Every table `schema.sql` declares a `repo` column on (issue #91). The
@@ -690,8 +741,21 @@ def _publish_staged(staged: Path, tmp: Path, target: str,
             )
     finally:
         sc.close()
+    if staged.stat().st_size > PULL_MAX_DB_BYTES:
+        raise SnapshotError(
+            "snapshot_too_large",
+            "snapshot exceeds this build's pull transport limits",
+            hint="reduce the store before publishing a portable snapshot",
+        )
     corpus_sha256 = _corpus_digest(staged, repo)
-    parts, gz_bytes, _db_size, _uv2 = _parts_from_backup(staged, tmp)
+    parts, gzip_path, db_size, db_sha256, gz_sha256 = _parts_from_backup(staged, tmp)
+    if (db_size > PULL_MAX_DB_BYTES or gzip_path.stat().st_size > PULL_MAX_GZIP_BYTES
+            or len(parts) > PULL_MAX_PARTS):
+        raise SnapshotError(
+            "snapshot_too_large",
+            "snapshot exceeds this build's pull transport limits",
+            hint="reduce the store before publishing a portable snapshot",
+        )
     manifest = {
         "format": MANIFEST_FORMAT,
         "user_version": uv,
@@ -699,12 +763,18 @@ def _publish_staged(staged: Path, tmp: Path, target: str,
         "host": _host_of(db_path),
         "watermark": watermark,
         "corpus_sha256": corpus_sha256,
-        "gz_sha256": hashlib.sha256(gz_bytes).hexdigest(),
-        "db_sha256": hashlib.sha256(staged.read_bytes()).hexdigest(),
+        "gz_sha256": gz_sha256,
+        "db_sha256": db_sha256,
+        "db_bytes": db_size,
         "parts": parts,
         "publisher": publisher,
     }
-    commit_sha, pushed_ref = _git_publish(tmp, target, publisher, parts, manifest, gz_bytes)
+    # The receiver must never be handed a manifest it is configured to refuse.
+    # Measure the same serialized JSON bytes used by the publisher.
+    if len(json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")) > PULL_MAX_MANIFEST_BYTES:
+        raise SnapshotError("snapshot_too_large", "snapshot manifest exceeds pull intake limit",
+                            hint="reduce snapshot metadata before publishing")
+    commit_sha, pushed_ref = _git_publish(tmp, target, publisher, parts, manifest, gzip_path)
     return {"manifest": manifest, "commit": commit_sha, "pushed_ref": pushed_ref}
 def _host_of(db_path: Path) -> str:
     """The store's origin host: the capability-probe meta key carries it
@@ -733,7 +803,7 @@ def _host_of(db_path: Path) -> str:
         pass
     return "unknown"
 def _git_publish(tmp: Path, target: str, publisher: str,
-                 parts: list[dict], manifest: dict, gz_bytes: bytes) -> tuple[str, str]:
+                 parts: list[dict], manifest: dict, gzip_path: Path) -> tuple[str, str]:
     """One orphan commit in a temp git repo, pushed to the AC6 default ref
     with the branch fallback. Deterministic identity; refusal = the push
     command's refusal (never a network/auth reinterpretation)."""
@@ -742,11 +812,16 @@ def _git_publish(tmp: Path, target: str, publisher: str,
     _run_git(["init", "-b", "main"], wd)
     (wd / "manifest.json").write_bytes(
         json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8"))
-    offset = 0
-    for part in parts:
-        piece = gz_bytes[offset:offset + part["bytes"]]
-        (wd / part["name"]).write_bytes(piece)
-        offset += part["bytes"]
+    with gzip_path.open("rb") as compressed:
+        for part in parts:
+            remaining = part["bytes"]
+            with (wd / part["name"]).open("wb") as output:
+                while remaining:
+                    chunk = compressed.read(min(PULL_STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        raise SnapshotError("snapshot_corrupt", "staged gzip ended during part creation")
+                    output.write(chunk)
+                    remaining -= len(chunk)
     _run_git(["add", "-A"], wd)
     tree = _run_git(["write-tree"], wd).stdout.decode().strip()
     ident = ["-c", "user.name=" + publisher,
@@ -782,10 +857,10 @@ def pull(db_path: Path, source: str, force: bool = False,
 
     tmp = Path(tempfile.mkdtemp(prefix="zaxbygraph-pull-"))
     try:
-        manifest, gz_bytes = _fetch_and_verify_parts(tmp, source)
+        manifest, gz_path = _fetch_and_verify_parts(tmp, source)
         _bind_destination(manifest, expected_repo, expected_host)
         staged = tmp / "staged.db"
-        _verify_staged(staged, gz_bytes, manifest)
+        _verify_staged(staged, gz_path, manifest)
 
         _check_staged_digest(staged, manifest)
 
@@ -823,9 +898,10 @@ def pull(db_path: Path, source: str, force: bool = False,
             lock.release_owned()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, bytes]:
+def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, Path]:
     """Fetch the snapshot ref (branch fallback), read the manifest, verify
-    every part sha, return (manifest, gz_bytes). Refusal = the specific
+    every part sha, stream the gzip payload to a temporary file, and return
+    (manifest, gzip_path). Refusal = the specific
     verification step's refusal."""
     wd = tmp / "work"
     wd.mkdir()
@@ -848,8 +924,24 @@ def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, bytes]:
             continue
         any_fetch_ok = True
         commit = _run_git(["rev-parse", "FETCH_HEAD"], wd).stdout.decode().strip()
-        mbytes = _run_git(["cat-file", "blob", commit + ":manifest.json"],
-                          wd, check=False)
+        manifest_object = commit + ":manifest.json"
+        manifest_size = _run_git(["cat-file", "-s", manifest_object], wd,
+                                 check=False)
+        if manifest_size.returncode != 0:
+            continue
+        try:
+            manifest_bytes = int(manifest_size.stdout.decode("ascii").strip())
+        except (UnicodeDecodeError, ValueError):
+            manifest_bytes = -1
+        if manifest_bytes < 0 or manifest_bytes > PULL_MAX_MANIFEST_BYTES:
+            # Keep this ref as a malformed, lowest-priority candidate. A
+            # valid fallback ref may still be newer/serviceable; if it is not,
+            # the selected sentinel below refuses as bad_manifest without ever
+            # materializing the oversized object.
+            candidates[ref] = ("", commit, b"")
+            continue
+        mbytes = _run_git(["cat-file", "blob", manifest_object], wd,
+                          check=False)
         if mbytes.returncode != 0:
             continue
         try:
@@ -936,6 +1028,28 @@ def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, bytes]:
             "name/sha256/bytes",
             hint="re-publish and re-pull",
         )
+    if len(parts) > PULL_MAX_PARTS:
+        raise SnapshotError(
+            "bad_manifest",
+            f"snapshot manifest has more than {PULL_MAX_PARTS} parts",
+            hint="re-publish and re-pull",
+        )
+    # v1 manifests published before issue #108 have no db_bytes. Keep them
+    # readable, but verify this stronger producer-side declaration whenever it
+    # is available.
+    declared_db_bytes = manifest.get("db_bytes")
+    if declared_db_bytes is not None and (
+            not isinstance(declared_db_bytes, int)
+            or isinstance(declared_db_bytes, bool)
+            or declared_db_bytes < 0
+            or declared_db_bytes > PULL_MAX_DB_BYTES):
+        raise SnapshotError(
+            "bad_manifest",
+            f"snapshot manifest db_bytes must be an int from 0 through"
+            f" {PULL_MAX_DB_BYTES}",
+            hint="re-publish and re-pull",
+        )
+    declared_gz_bytes = 0
     for part in parts:
         # part names reach a git object path and local paths: require a
         # plain non-empty string without separators or NUL
@@ -949,11 +1063,20 @@ def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, bytes]:
                 hint="re-publish and re-pull",
             )
         if not isinstance(part["bytes"], int) or isinstance(part["bytes"], bool) \
-                or part["bytes"] < 0:
+                or part["bytes"] < 0 or part["bytes"] > PART_MAX_BYTES:
             raise SnapshotError(
                 "bad_manifest",
-                f"snapshot part {name!r} bytes must be a non-negative int",
+                f"snapshot part {name!r} bytes must be an int from 0 through"
+                f" {PART_MAX_BYTES}",
                 hint="re-publish and re-pull",
+            )
+        declared_gz_bytes += part["bytes"]
+        if declared_gz_bytes > PULL_MAX_GZIP_BYTES:
+            raise SnapshotError(
+                "snapshot_too_large",
+                f"snapshot gzip stream exceeds the {PULL_MAX_GZIP_BYTES}-byte"
+                " pull ceiling",
+                hint="the snapshot is too large for this build to install",
             )
     if manifest.get("format") != MANIFEST_FORMAT:
         raise SnapshotError(
@@ -961,49 +1084,162 @@ def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, bytes]:
             f"manifest format {manifest.get('format')!r} != {MANIFEST_FORMAT!r}",
             hint="not a zaxbygraph snapshot",
         )
-    gz_parts = []
-    for part in parts:
-        blob = _run_git(["cat-file", "blob", commit + ":" + part["name"]], wd).stdout
-        if len(blob) != part["bytes"]:
-            # the descriptor must match the bytes actually received
-            raise SnapshotError(
-                "part_size_mismatch",
-                f"part {part['name']} is {len(blob)} bytes, manifest says"
-                f" {part['bytes']}",
-                hint="the snapshot content changed or was tampered with",
+    gz_path = tmp / "snapshot.gz"
+    with _staged_writer(gz_path) as gz_out:
+        for part in parts:
+            size_probe = _run_git(
+                ["cat-file", "-s", commit + ":" + part["name"]], wd,
+                check=False,
             )
-        got = hashlib.sha256(blob).hexdigest()
-        if got != part["sha256"]:
-            raise SnapshotError(
-                "part_sha_mismatch",
-                f"part {part['name']} sha256 mismatch",
-                hint="the snapshot content changed or was tampered with",
-            )
-        gz_parts.append(blob)
-    return manifest, b"".join(gz_parts)
-def _verify_staged(staged: Path, gz_bytes: bytes, manifest: dict) -> None:
+            try:
+                object_bytes = int(size_probe.stdout.decode("ascii").strip())
+            except (UnicodeDecodeError, ValueError):
+                object_bytes = -1
+            if size_probe.returncode != 0 or object_bytes != part["bytes"]:
+                raise SnapshotError(
+                    "part_size_mismatch",
+                    f"part {part['name']} is {object_bytes} bytes, manifest says"
+                    f" {part['bytes']}",
+                    hint="the snapshot content changed or was tampered with",
+                )
+            blob = _run_git(
+                ["cat-file", "blob", commit + ":" + part["name"]], wd
+            ).stdout
+            if len(blob) != part["bytes"]:
+                # the descriptor must match the bytes actually received
+                raise SnapshotError(
+                    "part_size_mismatch",
+                    f"part {part['name']} is {len(blob)} bytes, manifest says"
+                    f" {part['bytes']}",
+                    hint="the snapshot content changed or was tampered with",
+                )
+            got = hashlib.sha256(blob).hexdigest()
+            if got != part["sha256"]:
+                raise SnapshotError(
+                    "part_sha_mismatch",
+                    f"part {part['name']} sha256 mismatch",
+                    hint="the snapshot content changed or was tampered with",
+                )
+            gz_out.write(blob)
+    return manifest, gz_path
+
+
+def _stream_sha256(path: Path) -> str:
+    """Hash a snapshot artifact with the same bounded chunk as its restore."""
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(PULL_STREAM_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@contextmanager
+def _staged_writer(staged: Path):
+    """Keep local write failures distinct from invalid gzip input."""
+    class Writer:
+        def __init__(self, output):
+            self.output = output
+
+        def write(self, data):
+            try:
+                return self.output.write(data)
+            except OSError as exc:
+                raise SnapshotError("stage_write_failed", f"cannot write staged database: {exc}") from exc
+
+    try:
+        output = staged.open("wb")
+    except OSError as exc:
+        raise SnapshotError("stage_write_failed", f"cannot create staged file: {exc}") from exc
+    try:
+        yield Writer(output)
+    finally:
+        prior_error = sys.exc_info()[0] is not None
+        try:
+            output.close()
+        except OSError as exc:
+            if not prior_error:
+                raise SnapshotError("stage_write_failed", f"cannot close staged file: {exc}") from exc
+
+
+@contextmanager
+def _local_gzip_reader(path: Path):
+    """Distinguish temporary-file I/O failures from gzip format errors."""
+    class Reader:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def read(self, size=-1):
+            try:
+                return self.stream.read(size)
+            except OSError as exc:
+                raise SnapshotError("stage_read_failed", f"cannot read staged gzip: {exc}") from exc
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+    try:
+        stream = path.open("rb")
+    except OSError as exc:
+        raise SnapshotError("stage_read_failed", f"cannot open staged gzip: {exc}") from exc
+    try:
+        yield Reader(stream)
+    finally:
+        prior_error = sys.exc_info()[0] is not None
+        try:
+            stream.close()
+        except OSError as exc:
+            if not prior_error:
+                raise SnapshotError("stage_read_failed", f"cannot close staged gzip: {exc}") from exc
+
+
+def _verify_staged(staged: Path, gz_source: bytes | Path, manifest: dict) -> None:
     """gunzip -> db sha -> quick_check -> schema version. The staged file is
     the ONLY thing verified here; the local store is untouched on failure."""
-    gz_sha = hashlib.sha256(gz_bytes).hexdigest()
+    # ``bytes`` remains accepted for the direct corruption fixtures. Pull
+    # itself always supplies a temporary path, so no production restore keeps
+    # the aggregate compressed payload in memory.
+    if isinstance(gz_source, bytes):
+        gz_sha = hashlib.sha256(gz_source).hexdigest()
+    else:
+        try:
+            gz_sha = _stream_sha256(gz_source)
+        except OSError as exc:
+            raise SnapshotError("stage_read_failed", f"cannot hash staged gzip: {exc}") from exc
     if manifest.get("gz_sha256") and gz_sha != manifest["gz_sha256"]:
         raise SnapshotError("gz_sha_mismatch", "gzip stream sha mismatch",
                             hint="re-publish or re-pull")
+
+    source = (io.BytesIO(gz_source) if isinstance(gz_source, bytes)
+              else _local_gzip_reader(gz_source))
+    stage_started = False
     try:
-        # bounded decompression: a small published part can expand ~1030x,
-        # so the pull path caps the expanded size BEFORE allocating it -
-        # the ceiling must bound the allocation, not inspect it after the
-        # fact (cubic run 3). GzipFile.read(n) returns at most n bytes, so
-        # the largest buffer this path can build is ceiling + 1.
-        with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes)) as gunzip:
-            raw = gunzip.read(PULL_MAX_DB_BYTES + 1)
-        if len(raw) > PULL_MAX_DB_BYTES:
-            raise SnapshotError(
-                "snapshot_too_large",
-                f"snapshot expands to {len(raw)} bytes, over the"
-                f" {PULL_MAX_DB_BYTES}-byte pull ceiling",
-                hint="the snapshot is too large for this build to install",
-            )
+        # A gzip member is streamed directly into the staged DB. The extra
+        # byte in each read makes an over-ceiling stream observable without
+        # allocating more than one bounded chunk. Hash only the bytes written:
+        # the db digest therefore proves the exact staged artifact.
+        with source as gz_input, gzip.GzipFile(fileobj=gz_input) as gunzip, \
+                _staged_writer(staged) as db_out:
+            stage_started = True
+            db_digest = hashlib.sha256()
+            db_bytes = 0
+            while True:
+                remaining = PULL_MAX_DB_BYTES - db_bytes
+                chunk = gunzip.read(min(PULL_STREAM_CHUNK_BYTES, remaining + 1))
+                if not chunk:
+                    break
+                db_bytes += len(chunk)
+                if db_bytes > PULL_MAX_DB_BYTES:
+                    raise SnapshotError(
+                        "snapshot_too_large",
+                        f"snapshot expands beyond the {PULL_MAX_DB_BYTES}-byte"
+                        " pull ceiling",
+                        hint="the snapshot is too large for this build to install",
+                    )
+                db_digest.update(chunk)
+                db_out.write(chunk)
     except SnapshotError:
+        if stage_started:
+            staged.unlink(missing_ok=True)
         raise
     except (OSError, EOFError, zlib.error, MemoryError) as exc:
         # zlib.error is the corrupt-DEFLATE-stream case: the gzip header, the
@@ -1018,20 +1254,28 @@ def _verify_staged(staged: Path, gz_bytes: bytes, manifest: dict) -> None:
         # AGENTS.md contract is that a storage fault is a result object, never
         # a traceback (PR #57 swarm review, reliability-performance lane).
         if isinstance(exc, MemoryError):
+            if stage_started:
+                staged.unlink(missing_ok=True)
             raise SnapshotError(
                 "snapshot_too_large",
                 "snapshot could not be decompressed within available memory",
                 hint="the snapshot expands beyond what this machine can hold",
             ) from exc
+        if stage_started:
+            staged.unlink(missing_ok=True)
         raise SnapshotError(
             "gz_bad",
             f"snapshot payload is not a readable gzip stream: {exc}",
             hint="the snapshot content is corrupt or tampered with",
         ) from exc
-    if hashlib.sha256(raw).hexdigest() != manifest["db_sha256"]:
+    if db_digest.hexdigest() != manifest["db_sha256"]:
         raise SnapshotError("db_sha_mismatch", "db sha mismatch",
                             hint="re-publish or re-pull")
-    staged.write_bytes(raw)
+    expected_db_bytes = manifest.get("db_bytes")
+    if expected_db_bytes is not None and db_bytes != expected_db_bytes:
+        staged.unlink(missing_ok=True)
+        raise SnapshotError("db_size_mismatch", "db size mismatch",
+                            hint="re-publish or re-pull")
     sc = sqlite3.connect(str(staged))
     try:
         try:
