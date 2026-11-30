@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.6.2] - 2026-11-29
+
+Claims anchor and gate fail-open paths on schema v12 (CURRENT_USER_VERSION 12;
+no schema change, and the 20-tool MCP registry digest is unchanged from 0.6.1).
+
+- **#105** The derived claims tier no longer reads a live claim as inactive and
+  ungated in three situations. (1) After `sync --force` on a store that already
+  holds an incremental listing stamp, derived ages are measured from the later of
+  the last incremental listing stamp and the last completed full sync's stamp, as
+  `status` reports it (they were measured from the incremental stamp alone). (2)
+  On a store with no listing stamp at all (for example one populated only by
+  `sync --numbers`), a claim is dated by its logged-fetch proof, so a proven
+  trusted claim is active with a non-negative age and gates its issue; a claim
+  with no proof stays inactive, and a stamp that is present but unparseable still
+  gives no age. (3) A storage fault while reading the listing stamp or the
+  open-issue numbers of the gate map is reported as an unreadable store
+  (`store_unreadable`, non-zero exit) instead of an `ok:true` answer with every
+  claim inactive or a gate map without a claim's named issues. The ranking as-of
+  used by `triage` (`derive._synced_at`) keeps its incremental-first order and is
+  not changed here.
+
 ## [0.6.1] - 2026-11-28
 
 Claim observation ages and CLI stream boundaries on schema v12

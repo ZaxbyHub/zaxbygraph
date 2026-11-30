@@ -2399,15 +2399,16 @@ def _claims_query(
     db_path: Path | None = None,
 ) -> dict:
     """The derived `claims` listing: stored comments of the repo's open
-    issues, classified under the [claims] values in effect. Ages use the last
-    incremental listing stamp (the latest completed full sync's stamp when
-    the store has no incremental listing stamp) or, for a claim dated after it,
-    the newest successful issue fetch or its stored update time when later and
-    at/after the claim. Fetch recency is ingestion order, never timestamp
-    order; the update time counts only beside a readable logged fetch, since it
-    proves existence but not when the store observed it. Without that fetch
-    there is no proof, and a request-gap comment on a lagging clock can stay
-    inactive until a later fetch or listing. Never the wall clock."""
+    issues, classified under the [claims] values in effect. Ages use the later
+    of the last incremental listing stamp and the last completed full sync's
+    stamp; with no stamp, a claim is dated by its logged-fetch proof. A claim
+    dated after a listing stamp is likewise re-anchored to the newest successful
+    issue fetch or its stored update time when later and at/after the claim.
+    Fetch recency is ingestion order, never timestamp order; the update time
+    counts only beside a readable logged fetch. Without that fetch there is no
+    proof, and a request-gap comment on a lagging clock can stay inactive until
+    a later fetch or listing. A storage fault in the listing-stamp read
+    propagates as an unreadable store. Never the wall clock."""
     store_cfg, cwd_cfg, explicit = _resolve_weight_config(db_path, config)
     cfg = claims_mod.load_claims_config(store_cfg, cwd_cfg, explicit)
     return claims_mod.claims_listing(conn, repo, cfg)
