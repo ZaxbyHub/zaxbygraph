@@ -215,6 +215,37 @@ def _insert_revision(
     )
 
 
+def _parse_revision_instant(value: object) -> datetime | None:
+    """Parse an aware ISO-8601 stamp, returning None for invalid values."""
+    if not isinstance(value, str):
+        return None
+    try:
+        text = value[:-1] + "+00:00" if value.endswith("Z") else value
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _revision_window_end(
+    valid_from: str, payload_end: str, observed_at: str
+) -> str | None:
+    """Keep the payload end or select a non-decreasing fallback instant."""
+    start = _parse_revision_instant(valid_from)
+    end = _parse_revision_instant(payload_end)
+    # Both payload bounds must establish aware instants before any fallback.
+    if start is None or end is None:
+        return None
+    if end >= start:
+        return payload_end
+    observed = _parse_revision_instant(observed_at)
+    if observed is not None and observed >= start:
+        return observed_at
+    return valid_from
+
+
 def _canonical_comments(comments: list[dict]) -> dict:
     """`{github_id: rec}` last-writer-wins, so duplicate pagination rows
     collapse to the final state before any diff (issue #25)."""
@@ -250,11 +281,13 @@ def write_revisions(
     content is exactly the displaced value. First ingest writes nothing.
     Tombstones (origin='deleted') fire only when the section's
     `children_complete` flag IS True (identity check, not truthiness) using
-    the production section keys. Windows are GitHub times: items/comments
+    the production section keys. Window starts use GitHub times: items/comments
     from updated_at else created_at; reviews from submitted_at, else the
-    stored item's created_at when NULL; valid_to is the incoming item's
-    updated_at except for comment edits, which prefer the comment's own
-    incoming updated_at.
+    stored item's created_at when NULL. The incoming payload end is retained
+    verbatim if it is an aware instant at or after the start. If it lags, the
+    ingest observation time is used when valid and at or after the start;
+    otherwise the window collapses to valid_from. Unparseable or naive payload
+    bounds skip the row; invalid or naive observations are unusable.
     """
     prior_item = snap["item"]
     incoming_updated = merged.get("updated_at")
@@ -343,17 +376,18 @@ def write_revisions(
                 ("review", rid, None, "deleted", body,
                  submitted_at or item_created, incoming_updated)
             )
+    observed_at = utcnow()
     for entity, entity_id, kind, origin, content, valid_from, valid_to in rows:
-        # A displacement whose GitHub-time window cannot be established from
-        # the payload (NULL stamps on both sides) is not recorded: the
-        # window columns are NOT NULL and an unusable or inverted window
-        # would either abort the ingest or store an unqueryable row
-        # (issue #25 review PRR-003).
+        # Preserve the NULL rule verbatim: a missing payload bound records
+        # no revision (issue #25 review PRR-003).
         if valid_from is None or valid_to is None:
+            continue
+        bounded_end = _revision_window_end(valid_from, valid_to, observed_at)
+        if bounded_end is None:
             continue
         _insert_revision(
             conn, repo, number, entity, entity_id, kind, origin, content,
-            valid_from, valid_to,
+            valid_from, bounded_end,
         )
 
 

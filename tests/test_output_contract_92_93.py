@@ -6,7 +6,7 @@ _e.py/_f.py (same stem, tests/).
 
 D1 (AC1): a dead stdout or dead flush must NOT flatten the exit code. The
 dead-pipe matrix covers every failure-emitter class (item ghost -> 1,
-usage -> 2, sql bad_sql -> 2 / no_such_table -> 1, snapshot unreachable ->
+usage -> 2, sql bad_sql -> 2 / no_such_table -> 2, snapshot unreachable ->
 1, no-corpus -> 3, dead-gh claim -> 6); each leg is proven on a LIVE
 stdout first, under the dead-gh seam installed BEFORE it (round 3); flush
 failures return the command's OWN code; a successful command whose WRITE

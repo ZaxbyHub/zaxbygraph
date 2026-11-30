@@ -491,7 +491,7 @@ transaction that replaces it (issue #25).
 | `origin` | TEXT | `edit` (displaced by a newer payload) or `deleted` (vanished from a fetch whose section's `children_complete` flag was exactly `True`). |
 | `content` | TEXT | Exactly the displaced stored value — a pre-image, so a first ingest writes nothing and an unchanged re-ingest writes nothing (growth tracks real edit volume). `NULL` is legal: the text was absent before this version began. |
 | `valid_from` | TEXT | GitHub time this version became current: `updated_at` else `created_at` (items, comments); `submitted_at` else the owning item's `created_at` when `NULL` (reviews). Never the sync wall clock. |
-| `valid_to` | TEXT | GitHub time it was displaced: the incoming item's `updated_at`, except comment edits prefer the comment's own incoming `updated_at`. |
+| `valid_to` | TEXT | GitHub time it was displaced: the incoming item's `updated_at`, except comment edits prefer the comment's own incoming `updated_at`. Payload bounds must parse as timezone-aware instants; malformed or naive `valid_from` or payload end skips the revision. An end at or after `valid_from` is stored verbatim. If the payload end lags `valid_from`, the ingest observation time is used when it parses as an aware instant at or after the start; otherwise the window collapses to `valid_from`. Thus a window never ends before it begins, even when GitHub's payload timestamp lags the observation.
 
 Write rules:
 

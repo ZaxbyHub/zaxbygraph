@@ -385,7 +385,7 @@ DEAD_PIPE_FAILURES = [
     ("item ghost (not_found)", "item", ["99999"], [], 1, "not_found", False),
     ("usage error (item with no number)", "item", [], [], 2, "bad_request", False),
     ("sql guard refusal (bad_sql)", "sql", ["DELETE FROM items"], [], 2, "bad_sql", False),
-    ("sql no_such_table", "sql", ["SELECT * FROM nope_table"], [], 1, "no_such_table", False),
+    ("sql no_such_table", "sql", ["SELECT * FROM nope_table"], [], 2, "no_such_table", False),
     ("snapshot pull, unreachable source", "snapshot", ["pull", "__SNAP__"], [], 1, "source_unreachable", False),
     ("no-corpus read", "item", ["1"], ["--repo", "acme/nosuch", "--db", "__MISSING__"], 3, "no_corpus", False),
     ("dead-gh claim failure", "claim", ["1", "--settle-seconds", "0.05"], [], 6, "github_unreachable", True),

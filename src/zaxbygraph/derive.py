@@ -2038,6 +2038,7 @@ def _triage_features(
     # seen in #800') never matches the marker and stays rankable (TF-1's
     # negative case stays fixed).
     tasklist_children: dict[int, set[int]] = {}
+    tasklist_unchecked_lines: set[int] = set()
     if body_mention_dsts:
         for row in conn.execute(
             "SELECT number, body FROM items"
@@ -2049,8 +2050,11 @@ def _triage_features(
             found: set[int] = set()
             for line in row["body"].split("\n"):
                 stripped = line.lstrip()
-                if not re.match(r"[-*]\s+\[[ xX]\]", stripped):
+                m = re.match(r"[-*]\s+\[([ xX])\]", stripped)
+                if m is None:
                     continue
+                if m.group(1) == " ":
+                    tasklist_unchecked_lines.add(row["number"])
                 # Every issue reference on a checkbox line is a task-list
                 # child; a digit run past the reference cap is not a
                 # reference (the same digit bound the keyword extractor
@@ -2143,18 +2147,22 @@ def _triage_features(
         tracking_children = bool(children) and all(
             states.get(child, {}).get("state") == "closed" for child in children
         )
-        # Branch (c), checkbox-aware (round 3): a COMPLETED task list in the
-        # container's own body — non-empty checkbox-referenced child set and
-        # every member an issue-kind item with known state 'closed' (an
-        # unknown state never satisfies a completeness branch, and neither
-        # does a non-issue member). Prose citations never enter the set
-        # (TF-1's negative case stays fixed); a completed task list IS
-        # evidence-complete, so it joins closeable_trackers below.
+        # Branch (c), checkbox-aware: a COMPLETED task list in the
+        # container's own body — non-empty checkbox-referenced child set,
+        # every box checked, and every member an issue-kind item with known
+        # state 'closed' (an unknown state never satisfies completeness, and
+        # neither does a non-issue member). Prose citations never enter the
+        # set; only an all-boxes-checked list is evidence-complete and joins
+        # closeable_trackers below.
         tasklist = tasklist_children.get(number, set())
-        tracking_tasklist = bool(tasklist) and all(
-            states.get(child, {}).get("kind") == "issue"
-            and states.get(child, {}).get("state") == "closed"
-            for child in tasklist
+        tracking_tasklist = (
+            bool(tasklist)
+            and number not in tasklist_unchecked_lines
+            and all(
+                states.get(child, {}).get("kind") == "issue"
+                and states.get(child, {}).get("state") == "closed"
+                for child in tasklist
+            )
         )
         # Branch (d) stays configuration-driven.
         tracking_label = bool(tracking_labels & tracking_label_rows.get(number, set()))

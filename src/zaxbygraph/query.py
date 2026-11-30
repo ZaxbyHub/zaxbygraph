@@ -967,9 +967,13 @@ def _parse_instant_lenient(value: str | None) -> datetime | None:
 
 _AS_OF_BASIS = {
     "windows": (
-        "GitHub times, never the sync wall clock: items and comments run on"
-        " updated_at else created_at; reviews on submitted_at, falling back"
-        " to the owning item's created_at when NULL"
+        "GitHub times: items and comments start at updated_at else created_at;"
+        " reviews start at submitted_at, falling back to the owning item's"
+        " created_at when NULL. A payload end at or after valid_from is kept;"
+        " when a payload lags valid_from, the ingest observation time is used"
+        " if it is an aware instant at or after valid_from, else valid_to"
+        " collapses to valid_from. Unparseable or naive payload bounds skip"
+        " the row; this fallback can use the sync wall clock"
     ),
     "comparison": "aware UTC instants (mixed offsets and Z both accepted)",
     "selection": (

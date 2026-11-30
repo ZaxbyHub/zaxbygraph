@@ -97,6 +97,13 @@ def _status_from_stderr(stderr: str) -> int | None:
     # ... (HTTP 404)") is a word-bounded 429 too and used to shadow the real
     # 404 (post-publication review); a bare "429 Too Many Requests" still
     # classifies through its reason phrase.
+    authoritative = re.search(
+        r"\b(?:http(?:/\d+(?:\.\d+)?)?|status(?:\s+code)?)\s*[:=]?\s*"
+        r"(401|403|404|410|429)\b",
+        text,
+    )
+    if authoritative:
+        return int(authoritative.group(1))
     if (
         re.search(
             r"\bhttp(?:/\d+(?:\.\d+)?)?\s*:?\s*429\b"
@@ -108,6 +115,13 @@ def _status_from_stderr(stderr: str) -> int | None:
         or "too many requests" in text
     ):
         return 429
+    authoritative = re.search(
+        r"\b(?:http(?:/\d+(?:\.\d+)?)?|status(?:\s+code)?)\s*[:=]?\s*"
+        r"(401|403|404|410|429)\b",
+        text,
+    )
+    if authoritative:
+        return int(authoritative.group(1))
     if re.search(r"\b403\b", text) or "forbidden" in text:
         return 403
     if re.search(r"\b404\b", text) or "not found" in text:

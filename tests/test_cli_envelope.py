@@ -123,7 +123,7 @@ class ErrorContractTests(unittest.TestCase):
                 "json",
             ]
         )
-        self.assertTrue(code == 1, "ENV1: a bad-column sql must still exit 1")
+        self.assertTrue(code == 2, "ENV1: a bad-column sql is a request error and must exit 2")
         self.assertTrue(
             out.strip(),
             "ENV1: the failed sql error object must be written to stdout",

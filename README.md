@@ -318,10 +318,11 @@ links and `linked_pr (append-only evidence; may be stale)` for
 keyword/closing-ref evidence — an OPEN PR only, never a draft and never
 one the store knows merged), locked, or `tracking` (a container whose
 tracked work is all done: (a) sub-issues complete, (b) every child_of
-child closed, (c) every task-list reference in the item's own body — a
-checkbox line (`- [x] #N` / `- [ ] #N`) whose referenced item is a known
-closed issue; prose citations never enter the task-list set — or (d) a
-configured `tracking_labels` label; each branch needs
+child closed, (c) a non-empty task list in the item's own body where every
+box is checked and the referenced items are known closed issues
+(`- [x] #N`; prose citations never enter the task-list set); any unchecked
+checkbox line, even one without a resolvable reference, makes the list
+incomplete — or (d) a configured `tracking_labels` label; each branch needs
 non-empty evidence, and an unknown child state never satisfies a
 completeness branch; containers gated by the sub-issues-complete,
 all-children-closed, or completed-task-list branches are also reported
@@ -740,7 +741,11 @@ exposes (no `raw_json`) and the nested
 `labels`/`comments`/`reviews`/`files`/`edges`, all reflecting
 current state — plus `revisions`: one row per displaced text version
 (entity, origin `edit`/`deleted`, the exact displaced `content`, and
-GitHub-time `valid_from`/`valid_to`). `--as-of T` returns the item envelope
+GitHub-time `valid_from`/`valid_to`). An aware payload end at or after
+`valid_from` is retained verbatim; if the payload lags, `valid_to` uses the
+ingest observation time when that is an aware instant at or after the start,
+otherwise the window collapses to `valid_from`. An unparseable or timezone-naive
+payload bound skips that revision. `--as-of T` returns the item envelope
 with each text entity replaced by the version whose
 `[valid_from, valid_to)` window contains T — a revision when one matches,
 else the live row once T is past its validity start — plus `as_of`,
@@ -1163,9 +1168,11 @@ Machine-readable rules, worth knowing before scripting against this:
   is lowercase.
 - **Exit codes.** `0` success. **`2`** — usage or guard rejection, i.e. the
   request was malformed (bad flags, non-read SQL, multiple statements), or the
-  resolved DB holds other repos but not this one. **`1`** — a runtime failure:
-  item not found, sync error, an authorizer denial at execution time, or one of
-  the per-attempt refusals below. **`3`** — no corpus for the resolved repo
+  resolved DB holds other repos but not this one. SQL missing table or column
+  names (`no_such_table` / `no_such_column`) are request errors and exit 2.
+  Compatibility: these missing-name errors previously exited 1 and now exit 2.
+  **`1`** — a runtime failure: item not found, sync error, an authorizer
+  denial at execution time, or one of the per-attempt refusals below. **`3`** — no corpus for the resolved repo
   (issue #2): the resolved DB is missing or holds nothing for it; the message
   names the path and the exact `sync` command. The distinction matters for
   retry logic: a `2` or `3` will never succeed on retry unchanged (fix the
@@ -1226,7 +1233,8 @@ Machine-readable rules, worth knowing before scripting against this:
 - **Errors answer on stdout in JSON mode**: a failed command writes the
   envelope with `ok: false` and a coded `error` object (`no_such_column` with a
   `hint` naming the real columns, `no_such_table`, `not_found`, `no_corpus`,
-  `bad_request`, `bad_as_of`, `bad_flags`, `bad_sql`, `runtime`; export-corpus
+  `bad_request`, `bad_as_of`, `bad_flags`, `bad_sql`,
+  `runtime`; export-corpus
   additionally emits `repo_required`, `bad_include`, `out_is_database`,
   `store_too_old`, `store_too_new`, `incomplete_store`; the derived reads add
   `config_error` for `[derive]` weight problems, `eval` adds `no_ground_truth`
