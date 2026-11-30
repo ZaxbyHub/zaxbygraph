@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.6.2 hash=03a578d5171586c0b20353fc54973f42c15bb46e97fc5aeaf7a1a55f2270eb3c -->
+<!-- zaxbygraph skill-version: 0.6.2 hash=91ef1b6c3b8a25946c0e58e48791d68536a3be4b2d26c389f34fd5835cbb7bb6 -->
 
 # ZaxbyGraph
 
@@ -531,6 +531,10 @@ corpus exists for the resolved repo.
 - `zaxbygraph doctor [--consolidate] [--scan DIR]` reports scattered legacy
   DBs (per-DB item and garbled-row counts); `--consolidate` copies the
   freshest complete corpus into the store — originals are never modified.
+   Its read-only SQLite diagnostics include the current library version, each
+   readable candidate's journal mode, and the upstream WAL-reset advisory;
+   version/journal metadata is not evidence that any database was damaged,
+   because vendor backports may not change the reported version.
   doctor also reports the `skill_copies` section: every installed copy of
   this skill under the four default skill homes (`~/.claude/skills`,
   `~/.agents/skills`, `~/.zcode/skills`, `~/.opencode/skills`) plus each

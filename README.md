@@ -201,6 +201,11 @@ actually use (they differ while a legacy DB is being served);
 a dead machine (different host) is never stolen; delete
 `<db>.sync.lock` by hand to clear it. `doctor --db` overrides the
 consolidation DESTINATION (the store), not the scan sources.
+Doctor also reports the runtime SQLite library version and a read-only
+`journal_mode` for every readable candidate. Its WAL-reset advisory links to
+the upstream matrix and is deliberately only a recovery-planning hint: a
+version or journal mode cannot prove database damage, and vendor backports may
+not change the reported version.
 
 Concurrent `sync` runs of one
 repo serialize through a lock file (`<db>.sync.lock`): a second sync joins
@@ -1051,6 +1056,14 @@ pull` verifies every sha, checks the schema and the corpus digest, and
 installs atomically under the sync lock. After the pull, a normal
 incremental `sync` fetches only the delta.
 
+Pull hashes the assembled gzip and expands it into a staged file in fixed
+1 MiB chunks. Individual Git part blobs are read into memory, up to 100 MiB
+each, with subprocess buffering potentially adding another copy. The 8 GiB
+expanded-size ceiling is enforced before each staged write. Allow temporary
+disk space for Git objects, the assembled gzip, and the staged database at the
+same time; their sizes depend on the snapshot and compression ratio. Publish
+also stages the database, gzip, and split parts before pushing.
+
 A pull that cannot install refuses BEFORE the destination's bytes are
 replaced, and the refusal names the cause. (An EXISTING destination may be
 opened to quiesce its WAL, and that quiesce is itself a write, so
@@ -1382,6 +1395,34 @@ CLI output the tests produce:
 ```bash
 python -m unittest discover -s tests -b
 ```
+
+For constrained Windows environments, the serial sharding helper can run the
+full unittest discovery with per-test accounting. It requires a local bounded
+process runner supplied by the operator; no personal runner is bundled here.
+The runner must accept --cwd, --receipt, --admission-wait, --timeout and a
+child command after --, and write a JSON receipt with status (PASS or
+CHILD_FAILED), exit_code and cleanup_verified. It must bound the child and its
+descendants, capture finite logs, and clean them up before finalizing.
+
+From the repository root, run the helper under your host's process guard with
+absolute paths for Python, the runner, and a new receipt directory:
+
+~~~powershell
+powershell -NoProfile -NonInteractive -File repro-drivers/shard_suite.ps1 -Python <python.exe> -Runner <run-bounded.py> -ReceiptRoot <new-absolute-directory> -WithPytest
+~~~
+
+Each recursively found test filename is a discovery pattern, run once even if
+the name occurs in multiple directories. The helper checks the discovered and
+started IDs for every shard against each other and against full unittest
+discovery. It reports counts and preserves separate receipts and output logs.
+With -WithPytest, it also runs guarded pytest collection and execution; inspect
+their logs for collection, skip and error totals. Pytest includes unittest
+cases, so do not add the two totals. If pytest is unavailable, omit the switch;
+function-style tests will remain unvalidated, as reported in the summary. A
+zero-unittest pattern need not contain a pytest case. Pytest is a test tool,
+not a runtime dependency. After an
+interruption use a fresh receipt directory, and reconcile any unfinished
+processes before retrying.
 
 Invariants that tests enforce, and that changes must not regress, are listed in
 [`AGENTS.md`](AGENTS.md).
