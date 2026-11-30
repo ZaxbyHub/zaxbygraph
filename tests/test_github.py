@@ -293,3 +293,41 @@ class TestStatusFromStderr(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RateLimitContextPrecedenceTests(unittest.TestCase):
+    """Final-critic round-1 pins (trace 101-97-99-102-correctness-cluster):
+    GitHub reports primary/secondary rate limits as HTTP 403 with a "rate
+    limit" phrase — the phrase arm must win BEFORE any authoritative-status
+    context, or _with_rate_budget/_call_with_rate_retry never engage; and an
+    authoritative status context for an UNCLASSIFIED code must return that
+    code (retryable runtime) instead of letting a bare digit classify it as
+    a durable 404/410."""
+
+    def test_rate_limit_phrase_beats_http_403_context(self) -> None:
+        for text in (
+            "gh: API rate limit exceeded for user ID 123. (HTTP 403)",
+            "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+            "gh: Server Error (HTTP 403): secondary rate limit exceeded",
+        ):
+            self.assertEqual(
+                _status_from_stderr(text), 429,
+                f"rate-limit phrase with an HTTP 403 context must stay 429"
+                f" so the rate retry sleeps: {text!r}")
+
+    def test_unclassified_authoritative_status_is_not_a_verdict(self) -> None:
+        """An authoritative UNCLASSIFIED code returns None and suppresses the
+        bare-digit arms, so a transient 5xx on a URL containing '#404' or
+        'issue 410' never durably deletes the named item."""
+        for text in (
+            "gh: HTTP 502: Bad Gateway"
+            " (https://api.github.com/repos/o/r/issues/404)",
+            "gh: HTTP 422: Unprocessable Entity"
+            " (https://api.github.com/repos/o/r/issues/410)",
+            "gh: Server Error (HTTP 500) issue 410",
+        ):
+            self.assertIsNone(
+                _status_from_stderr(text),
+                f"an authoritative unclassified status must suppress the"
+                f" bare-digit 404/410 arms (retryable, no durable verdict):"
+                f" {text!r}")
