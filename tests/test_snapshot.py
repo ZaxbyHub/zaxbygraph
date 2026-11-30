@@ -1506,6 +1506,10 @@ class SnapshotReviewFixTests(unittest.TestCase):
             with self.assertRaises(SnapshotError) as caught:
                 snap._verify_staged(staged, b"not gzip", {})
             self.assertEqual(caught.exception.code, "gz_bad")
+            with mock.patch.object(Path, "unlink", side_effect=OSError("sharing violation")):
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._verify_staged(staged, b"not gzip", {})
+            self.assertEqual(caught.exception.code, "gz_bad")
 
     def test_local_gzip_io_failures_are_coded(self) -> None:
         import io
@@ -1644,7 +1648,7 @@ class SnapshotReviewFixTests(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
-    def test_oversized_custom_manifest_yields_to_valid_fallback(self) -> None:
+    def test_oversized_custom_manifest_refuses_even_with_valid_fallback(self) -> None:
         import zaxbygraph.snapshot as snap
         manifest = {"format": snap.MANIFEST_FORMAT, "repo": REPO,
                     "user_version": CURRENT_USER_VERSION,
@@ -1664,10 +1668,43 @@ class SnapshotReviewFixTests(unittest.TestCase):
         td = Path(tempfile.mkdtemp(prefix="fallback_manifest_"))
         try:
             with mock.patch.object(snap, "_run_git", fake):
-                got, _ = snap._fetch_and_verify_parts(td, "ignored")
-            self.assertEqual(got["watermark"], manifest["watermark"])
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._fetch_and_verify_parts(td, "ignored")
+            self.assertEqual(caught.exception.code, "bad_manifest")
             self.assertFalse(any(c[:2] == ("cat-file", "blob") and c[2].startswith("custom") for c in calls))
         finally: shutil.rmtree(td, ignore_errors=True)
+
+    def test_oversized_fallback_manifest_refuses_even_with_valid_custom(self) -> None:
+        """An unrankable ref must not let a potentially stale peer win."""
+        import zaxbygraph.snapshot as snap
+
+        manifest = {"format": snap.MANIFEST_FORMAT, "repo": REPO,
+                    "user_version": CURRENT_USER_VERSION,
+                    "watermark": "2027-01-01T00:00:00Z", "db_sha256": "0" * 64,
+                    "gz_sha256": "0" * 64, "corpus_sha256": "0" * 64, "parts": []}
+        encoded = json.dumps(manifest).encode()
+        ref = [""]
+
+        def fake(argv, cwd, check=True):
+            if argv[0] == "init": return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if argv[0] == "fetch": ref[0] = argv[-1]; return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if argv[:2] == ["rev-parse", "FETCH_HEAD"]:
+                return subprocess.CompletedProcess(argv, 0, b"custom\n" if ref[0] == snap.SNAPSHOT_REF else b"fallback\n", b"")
+            if argv[:2] == ["cat-file", "-s"]:
+                size = len(encoded) if argv[2].startswith("custom") else snap.PULL_MAX_MANIFEST_BYTES + 1
+                return subprocess.CompletedProcess(argv, 0, str(size).encode(), b"")
+            if argv[:2] == ["cat-file", "blob"]:
+                return subprocess.CompletedProcess(argv, 0, encoded, b"")
+            raise AssertionError(argv)
+
+        td = Path(tempfile.mkdtemp(prefix="fallback_manifest_"))
+        try:
+            with mock.patch.object(snap, "_run_git", fake):
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._fetch_and_verify_parts(td, "ignored")
+            self.assertEqual(caught.exception.code, "bad_manifest")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
 
     def test_pull_refuses_repo_mismatch(self) -> None:
         # PRR-C: a snapshot for repo A must never install into repo B's

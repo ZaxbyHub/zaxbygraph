@@ -933,13 +933,16 @@ def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, Path]:
             manifest_bytes = int(manifest_size.stdout.decode("ascii").strip())
         except (UnicodeDecodeError, ValueError):
             manifest_bytes = -1
-        if manifest_bytes < 0 or manifest_bytes > PULL_MAX_MANIFEST_BYTES:
-            # Keep this ref as a malformed, lowest-priority candidate. A
-            # valid fallback ref may still be newer/serviceable; if it is not,
-            # the selected sentinel below refuses as bad_manifest without ever
-            # materializing the oversized object.
+        if manifest_bytes < 0:
             candidates[ref] = ("", commit, b"")
             continue
+        if manifest_bytes > PULL_MAX_MANIFEST_BYTES:
+            raise SnapshotError(
+                "bad_manifest",
+                f"snapshot manifest exceeds the {PULL_MAX_MANIFEST_BYTES}-byte"
+                " pull ceiling",
+                hint="re-publish with a manifest this build can inspect",
+            )
         mbytes = _run_git(["cat-file", "blob", manifest_object], wd,
                           check=False)
         if mbytes.returncode != 0:
@@ -1192,6 +1195,14 @@ def _local_gzip_reader(path: Path):
                 raise SnapshotError("stage_read_failed", f"cannot close staged gzip: {exc}") from exc
 
 
+def _discard_staged(staged: Path) -> None:
+    """Best-effort cleanup must never hide the refusal that triggered it."""
+    try:
+        staged.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _verify_staged(staged: Path, gz_source: bytes | Path, manifest: dict) -> None:
     """gunzip -> db sha -> quick_check -> schema version. The staged file is
     the ONLY thing verified here; the local store is untouched on failure."""
@@ -1239,7 +1250,7 @@ def _verify_staged(staged: Path, gz_source: bytes | Path, manifest: dict) -> Non
                 db_out.write(chunk)
     except SnapshotError:
         if stage_started:
-            staged.unlink(missing_ok=True)
+            _discard_staged(staged)
         raise
     except (OSError, EOFError, zlib.error, MemoryError) as exc:
         # zlib.error is the corrupt-DEFLATE-stream case: the gzip header, the
@@ -1255,14 +1266,14 @@ def _verify_staged(staged: Path, gz_source: bytes | Path, manifest: dict) -> Non
         # a traceback (PR #57 swarm review, reliability-performance lane).
         if isinstance(exc, MemoryError):
             if stage_started:
-                staged.unlink(missing_ok=True)
+                _discard_staged(staged)
             raise SnapshotError(
                 "snapshot_too_large",
                 "snapshot could not be decompressed within available memory",
                 hint="the snapshot expands beyond what this machine can hold",
             ) from exc
         if stage_started:
-            staged.unlink(missing_ok=True)
+            _discard_staged(staged)
         raise SnapshotError(
             "gz_bad",
             f"snapshot payload is not a readable gzip stream: {exc}",
@@ -1273,7 +1284,7 @@ def _verify_staged(staged: Path, gz_source: bytes | Path, manifest: dict) -> Non
                             hint="re-publish or re-pull")
     expected_db_bytes = manifest.get("db_bytes")
     if expected_db_bytes is not None and db_bytes != expected_db_bytes:
-        staged.unlink(missing_ok=True)
+        _discard_staged(staged)
         raise SnapshotError("db_size_mismatch", "db size mismatch",
                             hint="re-publish or re-pull")
     sc = sqlite3.connect(str(staged))
