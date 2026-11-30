@@ -762,6 +762,13 @@ old FTS tokenizer until its next in-place `sync` (`search` reports
 their read commands (which never call `init_schema`) still open a v3 file —
 the FTS queries simply run against porter stemming they may not expect.
 
+`doctor` also emits read-only SQLite recovery diagnostics: the current
+library version at `data.sqlite.library_version`, the observed `journal_mode`
+for each inspected candidate, and a WAL-reset advisory with the upstream source
+and fixed-release matrix. These fields are operational evidence, not a damage
+verdict: a database does not record which SQLite library wrote it, and a vendor
+may backport a fix without changing the reported version.
+
 Migration 2→3 rebuilds both FTS tables in place with the porter tokenizer:
 the six sync triggers and both virtual tables are dropped and recreated with
 `tokenize = 'porter unicode61'`, then `INSERT INTO <fts>(<fts>)
@@ -1036,6 +1043,18 @@ tables named after `FROM` or `JOIN` are in scope, so a table that appears
 only as a later member of a comma-joined `FROM` list is not attributed. The
 pass shares the statement's deadline: an expiry converts to the coded
 `timeout`, never a hint computed after the budget ended.
+
+## Doctor journal diagnostics
+
+`doctor` opens an isolated copy of each inspectable candidate before
+inspecting it. `journal_mode` and `journal_mode_scope` describe that inspection,
+not whether the candidate is ultimately readable: a candidate that later fails
+adoption retains its observation. Candidates that disappear during identity
+checks or cannot be inspected report both fields as `null`. A completed
+inspection reports `journal_mode_scope: "inspection_copy_connection"`. The
+observed mode must not be read as the source database's connection-local mode
+(`MEMORY`, `OFF`, `PERSIST`, or `TRUNCATE`); the fields are recovery context,
+not a diagnosis of source damage.
 
 ## Derived reads (issues #29, #30)
 

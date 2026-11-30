@@ -123,6 +123,83 @@ class SnapshotPublishTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls.td, ignore_errors=True)
 
+    def test_publish_rejects_oversized_staged_db_before_compression(self) -> None:
+        import zaxbygraph.snapshot as snap
+
+        with mock.patch.object(snap, "PULL_MAX_DB_BYTES", 1), \
+                mock.patch.object(snap, "_parts_from_backup") as compress, \
+                mock.patch.object(snap, "_git_publish") as send:
+            with self.assertRaises(SnapshotError) as caught:
+                snap._publish_staged(
+                    self.db, self.td, str(self.bare), "tester", REPO, self.db
+                )
+        self.assertEqual(caught.exception.code, "snapshot_too_large")
+        compress.assert_not_called()
+        send.assert_not_called()
+
+    def test_publish_refuses_unreadable_manifest_before_push(self) -> None:
+        import zaxbygraph.snapshot as snap
+
+        with mock.patch.object(snap, "PULL_MAX_MANIFEST_BYTES", 1), \
+                mock.patch.object(snap, "_git_publish") as send:
+            with self.assertRaises(SnapshotError) as caught:
+                snap._publish_staged(
+                    self.db, self.td, str(self.bare), "tester", REPO, self.db
+                )
+        self.assertEqual(caught.exception.code, "snapshot_too_large")
+        send.assert_not_called()
+
+    def test_publish_refuses_compressed_and_part_limits_before_push(self) -> None:
+        import zaxbygraph.snapshot as snap
+
+        cases = [
+            ("PULL_MAX_GZIP_BYTES", 0),
+            ("PULL_MAX_PARTS", 0),
+        ]
+        for limit, maximum in cases:
+            with self.subTest(limit=limit), \
+                    mock.patch.object(snap, limit, maximum), \
+                    mock.patch.object(snap, "_git_publish") as send:
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._publish_staged(
+                        self.db, self.td, str(self.bare), "tester", REPO, self.db
+                    )
+                self.assertEqual(caught.exception.code, "snapshot_too_large")
+                send.assert_not_called()
+
+    def test_publish_does_not_materialize_staged_database(self) -> None:
+        """Publishing a valid snapshot reads its database in bounded chunks."""
+        original_read_bytes = Path.read_bytes
+
+        def reject_staged_read(path):
+            if path.name == "staged.db":
+                self.fail("publisher materialized the entire staged database")
+            return original_read_bytes(path)
+
+        with mock.patch.object(Path, "read_bytes", reject_staged_read):
+            result = publish(self.db, str(self.bare), publisher="streaming")
+        self.assertEqual(_ls_remote(self.bare, SNAPSHOT_REF), result["commit"])
+        restored = self.td / "streamed-publish-restored.db"
+        pull(restored, str(self.bare))
+        self.assertTrue(restored.is_file())
+
+    def test_streamed_gzip_preserves_legacy_bytes(self) -> None:
+        import gzip
+        import hashlib
+        import io
+        import zaxbygraph.snapshot as snap
+
+        data = self.db.read_bytes()  # Small fixture; production must stream.
+        legacy = io.BytesIO()
+        with gzip.GzipFile(filename="", fileobj=legacy, mode="wb", mtime=0) as gz:
+            gz.write(data)
+        parts, path, size, db_hash, gzip_hash = snap._parts_from_backup(self.db, self.td)
+        self.assertEqual(path.read_bytes(), legacy.getvalue())
+        self.assertEqual(size, len(data))
+        self.assertEqual(db_hash, hashlib.sha256(data).hexdigest())
+        self.assertEqual(gzip_hash, hashlib.sha256(legacy.getvalue()).hexdigest())
+        self.assertEqual(sum(part["bytes"] for part in parts), len(legacy.getvalue()))
+
     def test_publish_single_orphan_commit(self) -> None:
         p = publish(self.db, str(self.bare), publisher="tester")
         sha1 = p["commit"]
@@ -1298,6 +1375,334 @@ class SnapshotReviewFixTests(unittest.TestCase):
                 calls, [],
                 "the bounded path must not call gzip.decompress: the ceiling"
                 " has to bound the allocation, not inspect it afterwards")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_verify_staged_streams_a_tiny_restore_in_bounded_reads(self) -> None:
+        """A valid restore must not request the whole pull ceiling at once.
+
+        The bounded Windows runner has a 512 MiB process limit while the
+        shipping ceiling is 8 GiB. This fixture makes the allocation contract
+        observable without needing an 8 GiB test database: the gzip reader
+        rejects any request larger than the configured stream chunk. The old
+        one-shot ``read(PULL_MAX_DB_BYTES + 1)`` path therefore fails here.
+        """
+        import gzip as _gzip
+
+        import zaxbygraph.snapshot as snap
+        td = Path(tempfile.mkdtemp(prefix="stream_bound_"))
+        try:
+            db = _build_store(td)
+            # A real SQLite image larger than a production-sized 1 MiB chunk
+            # proves that the reader iterates instead of merely accepting a
+            # small request once. Random data resists gzip's compression.
+            filler = os.urandom(2 * 1024 * 1024).hex()
+            fill_conn = sqlite3.connect(str(db))
+            try:
+                fill_conn.execute(
+                    "UPDATE items SET body = ? WHERE repo = ? AND number = ?",
+                    (filler, REPO, 201),
+                )
+                fill_conn.commit()
+            finally:
+                fill_conn.close()
+            bare = _bare(td)
+            out = publish(db, str(bare), publisher="stream-bound")
+            manifest = out["manifest"]
+            wd = td / "wd"
+            wd.mkdir()
+            _git("init", "-b", "main", str(wd), cwd=td)
+            _git("fetch", str(bare), SNAPSHOT_REF, cwd=wd, check=True)
+            commit = _git("rev-parse", "FETCH_HEAD", cwd=wd,
+                          check=True).stdout.decode().strip()
+            gz = b"".join(
+                _git("cat-file", "blob", commit + ":" + part["name"], cwd=wd,
+                     check=True).stdout
+                for part in manifest["parts"])
+            reads = []
+            real_read = _gzip.GzipFile.read
+
+            def bounded_read(reader, size=-1):
+                self.assertGreater(size, 0)
+                self.assertLessEqual(size, 1024 * 1024)
+                reads.append(size)
+                return real_read(reader, size)
+
+            staged = td / "staged.db"
+            with mock.patch.object(snap, "PULL_STREAM_CHUNK_BYTES", 1024 * 1024,
+                                   create=True), \
+                    mock.patch.object(_gzip.GzipFile, "read", bounded_read):
+                snap._verify_staged(staged, gz, manifest)
+
+            self.assertGreater(len(reads), 1)
+            self.assertGreater(staged.stat().st_size, 4 * 1024 * 1024)
+            staged_conn = sqlite3.connect(str(staged))
+            try:
+                (items,) = staged_conn.execute("SELECT COUNT(*) FROM items").fetchone()
+            finally:
+                staged_conn.close()
+            self.assertEqual(items, 4)
+
+            # New manifests bind the exact expanded byte count; legacy v1
+            # manifests omit the optional field and remain readable.
+            bad_size = dict(manifest)
+            bad_size["db_bytes"] = staged.stat().st_size + 1
+            with self.assertRaises(SnapshotError) as ctx:
+                snap._verify_staged(td / "wrong-size.db", gz, bad_size)
+            self.assertEqual(ctx.exception.code, "db_size_mismatch")
+            legacy = dict(manifest)
+            legacy.pop("db_bytes")
+            snap._verify_staged(td / "legacy.db", gz, legacy)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_pull_refuses_oversized_manifest_before_blob_materialization(self) -> None:
+        """The manifest object is sized before any potentially large read."""
+        import zaxbygraph.snapshot as snap
+
+        calls = []
+        oversized = snap.PULL_MAX_MANIFEST_BYTES + 1
+
+        def fake_git(argv, cwd, check=True):
+            calls.append(tuple(argv))
+            if argv[0] in ("init", "fetch"):
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if argv[:2] == ["rev-parse", "FETCH_HEAD"]:
+                return subprocess.CompletedProcess(argv, 0, b"commit\n", b"")
+            if argv[:2] == ["cat-file", "-s"]:
+                return subprocess.CompletedProcess(argv, 0, f"{oversized}\n".encode(), b"")
+            self.fail(f"unexpected blob materialization: {argv!r}")
+
+        td = Path(tempfile.mkdtemp(prefix="manifest_cap_"))
+        try:
+            with mock.patch.object(snap, "_run_git", fake_git):
+                with self.assertRaises(SnapshotError) as ctx:
+                    snap._fetch_and_verify_parts(td, "ignored")
+            self.assertEqual(ctx.exception.code, "bad_manifest")
+            self.assertFalse(any(
+                call[:2] == ("cat-file", "blob") for call in calls
+            ))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_stage_write_error_is_not_corrupt_gzip(self) -> None:
+        import gzip
+        import io
+        import zaxbygraph.snapshot as snap
+
+        class FullDisk(io.BytesIO):
+            def write(self, data):
+                raise OSError("disk full")
+        with tempfile.TemporaryDirectory() as directory:
+            staged = Path(directory) / "staged.db"
+            with mock.patch.object(Path, "open", side_effect=OSError("disk full")):
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._verify_staged(staged, gzip.compress(b"data"), {})
+            self.assertEqual(caught.exception.code, "stage_write_failed")
+            with mock.patch.object(Path, "open", return_value=FullDisk()):
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._verify_staged(staged, gzip.compress(b"data"), {})
+            self.assertEqual(caught.exception.code, "stage_write_failed")
+            with self.assertRaises(SnapshotError) as caught:
+                snap._verify_staged(staged, b"not gzip", {})
+            self.assertEqual(caught.exception.code, "gz_bad")
+            with mock.patch.object(Path, "unlink", side_effect=OSError("sharing violation")):
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._verify_staged(staged, b"not gzip", {})
+            self.assertEqual(caught.exception.code, "gz_bad")
+
+    def test_local_gzip_io_failures_are_coded(self) -> None:
+        import io
+        import zaxbygraph.snapshot as snap
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "snapshot.gz"
+            with mock.patch.object(snap, "_stream_sha256", side_effect=OSError("read fault")):
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._verify_staged(root / "staged.db", source, {})
+            self.assertEqual(caught.exception.code, "stage_read_failed")
+            with mock.patch.object(snap, "_stream_sha256", return_value=""), \
+                    mock.patch.object(Path, "open", side_effect=OSError("open fault")):
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._verify_staged(root / "staged.db", source, {})
+            self.assertEqual(caught.exception.code, "stage_read_failed")
+            class Unreadable(io.BytesIO):
+                def read(self, size=-1): raise OSError("read fault")
+            original = Path.open
+            def open_path(path, *args, **kwargs):
+                return Unreadable() if path == source else original(path, *args, **kwargs)
+            with mock.patch.object(snap, "_stream_sha256", return_value=""), \
+                    mock.patch.object(Path, "open", open_path):
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._verify_staged(root / "staged.db", source, {})
+            self.assertEqual(caught.exception.code, "stage_read_failed")
+
+    def test_staged_writer_does_not_mask_prior_error(self) -> None:
+        import io
+        import zaxbygraph.snapshot as snap
+
+        class CloseFault(io.BytesIO):
+            def close(self): raise OSError("close fault")
+        with mock.patch.object(Path, "open", return_value=CloseFault()):
+            with self.assertRaises(SnapshotError) as caught:
+                with snap._staged_writer(Path("unused")):
+                    raise SnapshotError("original", "original failure")
+        self.assertEqual(caught.exception.code, "original")
+        with mock.patch.object(Path, "open", return_value=CloseFault()):
+            with self.assertRaises(SnapshotError) as caught:
+                with snap._staged_writer(Path("unused")):
+                    pass
+        self.assertEqual(caught.exception.code, "stage_write_failed")
+    def test_pull_gzip_file_write_failure_is_coded(self) -> None:
+        import hashlib
+        import io
+        import zaxbygraph.snapshot as snap
+
+        blob = b"fixture"
+        manifest = {"format": snap.MANIFEST_FORMAT, "repo": REPO,
+                    "user_version": CURRENT_USER_VERSION, "watermark": "2027",
+                    "db_sha256": "0" * 64, "gz_sha256": "0" * 64,
+                    "corpus_sha256": "0" * 64,
+                    "parts": [{"name": "p0", "bytes": len(blob),
+                               "sha256": hashlib.sha256(blob).hexdigest()}]}
+        encoded = json.dumps(manifest).encode()
+        def git(argv, cwd, check=True):
+            if argv[0] in ("init", "fetch"): output = b""
+            elif argv[:2] == ["rev-parse", "FETCH_HEAD"]: output = b"commit"
+            elif argv[:2] == ["cat-file", "-s"]:
+                output = str(len(encoded) if argv[2].endswith(":manifest.json") else len(blob)).encode()
+            elif argv[2].endswith(":manifest.json"): output = encoded
+            else: output = blob
+            return subprocess.CompletedProcess(argv, 0, output, b"")
+        class FullDisk(io.BytesIO):
+            def write(self, data): raise OSError("disk full")
+        original = Path.open
+        def open_path(path, *args, **kwargs):
+            return FullDisk() if path.name == "snapshot.gz" else original(path, *args, **kwargs)
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(snap, "_run_git", git), \
+                mock.patch.object(Path, "open", open_path):
+            with self.assertRaises(SnapshotError) as caught:
+                snap._fetch_and_verify_parts(Path(directory), "ignored")
+        self.assertEqual(caught.exception.code, "stage_write_failed")
+
+    def test_pull_rejects_forged_manifest_limits_before_part_blobs(self) -> None:
+        """All manifest intake limits fire before a snapshot part is read."""
+        import zaxbygraph.snapshot as snap
+
+        base = {
+            "format": snap.MANIFEST_FORMAT, "repo": REPO,
+            "user_version": CURRENT_USER_VERSION,
+            "watermark": "2027-01-01T00:00:00Z",
+            "db_sha256": "0" * 64, "gz_sha256": "0" * 64,
+            "corpus_sha256": "0" * 64,
+        }
+        cases = {
+            "invalid_db_bytes": [{"name": "p0", "sha256": "0" * 64, "bytes": 1}],
+            "too_many_parts": [
+                {"name": f"p{i}", "sha256": "0" * 64, "bytes": 0}
+                for i in range(snap.PULL_MAX_PARTS + 1)
+            ],
+            "aggregate_too_large": [
+                {"name": f"p{i}", "sha256": "0" * 64,
+                 "bytes": snap.PART_MAX_BYTES}
+                for i in range((snap.PULL_MAX_GZIP_BYTES // snap.PART_MAX_BYTES) + 1)
+            ],
+        }
+        td = Path(tempfile.mkdtemp(prefix="forged_manifest_"))
+        try:
+            for name, parts in cases.items():
+                manifest = {**base, "parts": parts}
+                if name == "invalid_db_bytes":
+                    manifest["db_bytes"] = -1
+                case_tmp = td / name
+                case_tmp.mkdir()
+                calls = []
+                encoded = json.dumps(manifest).encode()
+
+                def fake_git(argv, cwd, check=True):
+                    calls.append(tuple(argv))
+                    if argv[0] in ("init", "fetch"):
+                        return subprocess.CompletedProcess(argv, 0, b"", b"")
+                    if argv[:2] == ["rev-parse", "FETCH_HEAD"]:
+                        return subprocess.CompletedProcess(argv, 0, b"commit\n", b"")
+                    if argv[:2] == ["cat-file", "-s"]:
+                        return subprocess.CompletedProcess(argv, 0, f"{len(encoded)}\n".encode(), b"")
+                    if argv[:2] == ["cat-file", "blob"] and argv[2].endswith(":manifest.json"):
+                        return subprocess.CompletedProcess(argv, 0, encoded, b"")
+                    self.fail(f"{name} fetched a part blob: {argv!r}")
+
+                with self.subTest(name=name), mock.patch.object(snap, "_run_git", fake_git):
+                    with self.assertRaises(SnapshotError) as caught:
+                        snap._fetch_and_verify_parts(case_tmp, "ignored")
+                    expected = "snapshot_too_large" if name == "aggregate_too_large" else "bad_manifest"
+                    self.assertEqual(caught.exception.code, expected)
+                    detail = {"invalid_db_bytes": "db_bytes", "too_many_parts": "more than",
+                              "aggregate_too_large": "gzip stream"}[name]
+                    self.assertIn(detail, str(caught.exception))
+                self.assertFalse(any(
+                    call[:2] == ("cat-file", "blob") and not call[2].endswith(":manifest.json")
+                    for call in calls
+                ))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_oversized_custom_manifest_refuses_even_with_valid_fallback(self) -> None:
+        import zaxbygraph.snapshot as snap
+        manifest = {"format": snap.MANIFEST_FORMAT, "repo": REPO,
+                    "user_version": CURRENT_USER_VERSION,
+                    "watermark": "2027-01-01T00:00:00Z", "db_sha256": "0" * 64,
+                    "gz_sha256": "0" * 64, "corpus_sha256": "0" * 64, "parts": []}
+        encoded = json.dumps(manifest).encode()
+        ref = [""]
+        calls = []
+        def fake(argv, cwd, check=True):
+            calls.append(tuple(argv))
+            if argv[0] == "init": return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if argv[0] == "fetch": ref[0] = argv[-1]; return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if argv[:2] == ["rev-parse", "FETCH_HEAD"]: return subprocess.CompletedProcess(argv, 0, b"custom\n" if ref[0] == snap.SNAPSHOT_REF else b"fallback\n", b"")
+            if argv[:2] == ["cat-file", "-s"]: return subprocess.CompletedProcess(argv, 0, (str(snap.PULL_MAX_MANIFEST_BYTES + 1) if argv[2].startswith("custom") else str(len(encoded))).encode(), b"")
+            if argv[:2] == ["cat-file", "blob"]: return subprocess.CompletedProcess(argv, 0, encoded, b"")
+            raise AssertionError(argv)
+        td = Path(tempfile.mkdtemp(prefix="fallback_manifest_"))
+        try:
+            with mock.patch.object(snap, "_run_git", fake):
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._fetch_and_verify_parts(td, "ignored")
+            self.assertEqual(caught.exception.code, "bad_manifest")
+            self.assertFalse(any(c[:2] == ("cat-file", "blob") and c[2].startswith("custom") for c in calls))
+        finally: shutil.rmtree(td, ignore_errors=True)
+
+    def test_oversized_fallback_manifest_refuses_even_with_valid_custom(self) -> None:
+        """An unrankable ref must not let a potentially stale peer win."""
+        import zaxbygraph.snapshot as snap
+
+        manifest = {"format": snap.MANIFEST_FORMAT, "repo": REPO,
+                    "user_version": CURRENT_USER_VERSION,
+                    "watermark": "2027-01-01T00:00:00Z", "db_sha256": "0" * 64,
+                    "gz_sha256": "0" * 64, "corpus_sha256": "0" * 64, "parts": []}
+        encoded = json.dumps(manifest).encode()
+        ref = [""]
+
+        def fake(argv, cwd, check=True):
+            if argv[0] == "init": return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if argv[0] == "fetch": ref[0] = argv[-1]; return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if argv[:2] == ["rev-parse", "FETCH_HEAD"]:
+                return subprocess.CompletedProcess(argv, 0, b"custom\n" if ref[0] == snap.SNAPSHOT_REF else b"fallback\n", b"")
+            if argv[:2] == ["cat-file", "-s"]:
+                size = len(encoded) if argv[2].startswith("custom") else snap.PULL_MAX_MANIFEST_BYTES + 1
+                return subprocess.CompletedProcess(argv, 0, str(size).encode(), b"")
+            if argv[:2] == ["cat-file", "blob"]:
+                return subprocess.CompletedProcess(argv, 0, encoded, b"")
+            raise AssertionError(argv)
+
+        td = Path(tempfile.mkdtemp(prefix="fallback_manifest_"))
+        try:
+            with mock.patch.object(snap, "_run_git", fake):
+                with self.assertRaises(SnapshotError) as caught:
+                    snap._fetch_and_verify_parts(td, "ignored")
+            self.assertEqual(caught.exception.code, "bad_manifest")
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

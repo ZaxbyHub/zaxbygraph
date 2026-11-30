@@ -12,8 +12,10 @@ under `data`, with `ok`/`db`/`repo`/`freshness` on the envelope root):
     {"adopted": <path|null>,
      "revisions_adopted": <int>, "revisions_preserved": <int>,
      "tables_preserved": [<table>, ...],
+     "sqlite": {"library_version", "wal_reset_advisory"},
      "scanned": [{"path", "items", "garbled", "complete", "issues_since",
-                  "adopted", "unreadable", "unreadable_reason"}, ...],
+                   "journal_mode", "journal_mode_scope", "adopted", "unreadable",
+                   "unreadable_reason"}, ...],
      "skill_copies": {"skill", "packaged_version", "packaged_present",
                       "packaged_body_sha256", "scanned_dirs",
                       "stale_copies", "copies", ["error" on scan failure]}}
@@ -63,6 +65,57 @@ from zaxbygraph.sync import acquire_sync_lock
 from zaxbygraph.paths import legacy_db_paths
 from zaxbygraph.skill import scan_skill_copies
 from zaxbygraph.store import recount
+
+
+_WAL_RESET_ADVISORY_URL = "https://sqlite.org/wal.html#the_wal_reset_bug"
+_WAL_RESET_FIXED_RELEASES = ("3.44.6", "3.50.7", "3.51.3")
+
+
+def _sqlite_version_tuple(value: str) -> tuple[int, int, int] | None:
+    """Parse SQLite's numeric prefix without guessing at vendor suffixes."""
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:\D.*)?$", value)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def _wal_reset_advisory(version: str) -> dict[str, object]:
+    """Describe the upstream WAL-reset advisory without diagnosing damage.
+
+    SQLite documents the affected upstream releases as 3.7.0 through 3.51.2,
+    with fixes in 3.44.6, 3.50.7, and 3.51.3. A vendor can backport a fix
+    without changing this visible version, so this classification is a
+    recovery-planning hint only, never proof that a local database is corrupt.
+    """
+    parsed = _sqlite_version_tuple(version)
+    status = "unknown"
+    if parsed is not None:
+        if parsed < (3, 7, 0):
+            status = "not_affected"
+        elif (parsed >= (3, 51, 3)
+              or ((3, 50, 7) <= parsed < (3, 51, 0))
+              or ((3, 44, 6) <= parsed < (3, 45, 0))):
+            status = "upstream_fixed"
+        else:
+            status = "potentially_affected"
+    return {
+        "status": status,
+        "source": _WAL_RESET_ADVISORY_URL,
+        "upstream_fixed_releases": list(_WAL_RESET_FIXED_RELEASES),
+        "note": (
+            "The reported library version and journal mode do not establish "
+            "database damage; vendor backports may not change the version."
+        ),
+    }
+
+
+def sqlite_recovery_diagnostics() -> dict[str, object]:
+    """Return read-only runtime facts for doctor and its machine consumers."""
+    version = sqlite3.sqlite_version
+    return {
+        "library_version": version,
+        "wal_reset_advisory": _wal_reset_advisory(version),
+    }
 
 _MOJIBAKE_LIKE = (
     "title LIKE '%Ã%'",
@@ -780,6 +833,12 @@ def inspect(path: Path, repo: str, *, live: bool = False) -> dict | None:
                     "listing_floor_active",
                 }
                 complete = candidate_complete and not readiness_issue_columns
+                journal_row = conn.execute("PRAGMA journal_mode").fetchone()
+                journal_mode = (
+                    journal_row[0].lower()
+                    if journal_row is not None and isinstance(journal_row[0], str)
+                    else None
+                )
             except sqlite3.DatabaseError:
                 return None
             result = {
@@ -789,6 +848,8 @@ def inspect(path: Path, repo: str, *, live: bool = False) -> dict | None:
                 "complete": complete,
                 "issues_since": None if state is None else state["issues_since"],
                 "listing_floor_active": bool(active_floor),
+                "journal_mode": journal_mode,
+                "journal_mode_scope": "inspection_copy_connection",
             }
             if storage_issues:
                 bad_columns = {column for column, _count in storage_issues}
@@ -1948,6 +2009,8 @@ def doctor(
                 scanned.append({
                     "path": str(path), "items": 0, "garbled": 0,
                     "complete": False, "issues_since": None,
+                    "journal_mode": None,
+                    "journal_mode_scope": None,
                     "adopted": False, "unreadable": True,
                     "unreadable_reason": "candidate disappeared during identity check",
                 })
@@ -1957,6 +2020,8 @@ def doctor(
             scanned.append({
                 "path": str(path), "items": 0, "garbled": 0,
                 "complete": False, "issues_since": None,
+                "journal_mode": None,
+                "journal_mode_scope": None,
                 "adopted": False, "unreadable": True,
                 "unreadable_reason": f"candidate identity check failed: {exc}",
             })
@@ -1976,6 +2041,8 @@ def doctor(
                 "garbled": 0,
                 "complete": False,
                 "issues_since": None,
+                "journal_mode": None,
+                "journal_mode_scope": None,
                 "adopted": False,
                 "unreadable": True,
                 "unreadable_reason": "the candidate could not be read as a"
@@ -2137,6 +2204,7 @@ def doctor(
         "revisions_adopted": rev_adopted,
         "revisions_preserved": rev_preserved,
         "tables_preserved": sorted(tables_preserved),
+        "sqlite": sqlite_recovery_diagnostics(),
         "scanned": scanned,
         "skill_copies": skill_copies,
     }

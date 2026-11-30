@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.6.2 hash=e467a40fd19da0fc89ddbdea790900c762568d25ecf6097e040b555e268b32b9 -->
+<!-- zaxbygraph skill-version: 0.6.2 hash=af76a7cd83d1d3d8037c35198d66f6e0e8128d7d7aaa8a935cb7f5cb0be8addc -->
 
 # ZaxbyGraph
 
@@ -548,6 +548,16 @@ corpus exists for the resolved repo.
 - `zaxbygraph doctor [--consolidate] [--scan DIR]` reports scattered legacy
   DBs (per-DB item and garbled-row counts); `--consolidate` copies the
   freshest complete corpus into the store — originals are never modified.
+  Its read-only SQLite diagnostics include the current library version, each
+  inspected candidate's journal mode, and the upstream WAL-reset advisory;
+  version/journal metadata is not evidence that any database was damaged,
+  because vendor backports may not change the reported version.
+  The nullable journal fields describe inspection, not eventual readability:
+  a candidate rejected after inspection retains its observed `journal_mode` and
+  `journal_mode_scope: "inspection_copy_connection"`, while an identity-check
+  or inspection failure reports both as `null`. Neither is a claim about the
+  source session's connection-local mode (`MEMORY`, `OFF`, `PERSIST`, or
+  `TRUNCATE`).
   doctor also reports the `skill_copies` section: every installed copy of
   this skill under the four default skill homes (`~/.claude/skills`,
   `~/.agents/skills`, `~/.zcode/skills`, `~/.opencode/skills`) plus each

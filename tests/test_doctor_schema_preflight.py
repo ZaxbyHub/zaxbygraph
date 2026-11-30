@@ -234,6 +234,10 @@ class _SchemaPreflightCase(unittest.TestCase):
         self.assertIsNotNone(entry, "the divergent candidate vanished")
         self.assertTrue(entry.get("unreadable"), entry)
         self.assertTrue(entry.get("unreadable_reason"), entry)
+        self.assertIsNotNone(entry.get("journal_mode"), entry)
+        self.assertEqual(
+            entry.get("journal_mode_scope"), "inspection_copy_connection", entry
+        )
         self.assertTrue(envelope.get("ok"), envelope)
         self.assertIsNone(envelope.get("adopted"), envelope)
 
