@@ -125,12 +125,12 @@ def _trace_write_table(sql: str) -> tuple[str, str]:
         keyword = "FROM" if operation == "DELETE" else "INTO" if operation in {"INSERT", "REPLACE"} else None
         if keyword is not None:
             if next_index >= len(tokens) or tokens[next_index][1] != 0:
-                return ""
+                return "", ""
             if _token_text(tokens[next_index][0]).upper() != keyword:
-                return ""
+                return "", ""
             next_index += 1
         if next_index >= len(tokens) or tokens[next_index][1] != 0:
-            return ""
+            return "", ""
         table = _token_text(tokens[next_index][0])
         if next_index + 2 < len(tokens) and tokens[next_index + 1][0] == ".":
             table = _token_text(tokens[next_index + 2][0])
@@ -161,6 +161,11 @@ def install_evidence_trace(conn: sqlite3.Connection) -> list[tuple[str, bool, st
 
 
 class ChangeCursorAuthorizerTests(ChangeCursorSupport, unittest.TestCase):
+    def test_malformed_dml_trace_receipts_keep_tuple_shape(self) -> None:
+        """Malformed trace inputs do not break the observer's tuple contract."""
+        for sql in ("INSERT", "DELETE FROM", "INSERT OR REPLACE"):
+            self.assertEqual(_trace_write_table(sql), ("", ""))
+
     def test_cte_prefixed_tracking_activation_marks_evidence_writes_tracked(self) -> None:
         """The test trace recognizes a CTE-prefixed tracker activation."""
         self._seed()
