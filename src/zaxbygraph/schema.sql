@@ -1,4 +1,4 @@
--- zaxbygraph schema v12 (`PRAGMA user_version` = 12; see db.py MIGRATIONS)
+-- Base schema through v12; db.py migrations install v13 change-feed tables.
 -- Raw GitHub issue/PR corpus + EXTRACTED graph edges.
 -- All table rows are mechanically derived from fetched GitHub data:
 -- the fetcher replaces item-scoped child tables on re-ingest (v10's
