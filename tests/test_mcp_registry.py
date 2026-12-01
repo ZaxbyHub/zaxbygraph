@@ -23,6 +23,7 @@ from zaxbygraph import mcp_server
 #: themselves about maintaining the DB), recorded here so the decision is
 #: visible and revisitable rather than silent.
 CLI_TO_SURFACE = {
+    "changes": "changes",
     "status": "graph_status",
     "search": "search",
     "item": "get_item",
@@ -74,6 +75,7 @@ CLI_TO_SURFACE = {
 #: {tool -> CLI command}. Every typed tool must stay reachable from the
 #: CLI so the skill's fallback story stays true.
 TOOL_TO_CLI = {
+    "changes": "changes",
     "graph_status": "status",
     "search": "search",
     "get_item": "item",

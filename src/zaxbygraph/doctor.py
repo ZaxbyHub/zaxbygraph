@@ -49,8 +49,11 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from zaxbygraph import changes
+from zaxbygraph.change_bulk import capture_bulk
 from zaxbygraph.db import (
     CURRENT_USER_VERSION,
+    _FOLD_TABLES,
     _TABLE_INTRODUCED_VERSION,
     _quote_ident,
     _table_exists,
@@ -1200,6 +1203,20 @@ class _MigratedCopy:
                     raw.close()
             conn = connect(self.path)
             try:
+                # Candidate journal state is not adopted evidence. Remove it
+                # before migration can seed a pre-created table and execute an
+                # attached trigger. DROP TABLE does not fire SQL triggers;
+                # disabling foreign keys also prevents implicit FK actions.
+                conn.execute("PRAGMA foreign_keys = OFF")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute("DROP TABLE IF EXISTS change_events")
+                    conn.execute("DROP TABLE IF EXISTS change_repos")
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+                conn.execute("PRAGMA foreign_keys = ON")
                 if self.migrated:
                     init_schema(conn)
                 # One structural preflight for everything the adoption reads
@@ -1414,6 +1431,73 @@ def _validate_staged_admission(
         )
 
 
+def _reset_case_fold_identities(conn: sqlite3.Connection) -> None:
+    """Invalidate initialized identities whose evidence the fold may change.
+
+    Keep candidates in SQLite, rather than accumulating an unbounded repo list
+    in Python. Case variants cover collision-loser deletion, folded-key
+    deduplication, and closes provenance merges. The fold also deduplicates
+    revisions and closes pairs even without a case variant.
+    """
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS zc_doctor_fold_repos "
+                 "(repo TEXT PRIMARY KEY)")
+    conn.execute("DELETE FROM zc_doctor_fold_repos")
+    tables = [table for table, _clause, _order in _FOLD_TABLES
+              if table != "sync_pending"] + ["edges", "reviews"]
+    for table in tables:
+        if not _table_exists(conn, table):
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO zc_doctor_fold_repos(repo) "
+            "SELECT c.repo FROM change_repos AS c WHERE EXISTS ("
+            f"SELECT 1 FROM {_quote_ident(table)} AS evidence "
+            "WHERE lower(evidence.repo) = lower(c.repo) "
+            "AND evidence.repo <> lower(evidence.repo))"
+        )
+    conn.execute(
+        "INSERT OR IGNORE INTO zc_doctor_fold_repos(repo) "
+        "SELECT c.repo FROM change_repos AS c WHERE EXISTS ("
+        "SELECT 1 FROM revisions AS r WHERE lower(r.repo) = lower(c.repo) "
+        "GROUP BY r.repo, r.number, r.entity, r.entity_id, r.kind, r.origin, "
+        "r.content, r.valid_from, r.valid_to HAVING COUNT(*) > 1)"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO zc_doctor_fold_repos(repo) "
+        "SELECT c.repo FROM change_repos AS c WHERE EXISTS ("
+        "SELECT 1 FROM edges AS e WHERE lower(e.repo) = lower(c.repo) "
+        "AND e.rel = 'closes' GROUP BY lower(e.repo), e.src_type, e.src_id, "
+        "e.dst_type, e.dst_id HAVING COUNT(*) > 1)"
+    )
+    for (repo,) in conn.execute("SELECT repo FROM zc_doctor_fold_repos"):
+        if conn.execute(
+            "SELECT 1 FROM sync_state WHERE repo = ? "
+            "UNION ALL SELECT 1 FROM items WHERE repo = ? LIMIT 1", (repo, repo)
+        ).fetchone():
+            changes.reset_repo(conn, repo)
+        else:
+            # A legacy alias may have a journal but no exact-spelling corpus.
+            # Remove its identity so it cannot later revive an old cursor.
+            conn.execute("DELETE FROM change_events WHERE repo = ?", (repo,))
+            conn.execute("DELETE FROM change_repos WHERE repo = ?", (repo,))
+
+
+def _seed_case_fold_identities(conn: sqlite3.Connection) -> None:
+    """Establish folded identities for affected item-only repositories."""
+    for (repo,) in conn.execute("SELECT repo FROM zc_doctor_fold_repos"):
+        folded = conn.execute("SELECT lower(?)", (repo,)).fetchone()[0]
+        if conn.execute(
+            "SELECT 1 FROM sync_state WHERE repo = ? "
+            "UNION ALL SELECT 1 FROM items WHERE repo = ? LIMIT 1", (folded, folded)
+        ).fetchone():
+            changes.ensure_repo(conn, folded)
+        if repo != folded and not conn.execute(
+            "SELECT 1 FROM sync_state WHERE repo = ? "
+            "UNION ALL SELECT 1 FROM items WHERE repo = ? LIMIT 1", (repo, repo)
+        ).fetchone():
+            conn.execute("DELETE FROM change_events WHERE repo = ?", (repo,))
+            conn.execute("DELETE FROM change_repos WHERE repo = ?", (repo,))
+
+
 def consolidate(
     store_db: Path,
     path: Path,
@@ -1543,7 +1627,9 @@ def consolidate(
                 # obligation during an otherwise successful adoption.  A
                 # rejected winner rolls this fold back with the transaction.
                 try:
+                    _reset_case_fold_identities(dst)
                     fold_repo_casings(dst, repo_l)
+                    _seed_case_fold_identities(dst)
                 except sqlite3.DatabaseError as exc:
                     # This is the live destination, not a staged candidate:
                     # report a safe refusal rather than letting malformed
@@ -1553,6 +1639,58 @@ def consolidate(
                     raise _DestinationRejected(
                         "destination cannot be safely case-folded: " + str(exc)
                     ) from exc
+                # Capture actor owners before child rows are replaced. Only
+                # actors whose merged values change need tracking; the source
+                # contains the entire global actor table, often mostly equal.
+                src_actor_cols = {
+                    row[1] for row in src.execute("PRAGMA table_info(actors)")
+                }
+                carries_bot = "is_bot" in src_actor_cols
+                bulk_fallback = False
+                dst.execute("SAVEPOINT doctor_actor_capture")
+                try:
+                    changes.begin_tracking(dst)
+                    actor_rows = src.execute(
+                        "SELECT login, html_url"
+                        + (", is_bot" if carries_bot else "") + " FROM actors"
+                    )
+                    try:
+                        for row in actor_rows:
+                            current = dst.execute(
+                                "SELECT html_url, is_bot FROM actors WHERE login = ?",
+                                (row[0],),
+                            ).fetchone()
+                            bot = int(row[2]) if carries_bot else 0
+                            if (current is None or current[0] != row[1]
+                                    or max(current[1] or 0, bot) != (current[1] or 0)):
+                                changes.capture_actor(dst, row[0])
+                    finally:
+                        actor_rows.close()
+                except changes.TrackerCapacity:
+                    dst.execute("ROLLBACK TO SAVEPOINT doctor_actor_capture")
+                    bulk_fallback = True
+                dst.execute("RELEASE SAVEPOINT doctor_actor_capture")
+                if bulk_fallback:
+                    # The target is always reset. Stream every other existing
+                    # identity through fixed-size scratch in the same outer
+                    # transaction, before any adoption or actor merge.
+                    dst.execute("UPDATE change_repos SET comparison_digest = NULL")
+                    # Select one unprocessed identity at a time so updates do
+                    # not mutate a live cursor's source table.
+                    while True:
+                        row = dst.execute(
+                            "SELECT repo FROM change_repos WHERE repo != ? "
+                            "AND comparison_digest IS NULL ORDER BY repo LIMIT 1",
+                            (repo_l,),
+                        ).fetchone()
+                        if row is None:
+                            break
+                        affected_repo = row[0]
+                        before = capture_bulk(dst, affected_repo)
+                        dst.execute(
+                            "UPDATE change_repos SET comparison_digest = ? WHERE repo = ?",
+                            (before.digest, affected_repo),
+                        )
                 # The store's own recovery floor for this repo, captured
                 # BEFORE the copy loop replaces sync_state (issue #65 AC1):
                 # adoption folds the EARLIEST unresolved floor of the store
@@ -1928,10 +2066,6 @@ def consolidate(
                 # downgrades: MAX keeps a store that already knows a login
                 # as a bot from being reset by a candidate that predates the
                 # column (or whose payload never carried the signal).
-                src_actor_cols = {
-                    row[1] for row in src.execute("PRAGMA table_info(actors)")
-                }
-                carries_bot = "is_bot" in src_actor_cols
                 for row in src.execute(
                     "SELECT login, html_url"
                     + (", is_bot" if carries_bot else "")
@@ -1946,6 +2080,33 @@ def consolidate(
                         (row[0], row[1], bot),
                     )
                 recount(dst, repo_l)
+                if bulk_fallback:
+                    # Fetch one row at a time before changing the same table;
+                    # SQLite does not guarantee the behavior of a live scan
+                    # when its source rows are updated during iteration.
+                    while True:
+                        row = dst.execute(
+                            "SELECT repo, comparison_digest FROM change_repos "
+                            "WHERE comparison_digest IS NOT NULL ORDER BY repo LIMIT 1"
+                        ).fetchone()
+                        if row is None:
+                            break
+                        affected_repo, before_digest = row
+                        if capture_bulk(dst, affected_repo).digest != before_digest:
+                            changes.reset_repo(dst, affected_repo)
+                        dst.execute(
+                            "UPDATE change_repos SET comparison_digest = NULL WHERE repo = ?",
+                            (affected_repo,),
+                        )
+                    changes.reset_repo(dst, repo_l)
+                else:
+                    actor_events, actor_resets = changes.collect_actor_changes(dst)
+                    changes.reset_repo(dst, repo_l)
+                    for affected_repo in sorted(actor_resets - {repo_l}):
+                        changes.reset_repo(dst, affected_repo)
+                    for affected_repo, events in sorted(actor_events.items()):
+                        if affected_repo != repo_l and affected_repo not in actor_resets:
+                            changes.append_events(dst, affected_repo, events)
                 dst.commit()
             except BaseException:
                 dst.rollback()

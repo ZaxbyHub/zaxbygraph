@@ -48,6 +48,7 @@ import urllib.request
 from pathlib import Path
 
 from zaxbygraph import __version__
+from zaxbygraph import changes
 from zaxbygraph.cli import (
     _brief_query,
     _bundle_query,
@@ -739,7 +740,9 @@ def _resolve_target(arguments: dict, ctx) -> tuple[str, Path]:
     return slug, db_path
 
 
-def _open_corpus(slug: str, db_path: Path) -> sqlite3.Connection:
+def _open_corpus(
+    slug: str, db_path: Path, *, allow_uninitialized: bool = False
+) -> sqlite3.Connection:
     """Read-only connection with the CLI's corpus guards, mapped to
     ToolError (never creates a file or directory)."""
     try:
@@ -798,7 +801,7 @@ def _open_corpus(slug: str, db_path: Path) -> sqlite3.Connection:
             # no completed full sync; reads must answer no_corpus, not
             # empty-success. Live count, never the cached item_count.
             live_items, last_full_sync_at = corpus_state(conn, slug)
-            if live_items == 0 and last_full_sync_at is None:
+            if not allow_uninitialized and live_items == 0 and last_full_sync_at is None:
                 raise ToolError(
                     "no_corpus",
                     f"no corpus for {slug} in {db_path}; zero items and no "
@@ -808,7 +811,7 @@ def _open_corpus(slug: str, db_path: Path) -> sqlite3.Connection:
                     slug=slug,
                     db_path=db_path,
                 )
-        else:
+        elif not allow_uninitialized:
             others = [
                 r["repo"] for r in conn.execute("SELECT repo FROM sync_state ORDER BY repo")
             ]
@@ -1441,6 +1444,13 @@ def _tool_sql(arguments: dict, ctx) -> dict:
 
 
 def _tool_sync(arguments: dict, ctx) -> dict:
+    try:
+        changes.change_retention()
+    except changes.ChangeConfigError as exc:
+        raise ToolError(
+            "config_error", str(exc),
+            hint="set ZAXBYGRAPH_CHANGE_RETENTION to an integer from 1 through 1000000",
+        ) from exc
     slug, db_path = _resolve_target(arguments, ctx)
     # The sync tool is the one explicit write surface: it may create what
     # a sync would create (cmd_sync's connect() does the same mkdir).
@@ -1965,6 +1975,51 @@ def _tool_pr_guard(arguments: dict, ctx) -> dict:
     return _live_claims_envelope(slug, db_path, _flow, tool="pr_guard")
 
 
+def _tool_changes(arguments: dict, ctx) -> dict:
+    from zaxbygraph import changes
+
+    since = arguments.get("since")
+    if since is not None and not isinstance(since, str):
+        raise ToolError("bad_request", "since must be a string")
+    limit = _int_arg(arguments, "limit", 100)
+    scan_budget = None if arguments.get("scan_budget") is None else _int_arg(arguments, "scan_budget", 0)
+    item = None if arguments.get("item") is None else _int_arg(arguments, "item", 0)
+    max_bytes = None if arguments.get("max_bytes") is None else _int_arg(arguments, "max_bytes", 0)
+    open_only = _bool_arg(arguments, "open")
+    slug, db_path = _resolve_target(arguments, ctx)
+    conn = _open_corpus(slug, db_path, allow_uninitialized=True)
+    try:
+        try:
+            data = changes.read_changes(conn, slug, since=since, limit=limit,
+                                        scan_budget=scan_budget, item=item,
+                                        open_only=open_only, max_bytes=max_bytes)
+        except changes.ChangeError as exc:
+            error = {"code": exc.code, "message": exc.message}
+            if exc.hint:
+                error["hint"] = exc.hint
+            if exc.details:
+                error.update(exc.details)
+            return build_envelope(None, conn=conn, slug=slug, db_path=db_path, error=error)
+        except sqlite3.Error as exc:
+            raise ToolError(
+                "store_unreadable",
+                f"store unreadable: {exc}",
+                hint="check the database file",
+                slug=slug,
+                db_path=db_path,
+            ) from exc
+        return _read_envelope(
+            conn,
+            slug,
+            db_path,
+            data,
+            bool(data.get("has_more")),
+            ctx,
+        )
+    finally:
+        conn.close()
+
+
 def _tool_claims(arguments: dict, ctx) -> dict:
     live = _bool_arg(arguments, "live")
     slug, db_path = _resolve_target(arguments, ctx)
@@ -2065,6 +2120,20 @@ def _props(fields: dict, required: tuple | None = None) -> dict:
 
 
 _TOOL_SHAPES: dict[str, dict] = {
+    "changes": {
+        "cli": "changes",
+        "description": "Compact cursor-based evidence change notifications; fetch items for details.",
+        "data_keys": ("events", "next_cursor", "has_more", "scan_limited", "scanned",
+                      "last_scanned_batch_id", "last_scanned_batch_complete", "coverage"),
+        "data": _props({
+            "events": _open_objects("compact item and facet invalidations"),
+            "next_cursor": _STR, "has_more": _BOOL, "scan_limited": _BOOL, "scanned": _INT,
+            "last_scanned_batch_id": _STR_NULL,
+            "last_scanned_batch_complete": {"type": ["boolean", "null"]},
+            "coverage": _OPEN_OBJ,
+        }, ("events", "next_cursor", "has_more", "scan_limited", "scanned",
+            "last_scanned_batch_id", "last_scanned_batch_complete", "coverage")),
+    },
     "graph_status": {
         "cli": "status",
         "description": "Sync state and corpus coverage for the resolved"
@@ -3087,6 +3156,15 @@ CLI_OUTPUT_SHAPES["item"]["description"] += (
 
 _TOOLS: list[dict] = [
     {
+        "name": "changes",
+        "description": "Read compact evidence notifications; an empty cursor starts at the current head. Buffer events through each batch boundary and use get_item for details.",
+        "inputSchema": _schema({
+            "since": {"type": "string"}, "limit": {"type": "integer"},
+            "scan_budget": {"type": "integer"}, "max_bytes": {"type": "integer"},
+            "item": {"type": "integer"}, "open": {"type": "boolean"}, **_REPO_DB,
+        }),
+    },
+    {
         "name": "graph_status",
         "description": "Sync freshness, counts, corpus coverage, and any running sync for the resolved repo (the status command, plus live sync progress)",
         "inputSchema": _schema(dict(_REPO_DB)),
@@ -3377,6 +3455,7 @@ for _tool in _TOOLS:
 _TOOLS.sort(key=lambda entry: entry["name"])
 
 _TOOL_HANDLERS = {
+    "changes": _tool_changes,
     "graph_status": _tool_graph_status,
     "search": _tool_search,
     "get_item": _tool_get_item,

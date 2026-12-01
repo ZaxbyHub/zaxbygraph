@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.6.3 hash=fc0f5fb123ccb1527c2fbc8f427c71da6cd0bb6539c98a11d600c124dc81e561 -->
+<!-- zaxbygraph skill-version: 0.7.0 hash=73d49ae1699adc3416f160af0f174c953bc45457935cad644ee15e830f60ed13 -->
 
 # ZaxbyGraph
 
@@ -104,10 +104,10 @@ prefer its typed tools over shelling out to the CLI: same data, same envelope,
 no cwd/column/shape guessing. `claude mcp add zaxbygraph -- zaxbygraph mcp`
 registers it.
 
-- Tools (sorted): `brief`, `bundle`, `churn`, `claim`, `claims`, `file_history`,
+- Tools (sorted): `brief`, `bundle`, `changes`, `churn`, `claim`, `claims`, `file_history`,
   `get_item`, `graph_status`, `open_items`, `path`, `pr_guard`, `pr_overlap`,
   `related`, `release`, `search`, `similar_items`, `sql`, `sync`, `triage`,
-  `what_closed` (20 tools). Every tool declares an `outputSchema`
+  `what_closed` (21 tools). Every tool declares an `outputSchema`
   and `annotations` — `readOnlyHint` true everywhere except the writing tools
   (`sync` mutates the store; `claim` and `release` write GitHub comments
   through gh, never the store) — and every COMPLETE result also
@@ -582,3 +582,30 @@ generates candidates. The full program and its executable contract live in the
 repository, not inside this installed copy: `skills/frontier-audit-enhance/SKILL.md`
 and `docs/frontier-audit-hook.md` (repo-root paths, relative to the zaxbygraph
 checkout).
+# Compact change feed
+
+Use `zaxbygraph changes --repo OWNER/REPO` (or MCP tool `changes`) to poll
+compact evidence invalidations. Bootstrap with no cursor: an empty `--since`
+returns no history and positions `next_cursor` at the current head. Store that
+cursor for the next call. Events identify possibly affected items/facets; they
+are not row-level proof. Fetch details with the CLI command `zaxbygraph item`
+or the MCP tool `get_item`. Never treat external raw
+SQLite writes as tracked; they are unsupported and invalidate feed
+trustworthiness. The implementation does not detect them, so do not rely on
+the feed afterward until its identity has been reset.
+
+Coverage is returned independently of the incremental watermark. A
+`reset_required` response (including expiry after retention) means bootstrap
+at the current head. The feed retains 10,000 event rows per repo by default;
+`ZAXBYGRAPH_CHANGE_RETENTION` accepts 1–1,000,000 rows. Retention prunes only
+complete batches; an over-cap batch resets the repo feed.
+
+Options: `--limit` (default 100, max 1000), `--scan-budget` (default 10,000,
+max 100,000), `--max-bytes` (default 1 MiB, range 16 KiB–1 MiB), `--item N`,
+and `--open`. `--open` includes events for items whose stored state was open
+before or after the event; this includes open-to-closed transitions. Filters
+do not rewind the cursor. An empty page can still have `has_more: true` when
+rows were scanned but filtered out. Buffer matching events across pages until
+`last_scanned_batch_complete` is true for `last_scanned_batch_id` when you
+need transaction-level handling. MCP uses the same option names as the CLI:
+`since`, `limit`, `scan_budget`, `max_bytes`, `item`, and `open`.

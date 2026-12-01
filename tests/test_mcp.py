@@ -82,6 +82,7 @@ import zaxbygraph.mcp_server as mcp_server
 
 # AC1: the exact typed-tool surface initialize must advertise.
 EXPECTED_TOOLS = {
+    "changes",
     "graph_status",
     "search",
     "get_item",
@@ -377,7 +378,7 @@ def seed_small_db(db_path: Path) -> None:
 
 
 class McpProtocolTests(unittest.TestCase):
-    """AC1: initialize then tools/list over stdio advertise the 11 typed
+    """AC1: initialize then tools/list over stdio advertise the 21 typed
     tools, each with a JSON input schema."""
 
     def setUp(self) -> None:

@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
+from zaxbygraph import change_tracking, changes
 from zaxbygraph.extract import (
     ABSENT,
     CLOSES_REF_MARKER,
@@ -98,15 +99,26 @@ def upsert_actor(
 ) -> None:
     if not login:
         return
-    url = html_url or f"https://github.com/{login}"
-    # is_bot is max-semantics: a later payload without bot signals never
-    # downgrades a stored flag (issue #67 AC4).
+    url = html_url or None
+    default_url = f"https://github.com/{login}"
+    if change_tracking.active(conn):
+        # A missing URL preserves an existing profile; synthesize a default
+        # only when inserting a new actor. Compare with SQLite's own MAX/IS
+        # semantics so legacy NULLs and unusual storage classes are captured.
+        unchanged = conn.execute(
+            "SELECT (? IS NULL OR html_url IS ?), "
+            "MAX(COALESCE(is_bot, 0), ?) IS is_bot FROM actors WHERE login = ?",
+            (url, url, 1 if is_bot else 0, login),
+        ).fetchone()
+        if unchanged is None or not all(unchanged):
+            change_tracking.capture_actor(conn, login)
+    # Bot evidence is monotonic; missing URL evidence never overwrites a URL.
     conn.execute(
-        "INSERT INTO actors(login, html_url, is_bot) VALUES (?, ?, ?) "
+        "INSERT INTO actors(login, html_url, is_bot) VALUES (?, COALESCE(?, ?), ?) "
         "ON CONFLICT(login) DO UPDATE SET"
-        " html_url = COALESCE(excluded.html_url, actors.html_url),"
+        " html_url = COALESCE(?, actors.html_url),"
         " is_bot = MAX(COALESCE(actors.is_bot, 0), excluded.is_bot)",
-        (login, url, 1 if is_bot else 0),
+        (login, url, default_url, 1 if is_bot else 0, url),
     )
 
 
@@ -864,6 +876,13 @@ def insert_comments(
         gid = rec.get("id")
         if gid is None:
             continue
+        if change_tracking.active(conn):
+            owner = conn.execute(
+                "SELECT number FROM comments WHERE repo = ? AND kind = ? AND github_id = ?",
+                (repo, kind, int(gid)),
+            ).fetchone()
+            if owner is not None and owner[0] != number:
+                change_tracking.track_item(conn, repo, owner[0])
         author = _login(rec)
         upsert_actor(
             conn,
@@ -945,6 +964,12 @@ def insert_reviews(conn: sqlite3.Connection, repo: str, number: int, reviews: It
         rid = rec.get("id")
         if rid is None:
             continue
+        if change_tracking.active(conn):
+            owner = conn.execute(
+                "SELECT repo, number FROM reviews WHERE id = ?", (int(rid),)
+            ).fetchone()
+            if owner is not None and (owner[0], owner[1]) != (repo, number):
+                change_tracking.track_item(conn, owner[0], owner[1])
         author = _login(rec)
         upsert_actor(
             conn,
@@ -1121,7 +1146,7 @@ def rebuild_edges(
     if isinstance(merge_sha, str) and merge_sha.strip():
         nid = str(number)
         for row in conn.execute(
-            "SELECT src_id, evidence FROM edges WHERE repo = ? AND rel = 'closed_by_commit' "
+            "SELECT src_id, evidence FROM edges INDEXED BY idx_edges_repo_rel_dst WHERE repo = ? AND rel = 'closed_by_commit' "
             "AND dst_type = 'commit' AND dst_id = ? AND src_id != ?",
             (repo, merge_sha.strip(), nid),
         ).fetchall():
@@ -1395,6 +1420,7 @@ def set_last_error(conn: sqlite3.Connection, repo: str, message: str) -> None:
         """,
         (repo, message),
     )
+    changes.ensure_repo(conn, repo)
 
 
 def mark_sync_finished(
@@ -1550,7 +1576,9 @@ def replace_releases(conn: sqlite3.Connection, repo: str, releases: list[dict]) 
         if rid is None or not tag:
             continue
         author = _login(rec)
-        upsert_actor(conn, author, is_bot=actor_is_bot(author, rec.get("author")))
+        author_payload = rec.get("user") or rec.get("author")
+        author_url = author_payload.get("html_url") if isinstance(author_payload, dict) else None
+        upsert_actor(conn, author, author_url, is_bot=actor_is_bot(author, author_payload))
         conn.execute(
             """
             INSERT INTO releases(
@@ -1644,6 +1672,16 @@ def ingest_item(
                 merged[key] = value
     kind = item_kind(merged)
     number = int(merged["number"])
+    if change_tracking.active(conn):
+        # The global GitHub id conflict target can move an existing item to
+        # another repository or number. Capture that owner's preimage before
+        # replacing children or writing the item row.
+        owner = conn.execute(
+            "SELECT repo, number FROM items WHERE id = ?", (int(merged["id"]),)
+        ).fetchone()
+        if owner is not None and (owner[0], owner[1]) != (repo, number):
+            change_tracking.track_item(conn, owner[0], owner[1])
+        change_tracking.track_item(conn, repo, number)
     # Snapshot before replacement: replace_item_children deletes the stored
     # comment rows, and a probe-degraded re-ingest must not lose the
     # REST-native author_association values (issue #24).

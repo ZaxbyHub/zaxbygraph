@@ -429,6 +429,13 @@ class IngestScaleChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             conn = connect(Path(td) / "history.db")
             init_schema(conn)
+            # Match supported ingest: referenced actors already exist. A
+            # missing shared actor is a real corpus-wide evidence change,
+            # not the unchanged per-item path this scale check measures.
+            conn.executemany(
+                "INSERT INTO actors(login, html_url, is_bot) VALUES (?, ?, 0)",
+                [(name, f"https://github.com/{name}") for name in ("alice", "bob")],
+            )
             conn.executemany(
                 "INSERT INTO items(id, repo, number, kind, title, state, author,"
                 " created_at, updated_at, raw_json) VALUES (?,?,?,?,?,?,?,?,?,?)",

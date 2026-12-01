@@ -1,4 +1,4 @@
-# Schema reference (schema version 12, `PRAGMA user_version` = 12)
+# Schema reference (schema version 13, `PRAGMA user_version` = 13)
 
 Canonical column reference for `zaxbygraph sql`. Everything here was read from a
 live database with `PRAGMA table_info`; if you change `src/zaxbygraph/schema.sql`,
@@ -92,11 +92,16 @@ A closed PR that was merged has both `state='closed'` and a non-null
 `merged_at`; a closed PR that was rejected has `state='closed'` and
 `merged_at IS NULL`. There is no separate `'merged'` state.
 
-Items indexes: items carries six non-unique indexes. `idx_items_repo_number
+Items indexes: items carries twelve non-unique indexes. `idx_items_repo_number
 (repo, number)` and `idx_items_repo_merge (repo, merge_commit)` (merge-commit
 lookups during ingest) are joined by `idx_items_repo_title (repo, title)` for
 the revert-title lookups; `idx_items_kind_state`, `idx_items_updated` and
-`idx_items_author` serve their name-sake filters. The title index is added by
+`idx_items_author` serve their name-sake filters. `idx_items_repo_head`
+(repo, head_ref) serves PR branch lookups; `idx_items_repo_author` and
+`idx_items_author_repo_number` serve actor discovery, with the latter's
+actor-first shape. `idx_items_repo_branch` is the partial branch-token index,
+and `idx_items_repo_merged_by` plus `idx_items_merged_by_repo_number` serve
+merged-by lookups. The title index is added by
 a plain `CREATE INDEX IF NOT EXISTS` in the schema script, which runs on
 every write-open — any store that opens for a write gains it, including a
 `sync`, an MCP-triggered sync, or `doctor --consolidate` — with no
@@ -642,7 +647,7 @@ can disagree with its live `counts[]` for the same reason.
 
 ### Schema versions and migrations
 
-`PRAGMA user_version` is the authoritative schema state (currently `12`). The
+`PRAGMA user_version` is the authoritative schema state (currently `13`). The
 `meta.schema_version` row is informational only. `init_schema` (which runs
 the migration chain) executes only on a WRITABLE open: a `sync`, an
 MCP-triggered sync, or `doctor --consolidate` (adoption migrates its temp
@@ -778,6 +783,47 @@ of `items`/`comments` happens. The migration runs per-statement (never
 own `BEGIN IMMEDIATE`, so an interrupted rebuild rolls back whole and
 re-runs. Stemming is why this matters: `reconnect` matches
 `reconnection`/`reconnecting` only after the rebuild.
+
+Migration 12→13 adds the tracked change-notification feed (issue #110). It
+creates `change_repos`, which stores one epoch, head, and retention anchor per
+repository, and `change_events`, which stores compact invalidations keyed by
+repository and sequence. Existing repositories receive a fresh epoch and a
+genesis head/horizon anchor; the migration does not fabricate historical
+events. The migration is transactional and idempotent, and a reset rotates
+the affected repository's epoch while pruning its journal.
+
+The v13 feed tables are deliberately omitted from snapshots and exports: an
+adopted copy reinitializes its feed identity rather than presenting imported
+events as locally tracked history. Their columns are:
+
+`change_repos` — one row per repository:
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `repo` | TEXT | Lowercase `OWNER/REPO`; primary key. |
+| `epoch` | TEXT | Opaque repository-feed generation identifier. |
+| `head_seq` | INTEGER | Latest committed event sequence for this epoch. |
+| `head_digest` | TEXT | Chain digest at `head_seq`. |
+| `horizon_seq` | INTEGER | Last pruned/deleted sequence; retained events begin at `horizon_seq + 1`. |
+| `horizon_digest` | TEXT | Chain digest at the last pruned sequence (`horizon_seq`). |
+| `comparison_digest` | BLOB | Internal comparison fingerprint; may be `NULL`. |
+
+`change_events` — one row per committed feed event:
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `repo` | TEXT | Lowercase repository slug; part of the primary key. |
+| `sequence` | INTEGER | Monotonic sequence within the repository epoch; part of the primary key. |
+| `batch_id` | TEXT | Transaction-batch identifier. |
+| `batch_complete` | INTEGER | `0` for events before the batch-closing event; `1` only on the event that closes the batch. |
+| `observed_at` | TEXT | UTC observation timestamp. |
+| `number` | INTEGER | Affected issue/PR number. |
+| `kind` | TEXT | Item kind, or `NULL` when unavailable. |
+| `open_before` | INTEGER | Whether the item was open before the mutation (`0`/`1`). |
+| `open_after` | INTEGER | Whether the item was open after the mutation (`0`/`1`). |
+| `facets` | TEXT | Bounded JSON list of affected evidence facets. |
+| `invalidation` | INTEGER | Whether the event invalidates the item’s cached evidence (`0`/`1`). |
+| `chain_digest` | TEXT | Digest chaining this event into the repository feed. |
 
 ### Identity and the watermark
 
@@ -1090,3 +1136,46 @@ never-stored invariants as their #29 siblings. Every result carries
   one read snapshot with the metrics. Stores below the export floor or ahead
   of this build report `corpus_sha256: null` with a `store_too_old` /
   `store_too_new` label instead.
+## Change notification feed
+
+The v13 change feed stores compact notifications for evidence mutations made
+through zaxbygraph's supported writer paths. It is a tracked-writer protocol,
+not an SQLite trigger over arbitrary external connections. Raw writes by other
+programs are unsupported and make the feed untrustworthy; rebuild or
+reinitialize the affected repository before using its cursor again.
+
+Feed events are invalidations, not claims that each named row-level
+relationship changed. They identify the affected item and a bounded set of
+facets, without copying bodies, comments, or raw payloads. Fetch item details
+separately. A migration creates a fresh repository epoch and head/horizon
+anchor but does not invent historical events. The public cursor is opaque and
+bound to repository, epoch, sequence, and chain digest. Empty/null cursor
+starts at the consistent current head. A foreign, expired, future, malformed,
+or divergent cursor returns `reset_required`; bootstrap at the returned feed's
+current head after handling that reset.
+
+Reads pin one SQLite snapshot. A transaction batch can span pages; consumers
+that require transaction-level handling should buffer events until
+`batch_complete` is true. Filters advance over scanned rows, so the cursor may
+progress through an empty filtered page. `has_more`, `scan_limited`,
+`last_scanned_batch_id`, and `last_scanned_batch_complete` distinguish this
+from exhaustion. The open filter uses the persisted pre/post eligibility bits:
+an issue or PR is included when open immediately before or after the event,
+including close and deletion transitions. Changing filters does not replay
+rows already passed by the cursor.
+
+Retention is per repository, defaults to 10,000 event rows, and is configured
+by `ZAXBYGRAPH_CHANGE_RETENTION` (1 through 1,000,000). Only complete batch
+prefixes are pruned; the horizon sequence and digest remain as an anchor.
+If a batch itself exceeds the retention cap, that repository is reset instead
+of retaining a partial batch. Feed coverage is reported independently from
+the sync watermark and reflects sync completeness flags; it does not certify
+the cursor or rewrite the watermark.
+
+CLI: `changes --repo OWNER/REPO [--since CURSOR] [--limit N]
+[--scan-budget N] [--max-bytes N] [--item NUMBER] [--open]`. Defaults are
+100 events, 10,000 scanned rows, and 1 MiB serialized event bytes; bounds are
+1–1000 events, 1–100,000 scanned rows, and 16 KiB–1 MiB. The MCP `changes`
+tool accepts the same names (`since`, `limit`, `scan_budget`, `max_bytes`,
+`item`, `open`, plus the standard repo resolution arguments) and returns the
+same event/page shape and reset errors.

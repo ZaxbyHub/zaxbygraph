@@ -1,4 +1,4 @@
--- zaxbygraph schema v12 (`PRAGMA user_version` = 12; see db.py MIGRATIONS)
+-- Base schema through v12; db.py migrations install v13 change-feed tables.
 -- Raw GitHub issue/PR corpus + EXTRACTED graph edges.
 -- All table rows are mechanically derived from fetched GitHub data:
 -- the fetcher replaces item-scoped child tables on re-ingest (v10's
@@ -205,6 +205,7 @@ CREATE TABLE IF NOT EXISTS edges (
 CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(repo, src_type, src_id);
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(repo, dst_type, dst_id);
 CREATE INDEX IF NOT EXISTS idx_edges_rel ON edges(rel);
+CREATE INDEX IF NOT EXISTS idx_edges_repo_rel_dst ON edges(repo, rel, dst_type, dst_id);
 
 CREATE TABLE IF NOT EXISTS fetch_log (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -409,3 +410,46 @@ CREATE TABLE IF NOT EXISTS sync_pending (
     PRIMARY KEY (repo, number, reason)
 );
 
+
+-- Feed tables have no dependencies on newer evidence columns, so the
+-- idempotent schema pass may create them on an old store. Migration v13
+-- initializes each existing repository's random genesis atomically with the
+-- version stamp; merely creating these tables never claims history or coverage.
+CREATE TABLE IF NOT EXISTS change_repos (
+    repo TEXT PRIMARY KEY,
+    epoch TEXT NOT NULL,
+    head_seq INTEGER NOT NULL,
+    head_digest TEXT NOT NULL,
+    horizon_seq INTEGER NOT NULL,
+    horizon_digest TEXT NOT NULL,
+    comparison_digest BLOB
+);
+
+CREATE TABLE IF NOT EXISTS change_events (
+    repo TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    batch_id TEXT NOT NULL,
+    batch_complete INTEGER NOT NULL,
+    observed_at TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    kind TEXT,
+    open_before INTEGER NOT NULL,
+    open_after INTEGER NOT NULL,
+    facets TEXT NOT NULL,
+    invalidation INTEGER NOT NULL,
+    chain_digest TEXT NOT NULL,
+    PRIMARY KEY (repo, sequence)
+);
+
+-- Actor reference lookups for bounded change-feed fanout.
+CREATE INDEX IF NOT EXISTS idx_items_repo_author ON items(repo, author, number);
+CREATE INDEX IF NOT EXISTS idx_items_author_repo_number ON items(author, repo, number);
+
+CREATE INDEX IF NOT EXISTS idx_comments_repo_author ON comments(repo, author, number);
+CREATE INDEX IF NOT EXISTS idx_comments_author_repo_number ON comments(author, repo, number);
+CREATE INDEX IF NOT EXISTS idx_reviews_repo_author ON reviews(repo, author, number);
+CREATE INDEX IF NOT EXISTS idx_reviews_author_repo_number ON reviews(author, repo, number);
+CREATE INDEX IF NOT EXISTS idx_assignees_repo_login ON assignees(repo, login, number);
+CREATE INDEX IF NOT EXISTS idx_assignees_login_repo_number ON assignees(login, repo, number);
+CREATE INDEX IF NOT EXISTS idx_edges_actor_src_lookup ON edges(src_type, src_id, dst_type, repo, dst_id);
+CREATE INDEX IF NOT EXISTS idx_edges_actor_dst_lookup ON edges(dst_type, dst_id, src_type, repo, src_id);
