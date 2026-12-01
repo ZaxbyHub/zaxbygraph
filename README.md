@@ -137,6 +137,8 @@ open-to-closed transitions. Filtering advances the cursor over scanned rows;
 empty pages can therefore still have `has_more: true`. Pages expose
 `last_scanned_batch_id` and `last_scanned_batch_complete`; buffer matching
 events until a batch is complete when processing transaction-level changes.
+The change feed accepts repository identifiers up to 1,024 ASCII characters;
+larger identifiers return `bad_request` rather than producing unusable cursors.
 Retention defaults to 10,000 event rows per repository and can be configured
 with `ZAXBYGRAPH_CHANGE_RETENTION` (positive integer, maximum 1,000,000).
 Retention is applied to complete batch prefixes; oversized batches reset the

@@ -136,6 +136,11 @@ def read_changes(conn: sqlite3.Connection, repo: str, since: str | None = None,
     import hmac
     import json
 
+    # Bound both cursor encoding and the repo field in a minimum-size page.
+    # This applies only to the feed, leaving existing repo validation intact.
+    if len(repo) > 1024 or len(json.dumps(repo, ensure_ascii=True)) > 2048:
+        raise ChangeError("bad_request", "Repository identifier exceeds the change-feed size limit.")
+
     limit = min(max(int(limit), 1), 1000)
     scan_budget = min(max(int(scan_budget if scan_budget is not None else 10000), 1), 100000)
     max_bytes = min(max(int(max_bytes if max_bytes is not None else 1048576), 16384), 1048576)
