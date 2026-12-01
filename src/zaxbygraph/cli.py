@@ -2032,6 +2032,23 @@ def _brief_query(
 _ISSUE_NUMBER_TOKEN_RE = re.compile(r"[0-9]+")
 
 
+def _positional_number(text: str) -> int:
+    """Parse one canonical positional issue number for argparse."""
+    try:
+        if _ISSUE_NUMBER_TOKEN_RE.fullmatch(text) is None:
+            raise ValueError
+        number = int(text)
+    except (TypeError, ValueError, OverflowError):
+        raise argparse.ArgumentTypeError(
+            f"invalid item number value: {text!r} (use ASCII digits only)"
+        ) from None
+    if not 1 <= number <= 2**63 - 1:
+        raise argparse.ArgumentTypeError(
+            f"invalid item number value: {text!r} (issue numbers fit the signed 64-bit range)"
+        )
+    return number
+
+
 def _canonical_issue_numbers(raw: str | None, flag: str) -> list[int] | None:
     """Parse a comma-separated issue-number list, canonically.
 
@@ -3120,9 +3137,9 @@ def cmd_sql(args: argparse.Namespace) -> int:
                 error=_error_for(code_key, message, hint),
                 identity=False,
             )
-            # Exit 2 for the guard refusal so both read commands agree on the
-            # documented caller-error contract; every other ValueError keeps 1.
-            return 2 if code_key == "bad_request" else 1
+            # Caller-shape SQL errors are request refusals; other execution
+            # failures keep the runtime exit code.
+            return 2 if code_key in ("bad_request", "no_such_table", "no_such_column") else 1
         fresh = _freshness(ro_conn, repo)
         line = _identity_line(ro_conn, repo, db_path)
     finally:
@@ -3944,7 +3961,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp, max_age=True)
     sp.add_argument(
         "number",
-        type=int,
+        type=_positional_number,
         nargs="+",
         metavar="NUMBER",
         help="One or more item numbers; a single number answers the item"
@@ -3996,7 +4013,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("related", help="1-hop neighborhood")
     add_common(sp, max_age=True)
-    sp.add_argument("number", type=int)
+    sp.add_argument("number", type=_positional_number)
     sp.add_argument("--depth", type=int, default=1)
     sp.set_defaults(func=cmd_related)
 
@@ -4048,7 +4065,7 @@ def build_parser() -> argparse.ArgumentParser:
         "similar", help="Related items with per-signal evidence (derived, read-only)"
     )
     add_common(sp, max_age=True)
-    sp.add_argument("number", type=int)
+    sp.add_argument("number", type=_positional_number)
     sp.add_argument("--limit", type=int, default=20)
     sp.add_argument(
         "--ls-files",
@@ -4062,8 +4079,8 @@ def build_parser() -> argparse.ArgumentParser:
         "explain", help="Full per-signal breakdown for one pair (derived, read-only)"
     )
     add_common(sp, max_age=True)
-    sp.add_argument("a", type=int)
-    sp.add_argument("b", type=int)
+    sp.add_argument("a", type=_positional_number)
+    sp.add_argument("b", type=_positional_number)
     sp.add_argument("--ls-files", action="store_true")
     sp.add_argument("--config", help="Explicit [derive] weights TOML (highest precedence)")
     sp.set_defaults(func=cmd_explain)

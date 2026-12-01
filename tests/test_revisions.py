@@ -20,6 +20,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from fixtures import REPO, TempDBTest, comment, issue, review
 from zaxbygraph.db import connect, init_schema
@@ -219,8 +220,8 @@ class RevisionRuleTests(TempDBTest):
         )
 
     def test_review_edit_with_unchanged_item_timestamp(self) -> None:
-        """Repeated review edits under an unchanged item updated_at: two
-        pre-images with equal valid_to; valid_from comes from submitted_at
+        """Repeated review edits whose payload end precedes submitted_at
+        collapse to a monotonic window; valid_from comes from submitted_at
         with the item-created fallback for NULL."""
         base = dict(issue(6, title="t", body="b", updated_at="2026-01-01T00:00:00Z"))
 
@@ -228,17 +229,18 @@ class RevisionRuleTests(TempDBTest):
             return {**review(8, state="APPROVED", body=body),
                     "submitted_at": "2026-01-01T02:00:00Z"}
 
-        self.ingest(base, reviews=[rv("r1")])
-        self.ingest(dict(base, updated_at="2026-01-01T00:00:00Z"),
-                    reviews=[rv("r2")])
-        self.ingest(dict(base, updated_at="2026-01-01T00:00:00Z"),
-                    reviews=[rv("r3")])
+        with patch("zaxbygraph.store.utcnow", return_value="2026-01-01T02:00:00Z"):
+            self.ingest(base, reviews=[rv("r1")])
+            self.ingest(dict(base, updated_at="2026-01-01T00:00:00Z"),
+                        reviews=[rv("r2")])
+            self.ingest(dict(base, updated_at="2026-01-01T00:00:00Z"),
+                        reviews=[rv("r3")])
         edits = [r for r in rev_rows(self.conn, number=6) if r[0] == "review"]
         self.assertEqual(
             [(r[4], r[5], r[6]) for r in edits],
             [
-                ("r1", "2026-01-01T02:00:00Z", "2026-01-01T00:00:00Z"),
-                ("r2", "2026-01-01T02:00:00Z", "2026-01-01T00:00:00Z"),
+                ("r1", "2026-01-01T02:00:00Z", "2026-01-01T02:00:00Z"),
+                ("r2", "2026-01-01T02:00:00Z", "2026-01-01T02:00:00Z"),
             ],
         )
 

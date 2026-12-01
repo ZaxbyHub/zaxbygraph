@@ -323,8 +323,10 @@ END;
 -- item (issue #40): covered numbers replace with fresh ids (a covered
 -- number whose candidate rows are payload-identical is left untouched),
 -- others keep their stored history. `content` is exactly the displaced
--- stored value (NULL legal: the text was absent before). Windows are GitHub
--- times, never the sync wall clock; per-entity provenance in docs/schema.md.
+-- stored value (NULL legal: the text was absent before). Bounds use aware
+-- GitHub instants; when a payload end lags valid_from, the ingest observation
+-- time is used if at or after the start, else the window collapses to
+-- valid_from. Invalid or naive payload bounds skip the row. See docs/schema.md.
 CREATE TABLE IF NOT EXISTS revisions (
     id INTEGER PRIMARY KEY,
     repo TEXT NOT NULL,

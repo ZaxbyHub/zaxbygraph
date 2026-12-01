@@ -92,11 +92,17 @@ def _status_from_stderr(stderr: str) -> int | None:
     text = stderr.lower()
     # Digit matches are anchored: a "404"/"403" inside a larger number (an
     # issue number, a URL, a request id) must not drive classification — the
-    # 404/410 verdicts durably flip items.state. 429 needs a STATUS context
-    # (HTTP 429 / status code 429), because an exact issue number ("issue 429
-    # ... (HTTP 404)") is a word-bounded 429 too and used to shadow the real
-    # 404 (post-publication review); a bare "429 Too Many Requests" still
-    # classifies through its reason phrase.
+    # 404/410 verdicts durably flip items.state. The 429 arm runs FIRST
+    # because GitHub reports primary and secondary rate limits as HTTP 403
+    # with a "rate limit" phrase: the phrase must win there or the rate
+    # budget/retry machinery never engages (final critic round 1). After it,
+    # an authoritative status context (HTTP <code> / status code <code>)
+    # outranks every phrase or bare-digit arm: the classified codes return
+    # themselves, and any UNCLASSIFIED code (a transient 5xx on a URL that
+    # merely contains "404", issue #97) returns None — an unclassified
+    # status is retryable runtime noise, never a durable 404/410 verdict
+    # driven by a bare digit inside the request URL. A bare "429 Too Many
+    # Requests" still classifies through its reason phrase.
     if (
         re.search(
             r"\bhttp(?:/\d+(?:\.\d+)?)?\s*:?\s*429\b"
@@ -108,6 +114,14 @@ def _status_from_stderr(stderr: str) -> int | None:
         or "too many requests" in text
     ):
         return 429
+    authoritative = re.search(
+        r"\b(?:http(?:/\d+(?:\.\d+)?)?|status(?:\s+code)?)\s*[:=]?\s*"
+        r"(\d{3})\b",
+        text,
+    )
+    if authoritative:
+        code = int(authoritative.group(1))
+        return code if code in (401, 403, 404, 410, 429) else None
     if re.search(r"\b403\b", text) or "forbidden" in text:
         return 403
     if re.search(r"\b404\b", text) or "not found" in text:

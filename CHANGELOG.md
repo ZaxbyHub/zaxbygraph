@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.3] - 2026-11-30
+
+Correctness fixes for revision windows, status precedence, positional numbers,
+tracking gates, and SQL missing-name exits on schema v12 (no schema change;
+the 20-tool MCP registry digest is unchanged from 0.6.2).
+
+- **#101** Revision windows compare aware timestamp instants, reject malformed
+  or timezone-naive payload bounds, and never end before they begin: a lagging
+  payload uses the ingest observation time when it is usable, otherwise the
+  window collapses to its start.
+- **#97** Authoritative HTTP/status codes now outrank incidental digits in
+  GitHub diagnostics; the item, related, similar and explain positional
+  commands enforce the canonical ASCII-decimal range.
+- **#99** A task-list tracking gate requires every checkbox line to be checked
+  and every referenced child to be a known closed issue.
+- **#102** SQL missing-table and missing-column errors are request errors with
+  exit 2 rather than exit 1.
+
 ## [0.6.2] - 2026-11-29
 
 Claims anchor and gate fail-open paths on schema v12 (CURRENT_USER_VERSION 12;

@@ -168,7 +168,7 @@ class CliTests(unittest.TestCase):
         # the token itself cannot survive there regardless of encoding).
         stdout = proc.stdout.decode("utf-8")
         self.assertIn('"code": "bad_request"', stdout)
-        self.assertIn("invalid int value", stdout)
+        self.assertIn("invalid item number value", stdout)
         self.assertNotIn("Traceback", stdout)
         self.assertNotIn("Traceback", proc.stderr.decode("utf-8", "replace"))
         if sys.platform == "win32":
