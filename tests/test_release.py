@@ -919,6 +919,16 @@ class PackagedSkillTests(_HermeticCliTest):
             f" {self.packaged}",
         )
         packaged_text = self.packaged.read_text(encoding="utf-8")
+        from zaxbygraph.skill import body_sha256, skill_body
+
+        stamps = list(_STAMP_RE.finditer(packaged_text))
+        self.assertTrue(stamps, "the packaged skill must carry a hash stamp")
+        self.assertEqual(
+            (stamps[-1].group("hash") or "").lower(),
+            body_sha256(skill_body(packaged_text)),
+            "the packaged skill stamp must hash the same normalized body that"
+            " skill --install and doctor use",
+        )
 
         # (b) pyproject package-data names it (a wheel carries it)
         pkg_data = (

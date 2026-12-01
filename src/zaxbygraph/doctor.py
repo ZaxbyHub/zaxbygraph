@@ -12,8 +12,10 @@ under `data`, with `ok`/`db`/`repo`/`freshness` on the envelope root):
     {"adopted": <path|null>,
      "revisions_adopted": <int>, "revisions_preserved": <int>,
      "tables_preserved": [<table>, ...],
+     "sqlite": {"library_version", "wal_reset_advisory"},
      "scanned": [{"path", "items", "garbled", "complete", "issues_since",
-                  "adopted", "unreadable", "unreadable_reason"}, ...],
+                   "journal_mode", "journal_mode_scope", "adopted", "unreadable",
+                   "unreadable_reason"}, ...],
      "skill_copies": {"skill", "packaged_version", "packaged_present",
                       "packaged_body_sha256", "scanned_dirs",
                       "stale_copies", "copies", ["error" on scan failure]}}
@@ -24,9 +26,12 @@ store's rows for them are preserved rather than deleted-and-not-recopied,
 and the report says which instead of implying a clean replace.
 
 Pinned semantics:
-  complete = last_full_sync_at IS NOT NULL and, when the column exists
-             (v2 schema), full_sync_pending = 0.
+  complete = last_full_sync_at IS NOT NULL and, when the columns exist,
+             full_sync_pending = 0 and listing_floor_active = 0.
   freshest = greatest sync_state.issues_since among complete candidates.
+  fallback = only when no complete candidate and the destination is
+             incomplete: greatest non-empty candidate with
+             listing_floor_active = 1 (never generic incomplete state).
   garbled  = slug rows whose title/body/labels_text contain mojibake
              OUTSIDE matched inline-code spans (GFM code spans are quoted
              examples — detector vocabulary, not damage; unmatched
@@ -56,9 +61,61 @@ from zaxbygraph.db import (
     init_schema,
     open_existing,
 )
+from zaxbygraph.sync import acquire_sync_lock
 from zaxbygraph.paths import legacy_db_paths
 from zaxbygraph.skill import scan_skill_copies
 from zaxbygraph.store import recount
+
+
+_WAL_RESET_ADVISORY_URL = "https://sqlite.org/wal.html#the_wal_reset_bug"
+_WAL_RESET_FIXED_RELEASES = ("3.44.6", "3.50.7", "3.51.3")
+
+
+def _sqlite_version_tuple(value: str) -> tuple[int, int, int] | None:
+    """Parse SQLite's numeric prefix without guessing at vendor suffixes."""
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:\D.*)?$", value)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def _wal_reset_advisory(version: str) -> dict[str, object]:
+    """Describe the upstream WAL-reset advisory without diagnosing damage.
+
+    SQLite documents the affected upstream releases as 3.7.0 through 3.51.2,
+    with fixes in 3.44.6, 3.50.7, and 3.51.3. A vendor can backport a fix
+    without changing this visible version, so this classification is a
+    recovery-planning hint only, never proof that a local database is corrupt.
+    """
+    parsed = _sqlite_version_tuple(version)
+    status = "unknown"
+    if parsed is not None:
+        if parsed < (3, 7, 0):
+            status = "not_affected"
+        elif (parsed >= (3, 51, 3)
+              or ((3, 50, 7) <= parsed < (3, 51, 0))
+              or ((3, 44, 6) <= parsed < (3, 45, 0))):
+            status = "upstream_fixed"
+        else:
+            status = "potentially_affected"
+    return {
+        "status": status,
+        "source": _WAL_RESET_ADVISORY_URL,
+        "upstream_fixed_releases": list(_WAL_RESET_FIXED_RELEASES),
+        "note": (
+            "The reported library version and journal mode do not establish "
+            "database damage; vendor backports may not change the version."
+        ),
+    }
+
+
+def sqlite_recovery_diagnostics() -> dict[str, object]:
+    """Return read-only runtime facts for doctor and its machine consumers."""
+    version = sqlite3.sqlite_version
+    return {
+        "library_version": version,
+        "wal_reset_advisory": _wal_reset_advisory(version),
+    }
 
 _MOJIBAKE_LIKE = (
     "title LIKE '%Ã%'",
@@ -391,6 +448,37 @@ class _UnreadableCandidate(Exception):
         self.path = path
         self.reason = reason
 
+
+class _FallbackRejected(Exception):
+    """A fallback candidate lost its destination freshness race."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _AdoptionRejected(Exception):
+    """A complete candidate became unsafe before adoption could begin.
+
+    Selection uses faithful read copies, but the destination lock is acquired
+    afterwards.  The staged candidate and current destination therefore have
+    to be checked again while the replacement transaction is open; otherwise
+    a stale snapshot can roll a newer corpus backwards.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _DestinationRejected(Exception):
+    """The live destination cannot be safely normalized for adoption."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 #: tables copied on adoption -> the autoincrement pk column to omit (None =
 #: keep every column; GitHub-assigned ids in items/releases/reviews are kept).
 #: Issue #25/#40: `revisions` adopt per item through the dedicated per-item
@@ -620,7 +708,7 @@ def _faithful_copy(path: Path, copy: Path) -> bool:
     return False
 
 
-def inspect(path: Path, repo: str) -> dict | None:
+def inspect(path: Path, repo: str, *, live: bool = False) -> dict | None:
     """Per-DB stats for one slug, read from a temp copy. None = unreadable."""
     repo_l = repo.lower()
     with tempfile.TemporaryDirectory() as td:
@@ -640,42 +728,192 @@ def inspect(path: Path, repo: str) -> dict | None:
                 if not _has_column(conn, "sync_state", "repo"):
                     return None
                 pend = _has_column(conn, "sync_state", "full_sync_pending")
-                complete_expr = "last_full_sync_at IS NOT NULL"
-                if pend:
-                    complete_expr += " AND full_sync_pending = 0"
-                # Deterministic winner rule (issue #52): a case-split
-                # candidate's sync_state rows are read through the same
-                # freshest-first ordering the fold's merge uses, so
-                # completeness/watermark never depend on scan order.
-                # COALESCE matches _fold_sync_state's (issues_since or "")
-                # ranking, where NULL and empty string tie.
-                state = conn.execute(
-                    "SELECT issues_since FROM sync_state WHERE lower(repo) = ?"
-                    " ORDER BY COALESCE(issues_since, '') DESC, rowid DESC LIMIT 1",
+                floor = _has_column(conn, "sync_state", "listing_floor_active")
+                error = _has_column(conn, "sync_state", "last_error")
+                # Candidate selection must not let a malformed TEXT/INTEGER
+                # state field merely look incomplete and fall out of the
+                # winner set: doing so suppresses the staged preflight that
+                # would report it as unreadable.  Check the columns present
+                # in this (possibly legacy) shape before deriving readiness;
+                # absent newer columns remain migration-compatible.
+                state_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(sync_state)")
+                }
+                storage_issues: list[tuple[str, int]] = []
+                invalid_boolean_columns: set[str] = set()
+                for column, (declared, not_null) in current_column_rules().get(
+                    "sync_state", {}
+                ).items():
+                    if column not in state_columns or declared not in ("TEXT", "INTEGER"):
+                        continue
+                    allowed = (
+                        ("text",) if declared == "TEXT" and not_null
+                        else ("text", "null") if declared == "TEXT"
+                        else ("integer",) if not_null
+                        else ("integer", "null")
+                    )
+                    bad = conn.execute(
+                        f"SELECT COUNT(*) FROM sync_state WHERE lower(repo) = ?"
+                        f" AND typeof({_quote_ident(column)}) NOT IN"
+                        f" ({', '.join(repr(value) for value in allowed)})",
+                        (repo_l,),
+                    ).fetchone()[0]
+                    if bad:
+                        storage_issues.append((column, int(bad)))
+                for column in ("full_sync_pending", "listing_floor_active"):
+                    if column not in state_columns:
+                        continue
+                    bad = conn.execute(
+                        f"SELECT COUNT(*) FROM sync_state WHERE lower(repo) = ?"
+                        f" AND typeof({_quote_ident(column)}) = 'integer'"
+                        f" AND {_quote_ident(column)} NOT IN (0, 1)",
+                        (repo_l,),
+                    ).fetchone()[0]
+                    if bad:
+                        storage_issues.append((column, int(bad)))
+                        invalid_boolean_columns.add(column)
+                # The watermark has a deterministic freshest winner, but
+                # readiness does not: a pending run or active listing floor
+                # on *any* case spelling is an obligation that survives
+                # `_fold_sync_state`.  Selecting only the winner's flags here
+                # could rank a candidate complete and then reject its folded
+                # staged copy, without trying a valid peer.  It could also
+                # make an incomplete destination suppress the active-floor
+                # fallback.  Inspect the same aggregate readiness that the
+                # eventual fold preserves, while retaining the winner's
+                # watermark for ranking.  A staged candidate is folded before
+                # admission, so any non-empty completed-listing timestamp
+                # survives its fold.  A live destination has not been folded,
+                # however, and must have a non-empty completion timestamp on
+                # every spelling before it suppresses the recovery fallback.
+                # COALESCE matches the fold's (issues_since or "") ordering,
+                # where NULL and empty tie.
+                state_rows = conn.execute(
+                    "SELECT issues_since, last_full_sync_at"
+                    + (", full_sync_pending" if pend else "")
+                    + (", listing_floor_active" if floor else "")
+                    + (", last_error" if error else "")
+                    + " FROM sync_state WHERE lower(repo) = ?"
+                    " ORDER BY COALESCE(issues_since, '') DESC, rowid DESC",
                     (repo_l,),
-                ).fetchone()
+                ).fetchall()
+                state = state_rows[0] if state_rows else None
                 items = conn.execute(
                     "SELECT COUNT(*) AS c FROM items WHERE lower(repo) = ?", (repo_l,)
                 ).fetchone()["c"]
                 garbled = _count_garbled(conn, repo_l)
-                complete = False
-                if state is not None:
-                    row = conn.execute(
-                        f"SELECT ({complete_expr}) AS c FROM sync_state"
-                        " WHERE lower(repo) = ?"
-                        " ORDER BY COALESCE(issues_since, '') DESC, rowid DESC LIMIT 1",
-                        (repo_l,),
-                    ).fetchone()
-                    complete = bool(row["c"])
+                completed_rows = [
+                    isinstance(row["last_full_sync_at"], str)
+                    and bool(row["last_full_sync_at"])
+                    for row in state_rows
+                ]
+                has_full_sync = bool(state_rows) and (
+                    all(completed_rows) if live else any(completed_rows)
+                )
+                pending_sync = pend and any(
+                    type(row["full_sync_pending"]) is int
+                    and row["full_sync_pending"] == 1
+                    for row in state_rows
+                )
+                active_floor = floor and any(
+                    type(row["listing_floor_active"]) is int
+                    and row["listing_floor_active"] == 1
+                    for row in state_rows
+                )
+                candidate_complete = (
+                    has_full_sync
+                    and not pending_sync
+                    and not active_floor
+                )
+                readiness_issue_columns = {
+                    column for column, _count in storage_issues
+                } & {
+                    "last_full_sync_at",
+                    "full_sync_pending",
+                    "listing_floor_active",
+                }
+                complete = candidate_complete and not readiness_issue_columns
+                journal_row = conn.execute("PRAGMA journal_mode").fetchone()
+                journal_mode = (
+                    journal_row[0].lower()
+                    if journal_row is not None and isinstance(journal_row[0], str)
+                    else None
+                )
             except sqlite3.DatabaseError:
                 return None
-            return {
+            result = {
                 "path": str(path),
                 "items": int(items),
                 "garbled": int(garbled),
                 "complete": complete,
                 "issues_since": None if state is None else state["issues_since"],
+                "listing_floor_active": bool(active_floor),
+                "journal_mode": journal_mode,
+                "journal_mode_scope": "inspection_copy_connection",
             }
+            if storage_issues:
+                bad_columns = {column for column, _count in storage_issues}
+                storage_issue = "; ".join(
+                    f"sync_state.{column} "
+                    f"{'has an invalid boolean value' if column in invalid_boolean_columns else 'holds a divergent storage class'}"
+                    f" in {count} row(s)"
+                    for column, count in storage_issues
+                )
+                result["unreadable"] = True
+                result["unreadable_reason"] = storage_issue
+                # Keep a private selection class: malformed state stays
+                # reported, but only a class that could compete blocks a
+                # healthy peer.  A known pending/error, floor-free corpus is
+                # neither complete nor fallback; a malformed full timestamp
+                # or pending flag could still be complete, while a malformed
+                # floor can still be fallback-only.
+                if items <= 0:
+                    selection_class = "none"
+                # Known readiness facts constrain malformed fields: an
+                # active floor can only compete as a fallback, and a known
+                # pending, floor-free run cannot compete at all.  Do this
+                # before treating a malformed timestamp or pending bit as an
+                # unknown completed run.
+                elif candidate_complete:
+                    selection_class = "complete"
+                elif active_floor:
+                    selection_class = "fallback"
+                elif pending_sync:
+                    selection_class = (
+                        "fallback"
+                        if "listing_floor_active" in bad_columns else "none"
+                    )
+                elif (
+                    "last_full_sync_at" in bad_columns
+                    or (
+                        "full_sync_pending" in bad_columns
+                        and has_full_sync
+                    )
+                ):
+                    selection_class = "complete"
+                elif "listing_floor_active" in bad_columns:
+                    selection_class = "fallback"
+                else:
+                    selection_class = "none"
+                result["_selection_class"] = selection_class
+                # Do not coerce arbitrary malformed SQLite values into the
+                # user-visible watermark.  An INTEGER has no meaningful
+                # ordering against an ISO TEXT watermark, so keep it as an
+                # unreadable rejected candidate with the lowest comparison
+                # key (AC13).  BLOBs and every other non-scalar selected
+                # value have no safe freshness meaning and stay unknown.
+                selection_key: str | None = None
+                raw_issues_since = result["issues_since"]
+                if type(raw_issues_since) in (int, float):
+                    selection_key = ""
+                result["_selection_key"] = selection_key
+                result["_selection_unknown_watermark"] = (
+                    "issues_since" in bad_columns
+                    and raw_issues_since is not None
+                    and not isinstance(raw_issues_since, str)
+                    and type(raw_issues_since) not in (int, float)
+                )
+            return result
         finally:
             conn.close()
 
@@ -1063,7 +1301,127 @@ def _copy_table(
     dst.executemany(insert_sql, [tuple(r) for r in rows])
 
 
-def consolidate(store_db: Path, path: Path, repo: str) -> tuple[int, int, list[str]]:
+def _rechecked_sync_state(
+    conn: sqlite3.Connection, repo_l: str
+) -> tuple[str, bool, bool]:
+    """Return freshest watermark, aggregate completeness, and active floor.
+
+    This is deliberately stricter than reading one ordered row.  A legacy DB
+    may contain case-variant sync_state rows; while the destination is live we
+    must not let a fresh clean spelling hide an older spelling's error,
+    pending marker, or recovery floor.  `_MigratedCopy` folds its staged
+    source before this is called, but the same aggregate rule keeps the race
+    check faithful for both sides.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(sync_state)")}
+    if "repo" not in columns:
+        return "", False, False
+    states = conn.execute(
+        "SELECT issues_since, last_full_sync_at, "
+        + ("full_sync_pending" if "full_sync_pending" in columns else "0")
+        + " AS full_sync_pending, "
+        + ("listing_floor_active" if "listing_floor_active" in columns else "0")
+        + " AS listing_floor_active FROM sync_state WHERE lower(repo) = ?"
+        " ORDER BY COALESCE(issues_since, '') DESC, rowid DESC",
+        (repo_l,),
+    ).fetchall()
+    if not states:
+        return "", False, False
+    freshest = states[0]["issues_since"]
+    watermark = freshest if isinstance(freshest, str) else ""
+    complete = all(
+        isinstance(row["last_full_sync_at"], str)
+        and bool(row["last_full_sync_at"])
+        and row["full_sync_pending"] == 0
+        and row["listing_floor_active"] == 0
+        for row in states
+    )
+    has_active_floor = any(row["listing_floor_active"] == 1 for row in states)
+    return watermark, complete, has_active_floor
+
+
+def _staged_item_count(conn: sqlite3.Connection, repo_l: str) -> int:
+    """Return the live item count for one folded repo spelling."""
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM items WHERE lower(repo) = ?", (repo_l,)
+        ).fetchone()[0]
+    )
+
+
+def _destination_admission_snapshot(
+    conn: sqlite3.Connection, repo_l: str
+) -> tuple[str, bool, int]:
+    """Capture the readiness facts that a legacy migration may rewrite."""
+    issues_since, complete, _has_active_floor = _rechecked_sync_state(conn, repo_l)
+    return issues_since, complete, _staged_item_count(conn, repo_l)
+
+
+def _validate_staged_admission(
+    src: sqlite3.Connection,
+    dst: sqlite3.Connection,
+    repo_l: str,
+    *,
+    fallback: bool,
+    validate_winner: bool,
+    destination_snapshot: tuple[str, bool, int] | None = None,
+) -> None:
+    """Revalidate a staged candidate against the destination under its lock.
+
+    The scanner's state and item count are only an initial observation.  A
+    candidate may lose either before its staged copy is admitted, and legacy
+    destinations must be refused before a schema migration folds case variants
+    into a misleadingly complete row.
+    """
+    candidate_since, candidate_complete, candidate_has_floor = _rechecked_sync_state(
+        src, repo_l
+    )
+    if destination_snapshot is None:
+        destination_snapshot = _destination_admission_snapshot(dst, repo_l)
+    destination_since, destination_complete, destination_items = destination_snapshot
+    candidate_items = _staged_item_count(src, repo_l)
+    if fallback:
+        if validate_winner and not candidate_has_floor:
+            raise _FallbackRejected(
+                "fallback candidate no longer has an active listing floor"
+            )
+        if validate_winner and candidate_items <= 0:
+            raise _FallbackRejected(
+                "fallback candidate no longer contains items for this repository"
+            )
+        if destination_complete or (
+            destination_items > 0 and destination_since >= candidate_since
+        ):
+            raise _FallbackRejected(
+                "fallback candidate is not strictly fresher than the destination"
+            )
+        return
+    if validate_winner and not candidate_complete:
+        raise _AdoptionRejected(
+            "candidate is no longer a complete, floor-free corpus"
+        )
+    if validate_winner and candidate_items <= 0:
+        raise _AdoptionRejected(
+            "candidate no longer contains items for this repository"
+        )
+    if (
+        validate_winner
+        and destination_complete
+        and destination_since > candidate_since
+    ):
+        raise _AdoptionRejected(
+            "complete candidate is not strictly fresher than the destination"
+        )
+
+
+def consolidate(
+    store_db: Path,
+    path: Path,
+    repo: str,
+    *,
+    fallback: bool = False,
+    validate_winner: bool = False,
+) -> tuple[int, int, list[str]]:
     """Adopt one candidate into the store: REPLACE-THE-SLUG, revisions scoped per item.
 
     One transaction: delete every store row whose repo is the folded slug,
@@ -1118,16 +1476,83 @@ def consolidate(store_db: Path, path: Path, repo: str) -> tuple[int, int, list[s
     refuse a genuine candidate) — and named in the envelope's
     `tables_preserved`, so the report says what happened instead of claiming
     a clean replace.
+
+    `validate_winner` is doctor-only admission control.  The public folding
+    primitive remains usable for historical/snapshot maintenance callers that
+    intentionally consolidate an equal watermark or a minimal fixture; doctor
+    passes it after its scan so the staged candidate is checked again under
+    the destination lock before a user-visible adoption.
     """
     repo_l = repo.lower()
     preserved_tables: list[str] = []
     with _migrated_copy(path, repo_l) as copy:
         src = open_existing(copy.path)
         dst = connect(store_db)
-        init_schema(dst)  # the store may not exist yet; doctor may create it
         try:
+            # `init_schema` migrates legacy stores and its v1 migration folds
+            # case variants.  Refuse a stale fallback before that write, or a
+            # newer complete spelling could erase an older NULL completion and
+            # leave a rejected doctor run having changed the destination.
+            destination_version = int(
+                dst.execute("PRAGMA user_version").fetchone()[0]
+            )
+            has_legacy_sync_state = dst.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'sync_state'"
+            ).fetchone() is not None
+            legacy_destination_snapshot: tuple[str, bool, int] | None = None
+            if (
+                destination_version < CURRENT_USER_VERSION
+                and has_legacy_sync_state
+                and (fallback or validate_winner)
+            ):
+                legacy_destination_snapshot = _destination_admission_snapshot(
+                    dst, repo_l
+                )
+                _validate_staged_admission(
+                    src,
+                    dst,
+                    repo_l,
+                    fallback=fallback,
+                    validate_winner=validate_winner,
+                    destination_snapshot=legacy_destination_snapshot,
+                )
+            init_schema(dst)  # the store may not exist yet; doctor may create it
             dst.execute("BEGIN IMMEDIATE")
             try:
+                if fallback or validate_winner:
+                    # The candidate was inspected before doctor took the
+                    # destination's sync lock. Read the actual staged copy
+                    # here rather than trusting that earlier observation.
+                    # The live destination is deliberately rechecked BEFORE
+                    # folding: a newer clean casing must not hide an older
+                    # casing that never completed a listing when deciding
+                    # whether an active-floor fallback may replace it.
+                    _validate_staged_admission(
+                        src,
+                        dst,
+                        repo_l,
+                        fallback=fallback,
+                        validate_winner=validate_winner,
+                        destination_snapshot=legacy_destination_snapshot,
+                    )
+                # The live destination is not a staged copy.  Normalize all
+                # case variants inside this same transaction AFTER admission
+                # and before every exact-repo preservation/delete below, so a
+                # duplicate spelling cannot strand its floor, error, or retry
+                # obligation during an otherwise successful adoption.  A
+                # rejected winner rolls this fold back with the transaction.
+                try:
+                    fold_repo_casings(dst, repo_l)
+                except sqlite3.DatabaseError as exc:
+                    # This is the live destination, not a staged candidate:
+                    # report a safe refusal rather than letting malformed
+                    # case-split state escape the CLI as an internal error.
+                    # The surrounding transaction rolls back every partial
+                    # fold write before doctor exposes the reason.
+                    raise _DestinationRejected(
+                        "destination cannot be safely case-folded: " + str(exc)
+                    ) from exc
                 # The store's own recovery floor for this repo, captured
                 # BEFORE the copy loop replaces sync_state (issue #65 AC1):
                 # adoption folds the EARLIEST unresolved floor of the store
@@ -1543,7 +1968,66 @@ def doctor(
     scanned: list[dict] = []
     adopted: str | None = None
     best: tuple[str, dict] | None = None  # (issues_since, entry)
+    fallback: tuple[str, dict] | None = None  # all-incomplete fallback
+    unreadable_complete_freshest: str | None = None
+    unreadable_complete_unknown = False
+    unreadable_fallback_freshest: str | None = None
+    unreadable_fallback_unknown = False
+    destination = inspect(store_db, repo_l, live=True)
+    destination_healthy = bool(
+        destination is not None
+        and destination["complete"]
+    )
+    destination_unreadable = bool(
+        destination is not None
+        and destination.get("unreadable")
+    )
+    if destination_unreadable:
+        destination_report = dict(destination)
+        destination_report.pop("_selection_class", None)
+        destination_report.pop("_selection_key", None)
+        destination_report.pop("_selection_unknown_watermark", None)
+        destination_report["adopted"] = False
+        destination_report["consolidation_refused"] = (
+            "destination is unreadable; refusing adoption"
+        )
+        scanned.append(destination_report)
+    destination_key = (
+        destination["issues_since"]
+        if destination is not None and isinstance(destination["issues_since"], str)
+        else ""
+    )
+    destination_items = 0 if destination is None else destination["items"]
     for path in candidates(cwd, extra_scans or []):
+        try:
+            is_destination = path.samefile(store_db)
+        except FileNotFoundError:
+            # A new destination has no inode yet; candidates still need their
+            # normal inspection. If the destination exists, the missing side
+            # is the candidate and must not be treated as an alias miss.
+            if store_db.exists():
+                scanned.append({
+                    "path": str(path), "items": 0, "garbled": 0,
+                    "complete": False, "issues_since": None,
+                    "journal_mode": None,
+                    "journal_mode_scope": None,
+                    "adopted": False, "unreadable": True,
+                    "unreadable_reason": "candidate disappeared during identity check",
+                })
+                continue
+            is_destination = False
+        except OSError as exc:
+            scanned.append({
+                "path": str(path), "items": 0, "garbled": 0,
+                "complete": False, "issues_since": None,
+                "journal_mode": None,
+                "journal_mode_scope": None,
+                "adopted": False, "unreadable": True,
+                "unreadable_reason": f"candidate identity check failed: {exc}",
+            })
+            continue
+        if is_destination:
+            continue
         entry = inspect(path, repo_l)
         if entry is None:
             # An uninspectable candidate is REPORTED, not silently dropped:
@@ -1557,14 +2041,45 @@ def doctor(
                 "garbled": 0,
                 "complete": False,
                 "issues_since": None,
+                "journal_mode": None,
+                "journal_mode_scope": None,
                 "adopted": False,
                 "unreadable": True,
                 "unreadable_reason": "the candidate could not be read as a"
                                      " database for this repo",
             })
             continue
+        selection_class = entry.pop("_selection_class", "none")
+        selection_unknown_watermark = bool(
+            entry.pop("_selection_unknown_watermark", False)
+        )
+        selection_key = entry.pop("_selection_key", None)
         entry["adopted"] = False
         scanned.append(entry)
+        raw_key = entry["issues_since"]
+        key = (
+            selection_key
+            if isinstance(selection_key, str)
+            else raw_key if isinstance(raw_key, str) else ""
+        )
+        if entry.get("unreadable"):
+            if selection_class == "complete":
+                if selection_unknown_watermark:
+                    unreadable_complete_unknown = True
+                elif (
+                    unreadable_complete_freshest is None
+                    or key > unreadable_complete_freshest
+                ):
+                    unreadable_complete_freshest = key
+            elif selection_class == "fallback":
+                if selection_unknown_watermark:
+                    unreadable_fallback_unknown = True
+                elif (
+                    unreadable_fallback_freshest is None
+                    or key > unreadable_fallback_freshest
+                ):
+                    unreadable_fallback_freshest = key
+            continue
         if entry["complete"] and entry["items"] > 0:
             # A candidate whose sync_state.issues_since lost its TEXT
             # affinity can hold an INTEGER (or other) value; comparing
@@ -1578,28 +2093,87 @@ def doctor(
             key = raw_key if isinstance(raw_key, str) else ""
             if best is None or key > best[0]:
                 best = (key, entry)
-    if consolidate_flag and best is not None:
-        winner = best[1]
-        try:
-            rev_adopted, rev_preserved, tables_preserved = consolidate(
-                store_db, Path(winner["path"]), repo_l
+        elif (
+            entry["items"] > 0
+            and entry.get("listing_floor_active")
+            and (destination_items == 0 or key > destination_key)
+        ):
+            raw_key = entry["issues_since"]
+            key = raw_key if isinstance(raw_key, str) else ""
+            if fallback is None or key > fallback[0]:
+                fallback = (key, entry)
+    # The destination is intentionally omitted from `scanned`: consolidating
+    # a DB into itself is neither useful nor an adoption.  It still competes
+    # with complete candidates, though.  Otherwise a --scan containing the
+    # destination plus an older database could silently roll the watermark
+    # backwards merely because the identity check skipped the destination.
+    if destination_unreadable:
+        winner = None
+    elif unreadable_complete_unknown or (
+        unreadable_complete_freshest is not None
+        and (
+            best is None
+            or unreadable_complete_freshest >= best[0]
+        )
+    ):
+        winner = None
+    elif best is None and (
+        unreadable_fallback_unknown
+        or (
+            unreadable_fallback_freshest is not None
+            and unreadable_fallback_freshest >= (
+                fallback[0] if fallback is not None else ""
             )
-        except _UnreadableCandidate as unreadable:
-            # The winner passed inspection but cannot be adopted (its schema
-            # defeated the fold). Report the scan without adopting — one
-            # unusable candidate must never abort the whole command (PRR-003;
-            # issue #53, review PRR-005). The store is untouched: the fold
-            # runs on the temp copy before any store write. The REASON is
-            # recorded on the winner's scan entry so the report says WHY
-            # nothing was adopted instead of a bare `adopted: null`
-            # (issue #53, review PRR-019).
-            winner["adopted"] = False
-            winner["unreadable"] = True
-            winner["unreadable_reason"] = str(unreadable)
-            rev_adopted, rev_preserved, tables_preserved = 0, 0, []
+        )
+    ):
+        winner = None
+    elif best is not None and destination_healthy and destination_key > best[0]:
+        winner = None
+    else:
+        winner = (
+            best[1]
+            if best is not None
+            else (None if destination_healthy or fallback is None else fallback[1])
+        )
+    if consolidate_flag and winner is not None:
+        rev_adopted, rev_preserved, tables_preserved = 0, 0, []
+        store_db.parent.mkdir(parents=True, exist_ok=True)
+        lock = acquire_sync_lock(store_db, wait=False)
+        if lock is None:
+            winner["consolidation_refused"] = "sync is in progress"
         else:
-            winner["adopted"] = True
-            adopted = winner["path"]
+            try:
+                try:
+                    rev_adopted, rev_preserved, tables_preserved = consolidate(
+                        store_db,
+                        Path(winner["path"]),
+                        repo_l,
+                        fallback=best is None,
+                        validate_winner=True,
+                    )
+                except _FallbackRejected as rejected:
+                    winner["fallback_rejected"] = rejected.reason
+                except _AdoptionRejected as rejected:
+                    winner["adoption_rejected"] = rejected.reason
+                except _DestinationRejected as rejected:
+                    winner["consolidation_refused"] = rejected.reason
+                except _UnreadableCandidate as unreadable:
+                    # The winner passed inspection but cannot be adopted (its schema
+                    # defeated the fold). Report the scan without adopting — one
+                    # unusable candidate must never abort the whole command (PRR-003;
+                    # issue #53, review PRR-005). The store is untouched: the fold
+                    # runs on the temp copy before any store write. The REASON is
+                    # recorded on the winner's scan entry so the report says WHY
+                    # nothing was adopted instead of a bare `adopted: null`
+                    # (issue #53, review PRR-019).
+                    winner["adopted"] = False
+                    winner["unreadable"] = True
+                    winner["unreadable_reason"] = str(unreadable)
+                else:
+                    winner["adopted"] = True
+                    adopted = winner["path"]
+            finally:
+                lock.release_owned()
     else:
         rev_adopted = 0
         rev_preserved = 0
@@ -1630,6 +2204,7 @@ def doctor(
         "revisions_adopted": rev_adopted,
         "revisions_preserved": rev_preserved,
         "tables_preserved": sorted(tables_preserved),
+        "sqlite": sqlite_recovery_diagnostics(),
         "scanned": scanned,
         "skill_copies": skill_copies,
     }

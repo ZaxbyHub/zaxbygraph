@@ -215,8 +215,9 @@ class DualCasingCandidateAdoptsTests(_ConsolidateCase):
             answers.add((entry[0]["issues_since"], bool(entry[0]["complete"])))
         self.assertEqual(len(answers), 1, f"non-deterministic inspection: {answers}")
         self.assertEqual(
-            answers.pop(), (self.stamp, True),
-            "inspection must report the freshest sync_state row",
+            answers.pop(), (self.stamp, False),
+            "inspection keeps the freshest watermark but conservatively"
+            " carries a pending case variant's incomplete obligation",
         )
 
 

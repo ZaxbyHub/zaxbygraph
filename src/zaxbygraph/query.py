@@ -289,7 +289,11 @@ def status(conn: sqlite3.Connection, repo: str | None = None) -> dict:
         (repo,) if repo else (),
     ).fetchall()
     for row in states:
-        row["complete"] = not row.get("full_sync_pending") and row.get("last_error") is None
+        row["complete"] = (
+            not row.get("full_sync_pending")
+            and row.get("last_error") is None
+            and not row.get("listing_floor_active")
+        )
     snapshot = None
     meta_rows = dict(conn.execute("SELECT key, value FROM meta WHERE key LIKE 'snapshot.%'").fetchall())
     if meta_rows:

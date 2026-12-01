@@ -234,6 +234,10 @@ class _SchemaPreflightCase(unittest.TestCase):
         self.assertIsNotNone(entry, "the divergent candidate vanished")
         self.assertTrue(entry.get("unreadable"), entry)
         self.assertTrue(entry.get("unreadable_reason"), entry)
+        self.assertIsNotNone(entry.get("journal_mode"), entry)
+        self.assertEqual(
+            entry.get("journal_mode_scope"), "inspection_copy_connection", entry
+        )
         self.assertTrue(envelope.get("ok"), envelope)
         self.assertIsNone(envelope.get("adopted"), envelope)
 
@@ -455,6 +459,528 @@ class AffinityDivergenceTests(_SchemaPreflightCase):
                 "the refusal path created the store before refusing, so 'no"
                 " divergent storage class reached the store' is no longer"
                 " structural")
+
+    def test_empty_unreadable_candidate_does_not_block_valid_complete_peer(self) -> None:
+        """An invalid candidate still needs the scan's nonempty admission bar."""
+        bad = _prep(self.scratch / "empty-invalid" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute("DELETE FROM items WHERE repo = ?", (REPO,))
+        conn.execute(
+            "UPDATE sync_state SET last_full_sync_at = x'00' WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "empty-invalid-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-12-01T00:00:00Z")
+        store = self.scratch / "empty-invalid-store" / "history.db"
+        empty_cwd = _prep(self.scratch / "empty-invalid" / "cwd")
+        envelope = doctor_mod.doctor(
+            empty_cwd, REPO, store, extra_scans=[bad, good], consolidate_flag=True
+        )
+        rows = {os.path.normcase(str(row.get("path", ""))): row
+                for row in envelope.get("scanned") or []}
+        self.assertTrue(rows[os.path.normcase(str(bad))].get("unreadable"))
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_known_ineligible_unreadable_candidate_does_not_block_valid_peer(self) -> None:
+        """A pending, floor-free malformed cache cannot compete for adoption."""
+        bad = _prep(self.scratch / "pending-invalid" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET full_sync_pending = 1, last_error = x'00'"
+            " WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "pending-invalid-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-12-01T00:00:00Z")
+        store = self.scratch / "pending-invalid-store" / "history.db"
+        empty_cwd = _prep(self.scratch / "pending-invalid" / "cwd")
+        envelope = doctor_mod.doctor(
+            empty_cwd, REPO, store, extra_scans=[bad, good], consolidate_flag=True
+        )
+        rows = {os.path.normcase(str(row.get("path", ""))): row
+                for row in envelope.get("scanned") or []}
+        self.assertTrue(rows[os.path.normcase(str(bad))].get("unreadable"))
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_eligible_unreadable_unknown_watermark_blocks_valid_peer(self) -> None:
+        """An eligible malformed candidate with no comparable watermark wins safely."""
+        bad = _prep(self.scratch / "unknown-watermark" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute("UPDATE sync_state SET issues_since = x'00' WHERE repo = ?", (REPO,))
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "unknown-watermark-good" / "history.db")
+        _seed_store(good, (3, 4), "2028-01-01T00:00:00Z")
+        store = self.scratch / "unknown-watermark-store" / "history.db"
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "unknown-watermark" / "cwd"),
+            REPO, store, extra_scans=[bad, good], consolidate_flag=True,
+        )
+        rows = {os.path.normcase(str(row.get("path", ""))): row
+                for row in envelope.get("scanned") or []}
+        self.assertTrue(rows[os.path.normcase(str(bad))].get("unreadable"))
+        self.assertIsNone(envelope.get("adopted"), envelope)
+
+    def test_unreadable_active_floor_fallback_does_not_beat_complete_peer(self) -> None:
+        """Complete candidates outrank malformed recovery-only fallbacks."""
+        bad = _prep(self.scratch / "invalid-fallback" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET listing_floor_active = 1, last_error = x'00'"
+            " WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "invalid-fallback-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-12-01T00:00:00Z")
+        store = self.scratch / "invalid-fallback-store" / "history.db"
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "invalid-fallback" / "cwd"),
+            REPO, store, extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_multiple_malformed_fields_preserve_readiness_uncertainty(self) -> None:
+        """A falsey malformed floor cannot be hidden by an earlier error BLOB."""
+        bad = _prep(self.scratch / "multiple-invalid" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET full_sync_pending = 1, last_error = x'00',"
+            " listing_floor_active = x'' WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "multiple-invalid-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-12-01T00:00:00Z")
+        store = self.scratch / "multiple-invalid-store" / "history.db"
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "multiple-invalid" / "cwd"),
+            REPO, store, extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_known_pending_beats_malformed_full_timestamp(self) -> None:
+        """A known pending state makes a bad full timestamp ineligible."""
+        bad = _prep(self.scratch / "pending-bad-full" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET last_full_sync_at = x'00',"
+            " full_sync_pending = 1, listing_floor_active = 0 WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "pending-bad-full-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-12-01T00:00:00Z")
+        store = self.scratch / "pending-bad-full-store" / "history.db"
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "pending-bad-full" / "cwd"),
+            REPO, store, extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_known_active_floor_beats_malformed_pending(self) -> None:
+        """A known active floor makes a bad pending flag fallback-only."""
+        bad = _prep(self.scratch / "floor-bad-pending" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET full_sync_pending = x'00',"
+            " listing_floor_active = 1 WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "floor-bad-pending-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-12-01T00:00:00Z")
+        store = self.scratch / "floor-bad-pending-store" / "history.db"
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "floor-bad-pending" / "cwd"),
+            REPO, store, extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_malformed_pending_remains_potentially_complete(self) -> None:
+        """A BLOB pending flag is not a known true pending state."""
+        bad = _prep(self.scratch / "blob-pending" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET full_sync_pending = x'00',"
+            " listing_floor_active = 0 WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "blob-pending-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "blob-pending" / "cwd"), REPO,
+            self.scratch / "blob-pending-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertIsNone(envelope.get("adopted"))
+
+    def test_malformed_floor_remains_potentially_complete(self) -> None:
+        """A BLOB floor flag is not a known active fallback floor."""
+        bad = _prep(self.scratch / "blob-floor" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET full_sync_pending = 0,"
+            " listing_floor_active = x'00' WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "blob-floor-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "blob-floor" / "cwd"), REPO,
+            self.scratch / "blob-floor-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertIsNone(envelope.get("adopted"))
+
+    def test_unreadable_complete_beats_newer_healthy_fallback(self) -> None:
+        """A potentially complete unreadable cache outranks a newer fallback."""
+        bad = _prep(self.scratch / "unreadable-complete" / "history.db")
+        _seed_store(bad, (7, 8), "2026-01-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET last_full_sync_at = x'00' WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        fallback = _prep(self.scratch / "healthy-fallback" / "history.db")
+        _seed_store(fallback, (3, 4), "2027-01-01T00:00:00Z")
+        conn = sqlite3.connect(str(fallback))
+        conn.execute(
+            "UPDATE sync_state SET listing_floor_active = 1 WHERE repo = ?", (REPO,)
+        )
+        conn.commit()
+        conn.close()
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "unreadable-complete" / "cwd"), REPO,
+            self.scratch / "unreadable-complete-store" / "history.db",
+            extra_scans=[bad, fallback], consolidate_flag=True,
+        )
+        self.assertIsNone(envelope.get("adopted"))
+
+    def test_nonboolean_pending_is_unreadable_and_blocks_older_peer(self) -> None:
+        """An INTEGER pending value outside 0/1 is unknown, not false."""
+        bad = _prep(self.scratch / "integer-pending" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET full_sync_pending = 2,"
+            " listing_floor_active = 0 WHERE repo = ?", (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "integer-pending-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "integer-pending" / "cwd"), REPO,
+            self.scratch / "integer-pending-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        rows = {os.path.normcase(str(row.get("path", ""))): row
+                for row in envelope.get("scanned") or []}
+        self.assertTrue(rows[os.path.normcase(str(bad))].get("unreadable"))
+        self.assertIsNone(envelope.get("adopted"))
+
+    def test_nonboolean_floor_is_unreadable_and_blocks_older_peer(self) -> None:
+        """An INTEGER floor value outside 0/1 is unknown, not false."""
+        bad = _prep(self.scratch / "integer-floor" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET full_sync_pending = 0,"
+            " listing_floor_active = 2 WHERE repo = ?", (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "integer-floor-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "integer-floor" / "cwd"), REPO,
+            self.scratch / "integer-floor-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        rows = {os.path.normcase(str(row.get("path", ""))): row
+                for row in envelope.get("scanned") or []}
+        self.assertTrue(rows[os.path.normcase(str(bad))].get("unreadable"))
+        self.assertIsNone(envelope.get("adopted"))
+
+    def test_combined_unknown_full_and_floor_can_compete_as_complete(self) -> None:
+        """Unknown full/floor values do not reduce a possible complete to fallback."""
+        bad = _prep(self.scratch / "unknown-full-floor" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET last_full_sync_at = x'00',"
+            " full_sync_pending = 0, listing_floor_active = x'00' WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "unknown-full-floor-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "unknown-full-floor" / "cwd"), REPO,
+            self.scratch / "unknown-full-floor-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertIsNone(envelope.get("adopted"))
+
+    def test_newer_unreadable_fallback_blocks_older_healthy_fallback(self) -> None:
+        """A newer unreadable fallback cannot be replaced by an older fallback."""
+        bad = _prep(self.scratch / "fallback-newer-bad" / "history.db")
+        _seed_store(bad, (7, 8), "2027-01-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET listing_floor_active = 1, last_error = x'00' "
+            "WHERE repo = ?", (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "fallback-newer-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        conn = sqlite3.connect(str(good))
+        conn.execute("UPDATE sync_state SET listing_floor_active = 1 WHERE repo = ?", (REPO,))
+        conn.commit()
+        conn.close()
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "fallback-newer" / "cwd"), REPO,
+            self.scratch / "fallback-newer-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertIsNone(envelope.get("adopted"))
+
+    def test_older_unreadable_fallback_yields_to_newer_healthy_fallback(self) -> None:
+        """A newer healthy fallback remains adoptable over an older bad one."""
+        bad = _prep(self.scratch / "fallback-older-bad" / "history.db")
+        _seed_store(bad, (7, 8), "2026-01-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET listing_floor_active = 1, last_error = x'00' "
+            "WHERE repo = ?", (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "fallback-older-good" / "history.db")
+        _seed_store(good, (3, 4), "2027-01-01T00:00:00Z")
+        conn = sqlite3.connect(str(good))
+        conn.execute("UPDATE sync_state SET listing_floor_active = 1 WHERE repo = ?", (REPO,))
+        conn.commit()
+        conn.close()
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "fallback-older" / "cwd"), REPO,
+            self.scratch / "fallback-older-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_unknown_unreadable_fallback_blocks_healthy_fallback(self) -> None:
+        """Unknown unreadable fallback freshness is fail-closed among fallbacks."""
+        bad = _prep(self.scratch / "fallback-unknown-bad" / "history.db")
+        _seed_store(bad, (7, 8), "2026-01-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET listing_floor_active = 1, issues_since = x'00' "
+            "WHERE repo = ?", (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "fallback-unknown-good" / "history.db")
+        _seed_store(good, (3, 4), "2027-01-01T00:00:00Z")
+        conn = sqlite3.connect(str(good))
+        conn.execute("UPDATE sync_state SET listing_floor_active = 1 WHERE repo = ?", (REPO,))
+        conn.commit()
+        conn.close()
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "fallback-unknown" / "cwd"), REPO,
+            self.scratch / "fallback-unknown-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertIsNone(envelope.get("adopted"))
+
+    def test_real_watermark_is_rejected_as_low_freshness(self) -> None:
+        """A REAL watermark has no ordering against ISO TEXT either."""
+        bad = _prep(self.scratch / "real-watermark" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        _affinity_divergent_candidate(bad)
+        conn = sqlite3.connect(str(bad))
+        conn.execute("UPDATE sync_state SET issues_since = 99.5 WHERE repo = ?", (REPO,))
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "real-watermark-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "real-watermark" / "cwd"), REPO,
+            self.scratch / "real-watermark-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_unreadable_readiness_is_not_publicly_complete(self) -> None:
+        """Malformed readiness stays possibly complete but is never reported complete."""
+        bad = _prep(self.scratch / "public-readiness" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET listing_floor_active = x'00' WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        inspected = doctor_mod.inspect(bad, REPO)
+        self.assertTrue(inspected.get("unreadable"))
+        self.assertFalse(inspected.get("complete"))
+        good = _prep(self.scratch / "public-readiness-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "public-readiness" / "cwd"), REPO,
+            self.scratch / "public-readiness-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertIsNone(envelope.get("adopted"))
+        self.assertTrue(all(
+            not key.startswith("_selection_")
+            for row in envelope.get("scanned") or [] for key in row
+        ))
+
+    def test_unreadable_destination_is_not_overwritten(self) -> None:
+        """Doctor refuses a source adoption over an unreadable destination."""
+        destination = _prep(self.scratch / "unreadable-destination" / "history.db")
+        _seed_store(destination, (7, 8), "2026-01-01T00:00:00Z")
+        conn = sqlite3.connect(str(destination))
+        conn.execute(
+            "UPDATE sync_state SET listing_floor_active = x'00' WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        source = _prep(self.scratch / "unreadable-destination-source" / "history.db")
+        _seed_store(source, (3, 4), "2028-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "unreadable-destination" / "cwd"), REPO,
+            destination, extra_scans=[source], consolidate_flag=True,
+        )
+        self.assertIsNone(envelope.get("adopted"))
+        conn = sqlite3.connect(str(destination))
+        numbers = [row[0] for row in conn.execute("SELECT number FROM items ORDER BY number")]
+        conn.close()
+        self.assertEqual(numbers, [7, 8])
+
+    def test_integer_watermark_does_not_compare_lexically_to_text_peer(self) -> None:
+        """A rejected INTEGER watermark never outranks ISO TEXT lexically."""
+        bad = _prep(self.scratch / "integer-99" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        _affinity_divergent_candidate(bad)
+        conn = sqlite3.connect(str(bad))
+        conn.execute("UPDATE sync_state SET issues_since = 99 WHERE repo = ?", (REPO,))
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "integer-99-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "integer-99" / "cwd"), REPO,
+            self.scratch / "integer-99-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_selected_text_watermark_is_not_unknown_from_other_case_integer(self) -> None:
+        """A selected valid TEXT watermark governs a case-split state row."""
+        candidate = _prep(self.scratch / "case-integer" / "history.db")
+        _seed_store(candidate, (7, 8), "2027-04-01T00:00:00Z")
+        _affinity_divergent_candidate(candidate)
+        conn = sqlite3.connect(str(candidate))
+        conn.execute(
+            "UPDATE sync_state SET issues_since = ? WHERE repo = ?",
+            ("2027-04-01T00:00:00Z", REPO),
+        )
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(sync_state)")]
+        copied = [column for column in columns if column != "repo"]
+        conn.execute(
+            "INSERT INTO sync_state (" + ", ".join(columns) + ") "
+            "SELECT ?, " + ", ".join(copied) + " FROM sync_state WHERE repo = ?",
+            ("ACME/FORGEGATE", REPO),
+        )
+        conn.execute(
+            "UPDATE sync_state SET issues_since = 99 WHERE repo = ?",
+            ("ACME/FORGEGATE",),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "case-integer-good" / "history.db")
+        _seed_store(good, (3, 4), "2028-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "case-integer" / "cwd"), REPO,
+            self.scratch / "case-integer-store" / "history.db",
+            extra_scans=[candidate, good], consolidate_flag=True,
+        )
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_unknown_pending_cannot_overcome_known_missing_full_sync(self) -> None:
+        """A malformed pending flag cannot invent a missing completed full sync."""
+        bad = _prep(self.scratch / "pending-no-full" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET last_full_sync_at = NULL,"
+            " full_sync_pending = x'00', listing_floor_active = 0 WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "pending-no-full-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "pending-no-full" / "cwd"), REPO,
+            self.scratch / "pending-no-full-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        rows = {os.path.normcase(str(row.get("path", ""))): row
+                for row in envelope.get("scanned") or []}
+        self.assertTrue(rows[os.path.normcase(str(bad))].get("unreadable"))
+        self.assertEqual(envelope.get("adopted"), str(good))
+
+    def test_unknown_pending_and_floor_without_full_are_fallback_only(self) -> None:
+        """Unknown pending/floor cannot outrank a complete peer without full sync."""
+        bad = _prep(self.scratch / "pending-floor-no-full" / "history.db")
+        _seed_store(bad, (7, 8), "2027-04-01T00:00:00Z")
+        conn = sqlite3.connect(str(bad))
+        conn.execute(
+            "UPDATE sync_state SET last_full_sync_at = '',"
+            " full_sync_pending = x'00', listing_floor_active = x'00' WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        conn.close()
+        good = _prep(self.scratch / "pending-floor-no-full-good" / "history.db")
+        _seed_store(good, (3, 4), "2026-01-01T00:00:00Z")
+        envelope = doctor_mod.doctor(
+            _prep(self.scratch / "pending-floor-no-full" / "cwd"), REPO,
+            self.scratch / "pending-floor-no-full-store" / "history.db",
+            extra_scans=[bad, good], consolidate_flag=True,
+        )
+        self.assertEqual(envelope.get("adopted"), str(good))
 
     def test_unrelated_repo_corruption_does_not_refuse_candidate(self) -> None:
         """AC13 (swarm-pr-review N-09): the storage-class counts are scoped

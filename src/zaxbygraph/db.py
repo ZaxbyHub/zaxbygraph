@@ -569,6 +569,21 @@ def _fold_sync_state(conn: sqlite3.Connection,
             patches = max(values)
         else:
             patches = 0  # the column's own DDL default
+        # Like the listing floor, a pending full sync is an obligation.  The
+        # merged timestamp can prove that *some* casing completed but cannot
+        # prove that another casing's interrupted walk completed. Preserve an
+        # existing 1 (after validating the flag); v1 rows have no column and
+        # migrate_v1_to_v2 performs its historical timestamp derivation.
+        pending_full = 0
+        if "full_sync_pending" in columns:
+            pending_flags = [r["full_sync_pending"] for r in group]
+            if any(not isinstance(v, int) or isinstance(v, bool) or v not in (0, 1)
+                   for v in pending_flags):
+                raise sqlite3.DatabaseError(
+                    "sync_state.full_sync_pending holds a non-boolean integer"
+                    " value in a case-split group: refused"
+                )
+            pending_full = 1 if full is None or any(pending_flags) else 0
         # A recorded fault is never merged away: the merged row keeps the
         # winner's last_error when it has one, else any casing's, so an
         # adopted corpus cannot report fault-free over a failed run
@@ -582,6 +597,31 @@ def _fold_sync_state(conn: sqlite3.Connection,
              if _text_value(r, "last_error") is not None),
             None,
         )
+        # A listing floor is a recovery obligation, not a watermark to rank
+        # away with the newest row. Any case spelling that still has one
+        # keeps the folded state incomplete; a NULL floor means replay from
+        # the beginning and therefore dominates every timestamp. Otherwise
+        # the earliest floor covers every unresolved listing window.
+        active_floor = 0
+        merged_floor: str | None = None
+        if "listing_floor_active" in columns:
+            floor_flags = [r["listing_floor_active"] for r in group]
+            if any(not isinstance(v, int) or isinstance(v, bool) or v not in (0, 1)
+                   for v in floor_flags):
+                raise sqlite3.DatabaseError(
+                    "sync_state.listing_floor_active holds a non-boolean integer"
+                    " value in a case-split group: refused"
+                )
+            floor_rows = [r for r in group if r["listing_floor_active"] == 1]
+            if floor_rows:
+                active_floor = 1
+                floors = [_text_value(r, "listing_floor") for r in floor_rows]
+                merged_floor = (
+                    None if any(floor is None for floor in floors)
+                    else min(floor for floor in floors if floor is not None)
+                )
+            elif "listing_floor" in columns:
+                merged_floor = _text_value(winner, "listing_floor")
         for row in group:
             conn.execute("DELETE FROM sync_state WHERE rowid = ?", (row["rid"],))
         values: dict[str, object] = {}
@@ -599,7 +639,11 @@ def _fold_sync_state(conn: sqlite3.Connection,
             elif column in ("item_count", "comment_count", "edge_count"):
                 values[column] = 0
             elif column == "full_sync_pending":
-                values[column] = 1 if full is None else 0
+                values[column] = pending_full
+            elif column == "listing_floor_active":
+                values[column] = active_floor
+            elif column == "listing_floor":
+                values[column] = merged_floor
             elif column in _OPTIONAL_SYNC_STATE_TEXTS:
                 # The optional TEXT state columns are carried from the
                 # winner through the same storage-class guard the compared
@@ -856,10 +900,9 @@ def fold_repo_casings(conn: sqlite3.Connection,
     counts (issue #52, plan critic Round 5). In that window the fold keeps
     the shape-aware six-column edge clause and no index dance.
 
-    `full_sync_pending` is derived on MERGED rows only (inside
-    _fold_sync_state): the doctor path must not clobber a live
-    crashed-mid-sync flag on a single-cased current store, so the
-    migration's blanket derivation lives in migrate_v1_to_v2, not here.
+    `full_sync_pending` retains any merged casing's active obligation; only
+    v1's absent column receives the historical timestamp derivation in
+    migrate_v1_to_v2. A single-cased current store is left untouched.
 
     The fold REWRITES rows wholesale (delete + re-insert) and updates
     `reviews.repo` in place, so every external-content FTS index it touches

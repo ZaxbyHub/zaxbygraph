@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.6.3 hash=5a017075cf4e6150a74f0893b389ae271c999de1a7447c3e8f25fea4ba8e30be -->
+<!-- zaxbygraph skill-version: 0.6.3 hash=fc0f5fb123ccb1527c2fbc8f427c71da6cd0bb6539c98a11d600c124dc81e561 -->
 
 # ZaxbyGraph
 
@@ -43,9 +43,19 @@ install gh, or `gh auth login`), runs the first sync through the same
 locked path as `sync`, and prints the MCP registration line
 (`claude mcp add zaxbygraph -- zaxbygraph mcp`).
 
-If a corpus exists but `complete: false` or `last_error` is non-null, the
-last sync stopped early — re-run the same `sync` (it resumes from the
+For an MCP answer with `freshness.refreshing: true`, `complete: false` is
+expected while its ordinary background refresh is in progress; use
+`graph_status` to watch it rather than starting another sync. When no refresh
+is in progress, `complete: false` or a non-null `last_error` means the last
+sync stopped early — including an ordinary listing that committed a prefix but
+still has an active recovery floor. Re-run the same `sync`: it re-drains from
+that run's durable start floor (which may be broader than the advanced per-item
 watermark) and do not draw conclusions from the DB until it finishes clean.
+If a `--max-age` read fails after starting its refresh, its envelope carries
+`freshness.observation: "pre_refresh"`: interpret that freshness as the state
+seen before the failed attempt, not as proof that any partially committed
+items are covered. Re-run an ordinary `sync`; an exact-number refresh cannot
+settle an unfinished listing window.
 
 Then query. After a successful sync, **never** page `gh api --paginate` of
 issues, PRs, comments, or reviews into context — that spends exactly the context
@@ -134,10 +144,15 @@ registers it.
   a structured error naming `repo`.)
 - Stale reads (default threshold 15 minutes) answer immediately and start one
   background sync; `freshness.refreshing: true` tells you new data is landing.
-  Use `graph_status` for sync progress. When a background refresh FAILS, the
-  store's sync_state is restored untouched, retries are suppressed for the
-  backoff window (`ZAXBYGRAPH_REFRESH_BACKOFF_S`, default 300 s), and reads
-  inside that window still answer from current data but carry
+  While it is true, `freshness.complete: false` is expected for that ordinary
+  refresh in progress, not a stopped-early signal; use `graph_status` for sync
+  progress instead of starting another sync. When a background refresh FAILS, the
+  wrapper isolates an injected failure that made no sync writes; a real failed
+  ordinary listing instead retains its recovery floor and error, so the store
+  truthfully reads incomplete until a clean ordinary sync re-drains it. In
+  either case retries are suppressed for the backoff window
+  (`ZAXBYGRAPH_REFRESH_BACKOFF_S`, default 300 s), and reads inside that
+  window still answer from current data but carry
   `freshness.refresh_failed: "<reason>"` instead of `refreshing`.
   Note the `sync` tool's own envelope
   always carries `freshness.complete: false` (the job is async — freshness is
@@ -170,8 +185,10 @@ registers it.
 | Feed a graph viewer or join to a code graph | `export-graph` |
 | Pin exactly which corpus an answer was computed from | `export-corpus` — deterministic hash-stamped JSONL snapshot (artifact bytes, not an envelope) |
 
-Start with `status`. `complete: false` or a non-null `last_error` means the
-last sync stopped early and the DB is incomplete — re-run `sync` (the
+Start with `status`. For an MCP answer with `freshness.refreshing: true`,
+`complete: false` is normal while the ordinary background refresh runs. When
+no refresh is in progress, `complete: false` or a non-null `last_error` means
+the last sync stopped early and the DB is incomplete — re-run `sync` (the
 watermark resumes it) before drawing conclusions from counts.
 
 ## Workflow recipe: triage → bundle → brief
@@ -532,6 +549,16 @@ corpus exists for the resolved repo.
 - `zaxbygraph doctor [--consolidate] [--scan DIR]` reports scattered legacy
   DBs (per-DB item and garbled-row counts); `--consolidate` copies the
   freshest complete corpus into the store — originals are never modified.
+  Its read-only SQLite diagnostics include the current library version, each
+  inspected candidate's journal mode, and the upstream WAL-reset advisory;
+  version/journal metadata is not evidence that any database was damaged,
+  because vendor backports may not change the reported version.
+  The nullable journal fields describe inspection, not eventual readability:
+  a candidate rejected after inspection retains its observed `journal_mode` and
+  `journal_mode_scope: "inspection_copy_connection"`, while an identity-check
+  or inspection failure reports both as `null`. Neither is a claim about the
+  source session's connection-local mode (`MEMORY`, `OFF`, `PERSIST`, or
+  `TRUNCATE`).
   doctor also reports the `skill_copies` section: every installed copy of
   this skill under the four default skill homes (`~/.claude/skills`,
   `~/.agents/skills`, `~/.zcode/skills`, `~/.opencode/skills`) plus each
