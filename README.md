@@ -1023,7 +1023,7 @@ envelope inside the tool result text, structured errors included.
 zaxbygraph mcp [--stale-seconds N]
 ```
 
-- **Tools** (20, sorted): `brief`, `bundle`, `churn`, `claim`, `claims`,
+- **Tools** (21, sorted): `brief`, `bundle`, `changes`, `churn`, `claim`, `claims`,
   `file_history`, `get_item`, `graph_status`, `open_items`, `path`,
   `pr_guard`, `pr_overlap`, `related`, `release`, `search`,
   `similar_items`, `sql`, `sync`, `triage`, `what_closed`.

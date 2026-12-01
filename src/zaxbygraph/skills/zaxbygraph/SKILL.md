@@ -104,10 +104,10 @@ prefer its typed tools over shelling out to the CLI: same data, same envelope,
 no cwd/column/shape guessing. `claude mcp add zaxbygraph -- zaxbygraph mcp`
 registers it.
 
-- Tools (sorted): `brief`, `bundle`, `churn`, `claim`, `claims`, `file_history`,
+- Tools (sorted): `brief`, `bundle`, `changes`, `churn`, `claim`, `claims`, `file_history`,
   `get_item`, `graph_status`, `open_items`, `path`, `pr_guard`, `pr_overlap`,
   `related`, `release`, `search`, `similar_items`, `sql`, `sync`, `triage`,
-  `what_closed` (20 tools). Every tool declares an `outputSchema`
+  `what_closed` (21 tools). Every tool declares an `outputSchema`
   and `annotations` — `readOnlyHint` true everywhere except the writing tools
   (`sync` mutates the store; `claim` and `release` write GitHub comments
   through gh, never the store) — and every COMPLETE result also
