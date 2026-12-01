@@ -3250,7 +3250,7 @@ _TOOLS: list[dict] = [
     },
     {
         "name": "sql",
-        "description": "Read-only SQL (one SELECT/WITH/EXPLAIN) with the same guards as the CLI; rows are positional arrays matching the returned columns",
+        "description": "Read-only SQL (one SELECT/WITH/EXPLAIN) with the same guards as the CLI; rows are positional arrays matching the returned columns. Missing tables and columns return no_such_table and no_such_column; unknown functions return runtime.",
         "inputSchema": _schema({"statement": {"type": "string"}, "limit": _LIMIT, **_REPO_DB}, ["statement"]),
     },
     {

@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.7.0 hash=73d49ae1699adc3416f160af0f174c953bc45457935cad644ee15e830f60ed13 -->
+<!-- zaxbygraph skill-version: 0.7.0 hash=1e112050d7f05b2028837ff11a08e172e54950cb8637ca09ec64771384fb75a1 -->
 
 # ZaxbyGraph
 
@@ -184,6 +184,14 @@ registers it.
 | Anything the above don't shape | `sql "SELECT …"` |
 | Feed a graph viewer or join to a code graph | `export-graph` |
 | Pin exactly which corpus an answer was computed from | `export-corpus` — deterministic hash-stamped JSONL snapshot (artifact bytes, not an envelope) |
+
+CLI positional item numbers use ASCII digits only and must be in the inclusive
+range 1..9223372036854775807 (`2**63-1`). Signs, zero, values above that
+limit, whitespace, and non-ASCII numerals are invalid; do not normalize or
+coerce them. This rule applies to the shared item-position parser used by
+`brief`, `claim`, `release`, `pr-guard`, `overlap`, and `what-closed`, as well
+as `item`, `related`, `similar`, and `explain`. Option values such as
+`changes --item` are separate from positional arguments.
 
 Start with `status`. For an MCP answer with `freshness.refreshing: true`,
 `complete: false` is normal while the ordinary background refresh runs. When
@@ -457,6 +465,11 @@ request errors: they now exit 2, previously exit 1 (compatibility change).
 
 Read-only. `SELECT` / `WITH` / `EXPLAIN`, one statement per call. `PRAGMA`,
 `ATTACH`, and every write are rejected; `load_extension` is denied at execution.
+
+MCP `sql` reports a missing table as `no_such_table` and a missing column as
+`no_such_column`, instead of the previous `runtime` code. Clients matching
+`runtime` for these errors should also handle the new codes. An unknown SQL
+function still reports `runtime`. The CLI uses exit 2 for missing-name errors.
 
 **Run `zaxbygraph schema [TABLE]` before writing queries** — it prints the
 live DDL and per-column notes from the database you are querying (the full
