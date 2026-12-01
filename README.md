@@ -741,7 +741,7 @@ exposes (no `raw_json`) and the nested
 `labels`/`comments`/`reviews`/`files`/`edges`, all reflecting
 current state — plus `revisions`: one row per displaced text version
 (entity, origin `edit`/`deleted`, the exact displaced `content`, and
-GitHub-time `valid_from`/`valid_to`). An aware payload end at or after
+GitHub-time `valid_from` and, when the payload does not lag, `valid_to`). An aware payload end at or after
 `valid_from` is retained verbatim; if the payload lags, `valid_to` uses the
 ingest observation time when that is an aware instant at or after the start,
 otherwise the window collapses to `valid_from`. An unparseable or timezone-naive

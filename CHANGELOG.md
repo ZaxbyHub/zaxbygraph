@@ -11,8 +11,8 @@ the 20-tool MCP registry digest is unchanged from 0.6.2).
   payload uses the ingest observation time when it is usable, otherwise the
   window collapses to its start.
 - **#97** Authoritative HTTP/status codes now outrank incidental digits in
-  GitHub diagnostics; positional item-number commands enforce the canonical
-  ASCII-decimal range.
+  GitHub diagnostics; the item, related, similar and explain positional
+  commands enforce the canonical ASCII-decimal range.
 - **#99** A task-list tracking gate requires every checkbox line to be checked
   and every referenced child to be a known closed issue.
 - **#102** SQL missing-table and missing-column errors are request errors with

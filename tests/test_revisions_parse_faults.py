@@ -24,11 +24,31 @@ check name so a failure names the criterion it broke.
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+
 from fixtures import REPO, TempDBTest, comment, issue
-from zaxbygraph.store import ingest_item
+import zaxbygraph.store  # noqa: E402
+from zaxbygraph.store import ingest_item  # noqa: E402
+
+
+def setUpModule() -> None:
+    """Fail closed if the imported package is not the tree under test
+    (the swarm-pr-review round-5 hermeticity findings TI-1/2/3: this box's
+    pip editable install resolves `import zaxbygraph` to the main checkout
+    when PYTHONPATH is not pinned)."""
+    imported = Path(sys.modules["zaxbygraph"].__file__).resolve()
+    expected = (Path(__file__).resolve().parents[1] / "src" / "zaxbygraph"
+                / "__init__.py").resolve()
+    if imported != expected:
+        raise AssertionError(
+            "imported zaxbygraph is %s, not the tree under test %s"
+            % (imported, expected))
 
 
 def rev_rows(conn, number=1):
