@@ -452,33 +452,36 @@ def _actor_repos(conn: sqlite3.Connection, login: str):
          "FROM zc_old_actor_refs WHERE login = ?", (login,)),
     )
     conn.execute("DELETE FROM zc_actor_repos WHERE login = ?", (login,))
-    scanned = retained = retained_bytes = 0
-    for sql, params in sources:
-        remaining = max(0, _TRACKER_SCAN_ROW_BUDGET - scanned)
-        cursor = conn.execute(sql + " LIMIT ?", (*params, remaining + 1))
-        try:
-            for repo, repo_bytes in cursor:
-                scanned += 1
-                if scanned > _TRACKER_SCAN_ROW_BUDGET:
-                    raise TrackerCapacity("change tracker actor repository scan budget exceeded")
-                if (not isinstance(repo, str) or not isinstance(repo_bytes, int)
-                        or repo_bytes < 0 or repo_bytes > 4096):
-                    raise TrackerCapacity("invalid actor reference repository")
-                inserted = conn.execute(
-                    "INSERT OR IGNORE INTO zc_actor_repos VALUES (?, ?)", (login, repo)
-                ).rowcount
-                if inserted:
-                    retained += 1
-                    retained_bytes += repo_bytes + len(login.encode("utf-8")) + 32
-                    if (retained > _TRACKER_ACTOR_REPO_BUDGET
-                            or retained_bytes > _TRACKER_ACTOR_REPO_BYTES):
-                        raise TrackerCapacity("change tracker actor repository budget exceeded")
-        finally:
-            cursor.close()
-    for (repo,) in conn.execute(
-        "SELECT repo FROM zc_actor_repos WHERE login = ? ORDER BY repo", (login,)
-    ):
-        yield repo
+    try:
+        scanned = retained = retained_bytes = 0
+        for sql, params in sources:
+            remaining = max(0, _TRACKER_SCAN_ROW_BUDGET - scanned)
+            cursor = conn.execute(sql + " LIMIT ?", (*params, remaining + 1))
+            try:
+                for repo, repo_bytes in cursor:
+                    scanned += 1
+                    if scanned > _TRACKER_SCAN_ROW_BUDGET:
+                        raise TrackerCapacity("change tracker actor repository scan budget exceeded")
+                    if (not isinstance(repo, str) or not isinstance(repo_bytes, int)
+                            or repo_bytes < 0 or repo_bytes > 4096):
+                        raise TrackerCapacity("invalid actor reference repository")
+                    inserted = conn.execute(
+                        "INSERT OR IGNORE INTO zc_actor_repos VALUES (?, ?)", (login, repo)
+                    ).rowcount
+                    if inserted:
+                        retained += 1
+                        retained_bytes += repo_bytes + len(login.encode("utf-8")) + 32
+                        if (retained > _TRACKER_ACTOR_REPO_BUDGET
+                                or retained_bytes > _TRACKER_ACTOR_REPO_BYTES):
+                            raise TrackerCapacity("change tracker actor repository budget exceeded")
+            finally:
+                cursor.close()
+        for (repo,) in conn.execute(
+            "SELECT repo FROM zc_actor_repos WHERE login = ? ORDER BY repo", (login,)
+        ):
+            yield repo
+    finally:
+        conn.execute("DELETE FROM zc_actor_repos WHERE login = ?", (login,))
 
 
 def _actor_value(conn: sqlite3.Connection, login: str) -> str:

@@ -92,11 +92,16 @@ A closed PR that was merged has both `state='closed'` and a non-null
 `merged_at`; a closed PR that was rejected has `state='closed'` and
 `merged_at IS NULL`. There is no separate `'merged'` state.
 
-Items indexes: items carries six non-unique indexes. `idx_items_repo_number
+Items indexes: items carries twelve non-unique indexes. `idx_items_repo_number
 (repo, number)` and `idx_items_repo_merge (repo, merge_commit)` (merge-commit
 lookups during ingest) are joined by `idx_items_repo_title (repo, title)` for
 the revert-title lookups; `idx_items_kind_state`, `idx_items_updated` and
-`idx_items_author` serve their name-sake filters. The title index is added by
+`idx_items_author` serve their name-sake filters. `idx_items_repo_head`
+(repo, head_ref) serves PR branch lookups; `idx_items_repo_author` and
+`idx_items_author_repo_number` serve actor discovery, with the latter's
+actor-first shape. `idx_items_repo_branch` is the partial branch-token index,
+and `idx_items_repo_merged_by` plus `idx_items_merged_by_repo_number` serve
+merged-by lookups. The title index is added by
 a plain `CREATE INDEX IF NOT EXISTS` in the schema script, which runs on
 every write-open — any store that opens for a write gains it, including a
 `sync`, an MCP-triggered sync, or `doctor --consolidate` — with no
@@ -799,8 +804,8 @@ events as locally tracked history. Their columns are:
 | `epoch` | TEXT | Opaque repository-feed generation identifier. |
 | `head_seq` | INTEGER | Latest committed event sequence for this epoch. |
 | `head_digest` | TEXT | Chain digest at `head_seq`. |
-| `horizon_seq` | INTEGER | Oldest retained sequence anchor. |
-| `horizon_digest` | TEXT | Chain digest at `horizon_seq`. |
+| `horizon_seq` | INTEGER | Last pruned/deleted sequence; retained events begin at `horizon_seq + 1`. |
+| `horizon_digest` | TEXT | Chain digest at the last pruned sequence (`horizon_seq`). |
 | `comparison_digest` | BLOB | Internal comparison fingerprint; may be `NULL`. |
 
 `change_events` — one row per committed feed event:
@@ -810,7 +815,7 @@ events as locally tracked history. Their columns are:
 | `repo` | TEXT | Lowercase repository slug; part of the primary key. |
 | `sequence` | INTEGER | Monotonic sequence within the repository epoch; part of the primary key. |
 | `batch_id` | TEXT | Transaction-batch identifier. |
-| `batch_complete` | INTEGER | `0` until the event closes the batch, otherwise `1`. |
+| `batch_complete` | INTEGER | `0` for events before the batch-closing event; `1` only on the event that closes the batch. |
 | `observed_at` | TEXT | UTC observation timestamp. |
 | `number` | INTEGER | Affected issue/PR number. |
 | `kind` | TEXT | Item kind, or `NULL` when unavailable. |

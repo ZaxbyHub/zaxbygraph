@@ -63,6 +63,31 @@ class ActorGlobalDiscoveryTests(unittest.TestCase):
         finally:
             self.conn.rollback()
 
+    def test_actor_repo_scratch_is_released_after_each_fanout(self) -> None:
+        """Actor repository candidates remain bounded across changed actors."""
+        alice_repos = ("acme/alice-one", "acme/alice-two")
+        bob_repos = ("acme/bob-one", "acme/bob-two")
+        for number, repo in enumerate(alice_repos + bob_repos, start=1):
+            self._repo(repo, number, "alice" if repo in alice_repos else "bob")
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            change_tracking.begin_tracking(self.conn)
+            alice = changes._actor_repos(self.conn, "alice")
+            self.assertEqual(next(alice), alice_repos[0])
+            alice.close()
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM zc_actor_repos").fetchone()[0],
+                0,
+            )
+            self.assertEqual(tuple(changes._actor_repos(self.conn, "bob")), bob_repos)
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM zc_actor_repos").fetchone()[0],
+                0,
+            )
+        finally:
+            self.conn.rollback()
+
     def test_global_scan_budget_caps_across_repositories(self) -> None:
         """The scan bound applies to the changed actor, not independently per repo."""
         for number in range(1, 4):
@@ -131,7 +156,7 @@ class ActorGlobalDiscoveryTests(unittest.TestCase):
             self.conn.rollback()
 
     def test_candidate_repositories_rollback_with_nested_savepoint(self) -> None:
-        """Candidate state is TEMP evidence state, not a connection-global cache."""
+        """Candidate lookup is scoped, while actor evidence rolls back with its savepoint."""
         self._repo("acme/rollback", 1, "alice")
         self.conn.commit()
         self.conn.execute("BEGIN IMMEDIATE")
@@ -139,10 +164,12 @@ class ActorGlobalDiscoveryTests(unittest.TestCase):
             change_tracking.begin_tracking(self.conn)
             self.conn.execute("SAVEPOINT candidate")
             changes.capture_actor(self.conn, "alice")
-            self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM zc_actor_repos").fetchone()[0], 1)
+            self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM zc_actor_repos").fetchone()[0], 0)
+            self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM zc_actor_refs").fetchone()[0], 1)
             self.conn.execute("ROLLBACK TO candidate")
             self.conn.execute("RELEASE candidate")
             self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM zc_actor_repos").fetchone()[0], 0)
+            self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM zc_actor_refs").fetchone()[0], 0)
         finally:
             self.conn.rollback()
 

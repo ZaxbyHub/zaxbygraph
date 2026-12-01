@@ -81,16 +81,15 @@ def capture_edges(conn: sqlite3.Connection, repo: str, number: int) -> EdgeSnaps
     columns = ("id, substr(src_type, 1, 8), substr(src_id, 1, 19), length(src_id), "
                "substr(dst_type, 1, 8), substr(dst_id, 1, 19), length(dst_id), "
                "substr(rel, 1, 81), length(rel)")
-    # Separate scans avoid a repository-wide OR scan.  Do not force the
-    # three-column convenience indexes here: after ANALYZE a repository with
-    # one very large actor fanout can make idx_edges_src look unselective,
-    # while the table's unique key can still seek the exact item prefix.  Let
-    # SQLite choose between that covering key and the directional indexes.
+    # Separate scans avoid a repository-wide OR scan. On the source side,
+    # let SQLite choose the unique key after ANALYZE; forcing idx_edges_src
+    # can scan a large actor fanout. Force the selective destination index
+    # to prevent a repository-wide scan on fresh databases.
     # The second excludes self-edges so each row contributes exactly once.
     queries = (
         ("SELECT " + columns + " FROM edges "
          "WHERE repo = ? AND src_type = 'item' AND src_id = ?", (repo, nid)),
-        ("SELECT " + columns + " FROM edges "
+        ("SELECT " + columns + " FROM edges INDEXED BY idx_edges_dst "
          "WHERE repo = ? AND dst_type = 'item' AND dst_id = ? "
          "AND NOT (src_type = 'item' AND src_id = ?)", (repo, nid, nid)),
     )
