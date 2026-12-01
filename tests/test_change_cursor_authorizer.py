@@ -104,15 +104,15 @@ def _sql_tokens(sql: str):
     return tokens
 
 
-def _trace_write_table(sql: str) -> str:
-    """Return the target of a traced top-level DML statement, if any."""
+def _trace_write_table(sql: str) -> tuple[str, str]:
+    """Return the operation and target of a traced top-level DML statement."""
     tokens = _sql_tokens(sql)
     first = next(
         (_token_text(token).upper() for token, depth in tokens if depth == 0),
         "",
     )
     if first not in {"WITH", "INSERT", "REPLACE", "UPDATE", "DELETE"}:
-        return ""
+        return "", ""
     for index, (word, depth) in enumerate(tokens):
         text = _token_text(word)
         if depth != 0 or word.startswith("\x00") or text.upper() not in {"INSERT", "REPLACE", "UPDATE", "DELETE"}:
@@ -134,8 +134,8 @@ def _trace_write_table(sql: str) -> str:
         table = _token_text(tokens[next_index][0])
         if next_index + 2 < len(tokens) and tokens[next_index + 1][0] == ".":
             table = _token_text(tokens[next_index + 2][0])
-        return table.lower()
-    return ""
+        return operation, table.lower()
+    return "", ""
 
 
 def install_evidence_trace(conn: sqlite3.Connection) -> list[tuple[str, bool, str]]:
@@ -149,9 +149,9 @@ def install_evidence_trace(conn: sqlite3.Connection) -> list[tuple[str, bool, st
         first = next((_token_text(token).upper() for token, depth in tokens if depth == 0), "")
         if first in {"ROLLBACK", "COMMIT", "END"}:
             state["tracking"] = False
-        table = _trace_write_table(sql)
+        operation, table = _trace_write_table(sql)
         if table == "zc_tracking":
-            state["tracking"] = first in {"INSERT", "REPLACE"}
+            state["tracking"] = operation in {"INSERT", "REPLACE"}
         elif table in EVIDENCE_TABLES:
             writes.append((table, state["tracking"], normalized))
 
@@ -161,6 +161,24 @@ def install_evidence_trace(conn: sqlite3.Connection) -> list[tuple[str, bool, st
 
 
 class ChangeCursorAuthorizerTests(ChangeCursorSupport, unittest.TestCase):
+    def test_cte_prefixed_tracking_activation_marks_evidence_writes_tracked(self) -> None:
+        """The test trace recognizes a CTE-prefixed tracker activation."""
+        self._seed()
+        conn = connect(self.db)
+        try:
+            conn.execute("CREATE TEMP TABLE zc_tracking (active INTEGER NOT NULL)")
+            writes = install_evidence_trace(conn)
+            conn.execute(
+                "WITH activation(active) AS (VALUES (1)) "
+                "INSERT INTO zc_tracking SELECT active FROM activation"
+            )
+            conn.execute(
+                "INSERT INTO actors(login, html_url, is_bot) VALUES ('cte-trace', NULL, 0)"
+            )
+            self.assertEqual([(table, tracked) for table, tracked, _ in writes], [("actors", True)])
+        finally:
+            conn.close()
+
     def test_conflict_and_cte_write_forms_are_detected_without_literal_false_positives(self) -> None:
         self._seed()
         conn = connect(self.db)

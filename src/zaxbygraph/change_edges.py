@@ -83,15 +83,18 @@ def capture_edges(conn: sqlite3.Connection, repo: str, number: int) -> EdgeSnaps
                "substr(rel, 1, 81), length(rel)")
     # Separate scans avoid a repository-wide OR scan. On the source side,
     # let SQLite choose the unique key after ANALYZE; forcing idx_edges_src
-    # can scan a large actor fanout. Force the selective destination index
-    # to prevent a repository-wide scan on fresh databases.
+    # can scan a large actor fanout. On the destination side, equal inclusive
+    # bounds avoid an observed full-index scan after ANALYZE on SQLite 3.45,
+    # whose equality plan can scan the forced index for a missing value.
+    # `dst_id` is NOT NULL TEXT with the default BINARY collation, so the
+    # identical bounds select exactly the equality set.
     # The second excludes self-edges so each row contributes exactly once.
     queries = (
         ("SELECT " + columns + " FROM edges "
          "WHERE repo = ? AND src_type = 'item' AND src_id = ?", (repo, nid)),
         ("SELECT " + columns + " FROM edges INDEXED BY idx_edges_dst "
-         "WHERE repo = ? AND dst_type = 'item' AND dst_id = ? "
-         "AND NOT (src_type = 'item' AND src_id = ?)", (repo, nid, nid)),
+         "WHERE repo = ? AND dst_type = 'item' AND dst_id >= ? AND dst_id <= ? "
+         "AND NOT (src_type = 'item' AND src_id = ?)", (repo, nid, nid, nid)),
     )
     for sql, params in queries:
         for row in conn.execute(sql, params):

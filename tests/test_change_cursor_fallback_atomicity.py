@@ -44,10 +44,20 @@ class ChangeCursorFallbackAtomicityTests(ChangeCursorSupport, unittest.TestCase)
         self.assertEqual(
             conn.execute(
                 "SELECT COUNT(*) FROM sqlite_temp_master "
-                "WHERE name IN ('zc_tracking', 'zc_items')"
+                "WHERE name IN ('zc_tracking', 'zc_items', 'zc_preimage_bytes')"
             ).fetchone()[0],
             0,
         )
+
+    def test_tracker_state_assertion_rejects_stray_preimage_counter(self) -> None:
+        """The rollback helper covers every tracker-owned TEMP table."""
+        conn = connect(self.db)
+        try:
+            conn.execute("CREATE TEMP TABLE zc_preimage_bytes (used INTEGER NOT NULL)")
+            with self.assertRaises(AssertionError):
+                self._assert_tracker_state_cleared(conn)
+        finally:
+            conn.close()
 
     def test_actor_change_reverted_after_capacity_replay_does_not_reset(self) -> None:
         self._seed()
