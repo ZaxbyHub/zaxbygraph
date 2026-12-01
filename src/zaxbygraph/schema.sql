@@ -443,7 +443,13 @@ CREATE TABLE IF NOT EXISTS change_events (
 
 -- Actor reference lookups for bounded change-feed fanout.
 CREATE INDEX IF NOT EXISTS idx_items_repo_author ON items(repo, author, number);
+CREATE INDEX IF NOT EXISTS idx_items_author_repo_number ON items(author, repo, number);
 
 CREATE INDEX IF NOT EXISTS idx_comments_repo_author ON comments(repo, author, number);
+CREATE INDEX IF NOT EXISTS idx_comments_author_repo_number ON comments(author, repo, number);
 CREATE INDEX IF NOT EXISTS idx_reviews_repo_author ON reviews(repo, author, number);
+CREATE INDEX IF NOT EXISTS idx_reviews_author_repo_number ON reviews(author, repo, number);
 CREATE INDEX IF NOT EXISTS idx_assignees_repo_login ON assignees(repo, login, number);
+CREATE INDEX IF NOT EXISTS idx_assignees_login_repo_number ON assignees(login, repo, number);
+CREATE INDEX IF NOT EXISTS idx_edges_actor_src_lookup ON edges(src_type, src_id, dst_type, repo, dst_id);
+CREATE INDEX IF NOT EXISTS idx_edges_actor_dst_lookup ON edges(dst_type, dst_id, src_type, repo, src_id);

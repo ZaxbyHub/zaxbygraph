@@ -2000,7 +2000,22 @@ def _tool_changes(arguments: dict, ctx) -> dict:
             if exc.details:
                 error.update(exc.details)
             return build_envelope(None, conn=conn, slug=slug, db_path=db_path, error=error)
-        return build_envelope(data, conn=conn, slug=slug, db_path=db_path)
+        except sqlite3.Error as exc:
+            raise ToolError(
+                "store_unreadable",
+                f"store unreadable: {exc}",
+                hint="check the database file",
+                slug=slug,
+                db_path=db_path,
+            ) from exc
+        return _read_envelope(
+            conn,
+            slug,
+            db_path,
+            data,
+            bool(data.get("has_more")),
+            ctx,
+        )
     finally:
         conn.close()
 

@@ -1,13 +1,13 @@
 """Red-first CLI/MCP acceptance checks for issue #110.
 
-Proposed surface::
+CLI surface::
 
     zaxbygraph changes --since TOKEN --limit N --repo OWNER/REPO --db PATH \
         --format json
 
 The envelope carries ``data.events`` and ``data.next_cursor``.  The cursor is
 opaque; an empty ``--since`` asks for the first page.  These checks exercise
-public surfaces and remain RED until the change-feed storage/API lands.
+public CLI and MCP change-feed surfaces.
 """
 
 from __future__ import annotations

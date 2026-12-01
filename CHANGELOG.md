@@ -7,6 +7,9 @@ item and evidence changes per repository, exposes bounded CLI and MCP reads,
 and invalidates cursors safely across retention, replacement, restoration,
 actor fanout, and tracker-capacity fallback.
 
+The 0.7.0 MCP registry contains 21 tools; its pinned registry digest is
+`3e37e8900557388b96f10d3e426fcdf0e93286b0fa3cfeb6339447e2c8b30147`.
+
 - **#110** Added resumable compact change notifications with explicit coverage,
   open-work filtering, retention and reset semantics. Existing stores migrate
   to schema v13 without fabricating historical events; snapshot and doctor

@@ -1,4 +1,10 @@
-"""Actor capture overflow during doctor adoption must remain recoverable."""
+"""Actor capture overflow during doctor adoption must remain recoverable.
+
+The adopted repository is always reset by the bulk fallback because its
+contents are replaced wholesale.  A different affected repository may either
+rotate its epoch or receive conservative invalidation events; the test accepts
+both without allowing an affected repository to look unchanged.
+"""
 from __future__ import annotations
 
 import unittest
@@ -80,7 +86,13 @@ class DoctorActorBudgetTests(ChangeCursorSupport, unittest.TestCase):
         if code:
             self.assertEqual(result.get("error", {}).get("code"), "reset_required")
         else:
-            self.assertIn(2, {event["number"] for event in self._data(result)["events"]}, err)
+            events = self._data(result)["events"]
+            affected = [event for event in events if event["number"] == 2]
+            self.assertTrue(affected, err)
+            self.assertTrue(
+                all(event.get("invalidation") for event in affected),
+                "actor fanout events must be conservative invalidations",
+            )
 
         code, result, err = self._changes(untouched_cursor, repo=UNTOUCHED)
         self.assertEqual(code, 0, err)

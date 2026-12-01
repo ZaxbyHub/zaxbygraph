@@ -44,9 +44,15 @@ def begin_tracking(conn: sqlite3.Connection) -> None:
     changes.begin_tracking(conn)
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS zc_tracking (active INTEGER NOT NULL)")
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS zc_items (repo TEXT NOT NULL, number INTEGER NOT NULL, item BLOB NOT NULL, edges BLOB NOT NULL, PRIMARY KEY(repo, number))")
+    # Keep the serialized preimage total as transaction-local SQLite state.
+    # This table participates in every enclosing savepoint, unlike a Python
+    # cache, so rollback restores both the retained rows and their budget.
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS zc_preimage_bytes (used INTEGER NOT NULL)")
     conn.execute("DELETE FROM zc_tracking")
     conn.execute("DELETE FROM zc_items")
+    conn.execute("DELETE FROM zc_preimage_bytes")
     conn.execute("INSERT INTO zc_tracking VALUES (1)")
+    conn.execute("INSERT INTO zc_preimage_bytes VALUES (0)")
 
 
 def active(conn: sqlite3.Connection) -> bool:
@@ -61,7 +67,7 @@ def track_item(conn: sqlite3.Connection, repo: str, number: int) -> None:
         raise sqlite3.OperationalError("evidence write outside change tracking boundary")
     if conn.execute("SELECT 1 FROM zc_items WHERE repo = ? AND number = ?", (repo, number)).fetchone():
         return
-    used = conn.execute("SELECT COALESCE(SUM(length(item) + length(edges)), 0) FROM zc_items").fetchone()[0]
+    used = conn.execute("SELECT used FROM zc_preimage_bytes").fetchone()[0]
     snapshot = capture_item(conn, repo, number)
     try:
         edges = _serialize(capture_edges(conn, repo, number), _PREIMAGE_BUDGET - used)
@@ -77,6 +83,7 @@ def track_item(conn: sqlite3.Connection, repo: str, number: int) -> None:
     except _PreimageTooLarge:
         raise changes.TrackerCapacity("change tracker preimage budget exceeded") from None
     conn.execute("INSERT INTO zc_items VALUES (?, ?, ?, ?)", (repo, number, item, edges))
+    conn.execute("UPDATE zc_preimage_bytes SET used = used + ?", (len(item) + len(edges),))
     # Preserve only local old references. Global fanout is expanded later if
     # and only if an actor's stored value actually changes.
     if snapshot.kind is not None:
@@ -248,4 +255,5 @@ def finish_tracking(conn: sqlite3.Connection) -> None:
             changes.append_events(conn, repo, list(rows.values()))
     conn.execute("DELETE FROM zc_tracking")
     conn.execute("DELETE FROM zc_items")
+    conn.execute("DELETE FROM zc_preimage_bytes")
     conn.execute("DELETE FROM zc_old_actor_refs")

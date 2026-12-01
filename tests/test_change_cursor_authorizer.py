@@ -1,7 +1,6 @@
 """Test-only guard proving evidence writes stay inside tracked callbacks."""
 from __future__ import annotations
 
-import re
 import sqlite3
 import unittest
 
@@ -19,25 +18,140 @@ EVIDENCE_TABLES = frozenset(
 )
 
 
+def _token_text(token: str) -> str:
+    # Quoted identifiers can legally be named like DML keywords.  Keep their
+    # quotedness in the receipt token so they cannot become false operations.
+    return token[1:] if token.startswith("\x00") else token
+
+
+def _sql_tokens(sql: str):
+    """Yield top-level SQL identifiers while ignoring literals and comments.
+
+    This is deliberately a small trace-receipt parser, not a SQL grammar.  It
+    only needs the first top-level DML verb and its target table, but it must
+    not mistake a word in a CTE body, string literal, or comment for a write.
+    """
+    tokens = []
+    depth = 0
+    index = 0
+    while index < len(sql):
+        char = sql[index]
+        if char.isspace():
+            index += 1
+            continue
+        if sql.startswith("--", index):
+            newline = sql.find("\n", index + 2)
+            index = len(sql) if newline < 0 else newline + 1
+            continue
+        if sql.startswith("/*", index):
+            end = sql.find("*/", index + 2)
+            index = len(sql) if end < 0 else end + 2
+            continue
+        if char == "'":
+            index += 1
+            while index < len(sql):
+                if sql[index] == "'":
+                    if index + 1 < len(sql) and sql[index + 1] == "'":
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char in ('"', "`"):
+            quote = char
+            index += 1
+            value = []
+            while index < len(sql):
+                if sql[index] == quote:
+                    if index + 1 < len(sql) and sql[index + 1] == quote:
+                        value.append(quote)
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                value.append(sql[index])
+                index += 1
+            tokens.append(("\x00" + "".join(value), depth))
+            continue
+        if char == "[":
+            end = sql.find("]", index + 1)
+            if end < 0:
+                return tokens
+            tokens.append(("\x00" + sql[index + 1:end], depth))
+            index = end + 1
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if char == ".":
+            tokens.append((char, depth))
+            index += 1
+            continue
+        if char.isalpha() or char in "_$":
+            end = index + 1
+            while end < len(sql) and (sql[end].isalnum() or sql[end] in "_$"):
+                end += 1
+            tokens.append((sql[index:end], depth))
+            index = end
+            continue
+        index += 1
+    return tokens
+
+
+def _trace_write_table(sql: str) -> str:
+    """Return the target of a traced top-level DML statement, if any."""
+    tokens = _sql_tokens(sql)
+    first = next(
+        (_token_text(token).upper() for token, depth in tokens if depth == 0),
+        "",
+    )
+    if first not in {"WITH", "INSERT", "REPLACE", "UPDATE", "DELETE"}:
+        return ""
+    for index, (word, depth) in enumerate(tokens):
+        text = _token_text(word)
+        if depth != 0 or word.startswith("\x00") or text.upper() not in {"INSERT", "REPLACE", "UPDATE", "DELETE"}:
+            continue
+        operation = text.upper()
+        next_index = index + 1
+        if operation in {"INSERT", "UPDATE"} and next_index < len(tokens):
+            if tokens[next_index][1] == 0 and _token_text(tokens[next_index][0]).upper() == "OR":
+                next_index += 2  # conflict policy, e.g. OR ABORT/REPLACE
+        keyword = "FROM" if operation == "DELETE" else "INTO" if operation in {"INSERT", "REPLACE"} else None
+        if keyword is not None:
+            if next_index >= len(tokens) or tokens[next_index][1] != 0:
+                return ""
+            if _token_text(tokens[next_index][0]).upper() != keyword:
+                return ""
+            next_index += 1
+        if next_index >= len(tokens) or tokens[next_index][1] != 0:
+            return ""
+        table = _token_text(tokens[next_index][0])
+        if next_index + 2 < len(tokens) and tokens[next_index + 1][0] == ".":
+            table = _token_text(tokens[next_index + 2][0])
+        return table.lower()
+    return ""
+
+
 def install_evidence_trace(conn: sqlite3.Connection) -> list[tuple[str, bool, str]]:
     """Trace executed writes; this intentionally observes rather than blocks."""
     state = {"tracking": False}
     writes: list[tuple[str, bool, str]] = []
-    table_re = re.compile(
-        r"^(?:(?:INSERT(?:\s+OR\s+(?:IGNORE|REPLACE))?\s+INTO)|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+"
-        r"(?:(?:main|temp)\.)?(?:\"([^\"]+)\"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))",
-        re.I,
-    )
 
     def trace(sql: str) -> None:
         normalized = " ".join(sql.strip().split())
-        upper = normalized.upper()
-        if "ROLLBACK" in upper or upper in {"COMMIT", "END"}:
+        tokens = _sql_tokens(sql)
+        first = next((_token_text(token).upper() for token, depth in tokens if depth == 0), "")
+        if first in {"ROLLBACK", "COMMIT", "END"}:
             state["tracking"] = False
-        m = table_re.match(normalized)
-        table = next((group for group in m.groups() if group is not None), "").lower() if m else ""
+        table = _trace_write_table(sql)
         if table == "zc_tracking":
-            state["tracking"] = upper.startswith("INSERT") or upper.startswith("REPLACE")
+            state["tracking"] = first in {"INSERT", "REPLACE"}
         elif table in EVIDENCE_TABLES:
             writes.append((table, state["tracking"], normalized))
 
@@ -47,6 +161,38 @@ def install_evidence_trace(conn: sqlite3.Connection) -> list[tuple[str, bool, st
 
 
 class ChangeCursorAuthorizerTests(ChangeCursorSupport, unittest.TestCase):
+    def test_conflict_and_cte_write_forms_are_detected_without_literal_false_positives(self) -> None:
+        self._seed()
+        conn = connect(self.db)
+        try:
+            writes = install_evidence_trace(conn)
+            conn.execute(
+                "INSERT OR ABORT INTO actors(login, html_url, is_bot) VALUES (?, ?, ?)",
+                ("conflict-abort", None, 0),
+            )
+            conn.execute(
+                "UPDATE OR REPLACE main.items SET title = title "
+                "WHERE repo = ? AND number = 1",
+                (REPO,),
+            )
+            conn.execute(
+                "WITH doomed AS (SELECT pk FROM comments WHERE repo = ?) "
+                "DELETE FROM comments WHERE pk IN (SELECT pk FROM doomed)",
+                (REPO,),
+            )
+            conn.execute(
+                "WITH literal(value) AS (VALUES ('DELETE FROM items')) "
+                "SELECT value FROM literal"
+            ).fetchone()
+            evidence = [row for row in writes if row[0] in EVIDENCE_TABLES]
+            self.assertEqual({table for table, _tracked, _sql in evidence}, {"actors", "items", "comments"})
+            self.assertTrue(all(not tracked for _table, tracked, _sql in evidence))
+            self.assertTrue(any("INSERT OR ABORT" in sql for _table, _tracked, sql in evidence))
+            self.assertTrue(any("UPDATE OR REPLACE" in sql for _table, _tracked, sql in evidence))
+            self.assertTrue(any(sql.startswith("WITH doomed") for _table, _tracked, sql in evidence))
+        finally:
+            conn.close()
+
     def test_direct_evidence_write_is_detected_outside_tracking(self) -> None:
         self._seed()
         conn = connect(self.db)

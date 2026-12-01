@@ -77,4 +77,3 @@ class ChangeCursorConfigTests(ChangeCursorSupport, unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertEqual(payload["error"]["code"], "reset_required", payload)
         self.assertEqual(payload["error"]["reason"], "divergent")
-

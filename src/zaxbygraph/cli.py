@@ -1648,7 +1648,23 @@ def cmd_changes(args: argparse.Namespace) -> int:
             emit_result(args, None, conn=conn, slug=repo, db_path=db_path,
                         error=error, identity=False)
             return 2 if exc.code in ("bad_request", "not_initialized") else 1
-        emit_result(args, data, conn=conn, slug=repo, db_path=db_path)
+        except sqlite3.Error as exc:
+            return emit_failure(
+                args,
+                1,
+                f"store unreadable: {exc}",
+                slug=repo,
+                db_path=db_path,
+                code_key="store_unreadable",
+            )
+        emit_result(
+            args,
+            data,
+            conn=conn,
+            slug=repo,
+            db_path=db_path,
+            truncated=bool(data.get("has_more")),
+        )
         return 0
     finally:
         conn.close()

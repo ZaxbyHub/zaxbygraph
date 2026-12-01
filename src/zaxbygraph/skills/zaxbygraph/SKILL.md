@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.7.0 hash=489a45dc9ef76d53a9c0eaa6d19e00dc27a8fa2f357ed940107b7b657ed511e1 -->
+<!-- zaxbygraph skill-version: 0.7.0 hash=73d49ae1699adc3416f160af0f174c953bc45457935cad644ee15e830f60ed13 -->
 
 # ZaxbyGraph
 
@@ -588,7 +588,8 @@ Use `zaxbygraph changes --repo OWNER/REPO` (or MCP tool `changes`) to poll
 compact evidence invalidations. Bootstrap with no cursor: an empty `--since`
 returns no history and positions `next_cursor` at the current head. Store that
 cursor for the next call. Events identify possibly affected items/facets; they
-are not row-level proof. Fetch details with `item`. Never treat external raw
+are not row-level proof. Fetch details with the CLI command `zaxbygraph item`
+or the MCP tool `get_item`. Never treat external raw
 SQLite writes as tracked; they are unsupported and invalidate feed
 trustworthiness. The implementation does not detect them, so do not rely on
 the feed afterward until its identity has been reset.

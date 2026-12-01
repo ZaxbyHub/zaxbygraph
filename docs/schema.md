@@ -642,7 +642,7 @@ can disagree with its live `counts[]` for the same reason.
 
 ### Schema versions and migrations
 
-`PRAGMA user_version` is the authoritative schema state (currently `12`). The
+`PRAGMA user_version` is the authoritative schema state (currently `13`). The
 `meta.schema_version` row is informational only. `init_schema` (which runs
 the migration chain) executes only on a WRITABLE open: a `sync`, an
 MCP-triggered sync, or `doctor --consolidate` (adoption migrates its temp
@@ -778,6 +778,47 @@ of `items`/`comments` happens. The migration runs per-statement (never
 own `BEGIN IMMEDIATE`, so an interrupted rebuild rolls back whole and
 re-runs. Stemming is why this matters: `reconnect` matches
 `reconnection`/`reconnecting` only after the rebuild.
+
+Migration 12→13 adds the tracked change-notification feed (issue #110). It
+creates `change_repos`, which stores one epoch, head, and retention anchor per
+repository, and `change_events`, which stores compact invalidations keyed by
+repository and sequence. Existing repositories receive a fresh epoch and a
+genesis head/horizon anchor; the migration does not fabricate historical
+events. The migration is transactional and idempotent, and a reset rotates
+the affected repository's epoch while pruning its journal.
+
+The v13 feed tables are deliberately omitted from snapshots and exports: an
+adopted copy reinitializes its feed identity rather than presenting imported
+events as locally tracked history. Their columns are:
+
+`change_repos` — one row per repository:
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `repo` | TEXT | Lowercase `OWNER/REPO`; primary key. |
+| `epoch` | TEXT | Opaque repository-feed generation identifier. |
+| `head_seq` | INTEGER | Latest committed event sequence for this epoch. |
+| `head_digest` | TEXT | Chain digest at `head_seq`. |
+| `horizon_seq` | INTEGER | Oldest retained sequence anchor. |
+| `horizon_digest` | TEXT | Chain digest at `horizon_seq`. |
+| `comparison_digest` | BLOB | Internal comparison fingerprint; may be `NULL`. |
+
+`change_events` — one row per committed feed event:
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `repo` | TEXT | Lowercase repository slug; part of the primary key. |
+| `sequence` | INTEGER | Monotonic sequence within the repository epoch; part of the primary key. |
+| `batch_id` | TEXT | Transaction-batch identifier. |
+| `batch_complete` | INTEGER | `0` until the event closes the batch, otherwise `1`. |
+| `observed_at` | TEXT | UTC observation timestamp. |
+| `number` | INTEGER | Affected issue/PR number. |
+| `kind` | TEXT | Item kind, or `NULL` when unavailable. |
+| `open_before` | INTEGER | Whether the item was open before the mutation (`0`/`1`). |
+| `open_after` | INTEGER | Whether the item was open after the mutation (`0`/`1`). |
+| `facets` | TEXT | Bounded JSON list of affected evidence facets. |
+| `invalidation` | INTEGER | Whether the event invalidates the item’s cached evidence (`0`/`1`). |
+| `chain_digest` | TEXT | Digest chaining this event into the repository feed. |
 
 ### Identity and the watermark
 
@@ -1090,7 +1131,7 @@ never-stored invariants as their #29 siblings. Every result carries
   one read snapshot with the metrics. Stores below the export floor or ahead
   of this build report `corpus_sha256: null` with a `store_too_old` /
   `store_too_new` label instead.
-# Change notification feed
+## Change notification feed
 
 The v13 change feed stores compact notifications for evidence mutations made
 through zaxbygraph's supported writer paths. It is a tracked-writer protocol,

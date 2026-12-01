@@ -17,9 +17,13 @@ class ChangeCursorV13ShapeTests(ChangeCursorSupport, unittest.TestCase):
                 "SELECT epoch, head_seq, head_digest, horizon_seq, horizon_digest "
                 "FROM change_repos WHERE repo = ?", (REPO,)
             ).fetchone()
-            event_count = conn.execute(
-                "SELECT COUNT(*) FROM change_events WHERE repo = ?", (REPO,)
-            ).fetchone()[0]
+            before_events = [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT * FROM change_events WHERE repo = ? "
+                    "ORDER BY repo, sequence", (REPO,)
+                )
+            ]
             self.assertIsNotNone(before)
 
             # Recreate the shape emitted by an unreleased v13 build that did
@@ -57,10 +61,14 @@ class ChangeCursorV13ShapeTests(ChangeCursorSupport, unittest.TestCase):
             ).fetchone()
             self.assertEqual(tuple(after), tuple(before))
             self.assertEqual(
-                conn.execute(
-                    "SELECT COUNT(*) FROM change_events WHERE repo = ?", (REPO,)
-                ).fetchone()[0],
-                event_count,
+                [
+                    tuple(row)
+                    for row in conn.execute(
+                        "SELECT * FROM change_events WHERE repo = ? "
+                        "ORDER BY repo, sequence", (REPO,)
+                    )
+                ],
+                before_events,
             )
         finally:
             conn.close()

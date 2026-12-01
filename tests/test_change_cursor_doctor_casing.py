@@ -1,4 +1,9 @@
-"""Doctor's whole-store case fold must invalidate affected change feeds."""
+"""Doctor's whole-store case fold must invalidate affected change feeds.
+
+The invalidation may rotate the affected repository epoch (the current
+implementation) or publish a conservative invalidation event; both are safe
+consumer-visible outcomes for a repository whose evidence identity changed.
+"""
 from __future__ import annotations
 
 import unittest
@@ -59,7 +64,13 @@ class DoctorCaseFoldCursorTests(ChangeCursorSupport, unittest.TestCase):
         if code:
             self.assertEqual(result.get("error", {}).get("code"), "reset_required")
         else:
-            self.assertIn(2, {event["number"] for event in self._data(result)["events"]}, err)
+            events = self._data(result)["events"]
+            affected = [event for event in events if event["number"] == 2]
+            self.assertTrue(affected, err)
+            self.assertTrue(
+                all(event.get("invalidation") for event in affected),
+                "case-fold fallback events must be conservative invalidations",
+            )
 
         code, result, err = self._changes(untouched_cursor, repo=UNTOUCHED)
         self.assertEqual(code, 0, err)

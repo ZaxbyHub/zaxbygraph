@@ -1153,6 +1153,10 @@ def migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(repo, src_type, src_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(repo, dst_type, dst_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_rel ON edges(rel)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_edges_repo_rel_dst "
+        "ON edges(repo, rel, dst_type, dst_id)"
+    )
     # The merge-commit lookup (issue #6's symmetric closes derivation) runs
     # once per commit-closed timeline event; without this index each lookup
     # scans every item row in the repo. Fresh databases get the same index
@@ -2193,6 +2197,20 @@ _TABLE_INTRODUCED_VERSION = {
 }
 
 
+def _ensure_actor_discovery_indexes(conn: sqlite3.Connection) -> None:
+    """Converge unreleased-v13 stores after any legacy edges-table rebuild."""
+    for sql in (
+        "CREATE INDEX IF NOT EXISTS idx_items_author_repo_number ON items(author, repo, number)",
+        "CREATE INDEX IF NOT EXISTS idx_items_merged_by_repo_number ON items(merged_by, repo, number)",
+        "CREATE INDEX IF NOT EXISTS idx_comments_author_repo_number ON comments(author, repo, number)",
+        "CREATE INDEX IF NOT EXISTS idx_reviews_author_repo_number ON reviews(author, repo, number)",
+        "CREATE INDEX IF NOT EXISTS idx_assignees_login_repo_number ON assignees(login, repo, number)",
+        "CREATE INDEX IF NOT EXISTS idx_edges_actor_src_lookup ON edges(src_type, src_id, dst_type, repo, dst_id)",
+        "CREATE INDEX IF NOT EXISTS idx_edges_actor_dst_lookup ON edges(dst_type, dst_id, src_type, repo, src_id)",
+    ):
+        conn.execute(sql)
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if version > CURRENT_USER_VERSION:
@@ -2220,6 +2238,17 @@ def init_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_items_repo_merged_by "
         "ON items(repo, merged_by, number)"
     )
+    # schema.sql creates this before migrations, but v4->v5 rebuilds edges
+    # and drops every index attached to the old table.  Converge both a fresh
+    # upgrade and a store stamped current by an earlier affected build.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_edges_repo_rel_dst "
+        "ON edges(repo, rel, dst_type, dst_id)"
+    )
+    # schema.sql executes before migrations; a v4->v5 edge rebuild drops its
+    # freshly-created indexes.  This v13 convergence is intentionally
+    # post-chain so unreleased intermediate v13 stores gain the same shape.
+    _ensure_actor_discovery_indexes(conn)
     conn.commit()
     # v12 shape convergence for a store stamped 12 by an INTERMEDIATE build
     # of this same unreleased slot: that build's CREATE TABLE IF NOT EXISTS

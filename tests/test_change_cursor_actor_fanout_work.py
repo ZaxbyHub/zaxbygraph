@@ -80,10 +80,7 @@ class ActorFanoutWorkTests(ChangeCursorSupport, unittest.TestCase):
         self.conn.commit()
         self.conn.execute("BEGIN")
         try:
-            try:
-                rows = list(changes._actor_refs(self.conn, "alice", REPO, 2))
-            except changes.TrackerCapacity:
-                return  # A bounded conservative reset is also correct.
+            rows = list(changes._actor_refs(self.conn, "alice", REPO, 2))
             self.assertEqual({row[0] for row in rows}, {1, 2})
             self.assertEqual(len(rows), 2, "duplicate references collapse to owners")
         finally:

@@ -1253,7 +1253,10 @@ class MigrationTests(unittest.TestCase):
         )
         # row COUNT preserved through the rebuild
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0], 4)
-        # the three v4 indexes were recreated on the rebuilt table
+        # Every current edge lookup index must survive the v4->v5 table
+        # rebuild.  schema.sql created the reverse commit lookup index before
+        # the migration ran, so it is specifically easy to lose with the old
+        # table unless the migration recreates it too.
         self.assertEqual(
             sorted(
                 r[0]
@@ -1262,7 +1265,29 @@ class MigrationTests(unittest.TestCase):
                     " AND tbl_name = 'edges' AND name LIKE 'idx_edges%'"
                 )
             ),
-            ["idx_edges_dst", "idx_edges_rel", "idx_edges_src"],
+            [
+                "idx_edges_actor_dst_lookup",
+                "idx_edges_actor_src_lookup",
+                "idx_edges_dst",
+                "idx_edges_rel",
+                "idx_edges_repo_rel_dst",
+                "idx_edges_src",
+            ],
+        )
+        self.assertEqual(
+            [r[2] for r in conn.execute("PRAGMA index_info(idx_edges_repo_rel_dst)")],
+            ["repo", "rel", "dst_type", "dst_id"],
+        )
+        # store.upsert_item uses this exact forced lookup while reconciling a
+        # PR merge with prior timeline-derived close-by-commit evidence.
+        self.assertEqual(
+            conn.execute(
+                "SELECT src_id FROM edges INDEXED BY idx_edges_repo_rel_dst "
+                "WHERE repo = ? AND rel = 'closed_by_commit' "
+                "AND dst_type = 'commit' AND dst_id = ? AND src_id != ?",
+                ("zaxbyhub/zaxbygraph", "abc", "1"),
+            ).fetchall(),
+            [],
         )
         # idempotent: a second init_schema neither fails nor duplicates
         init_schema(conn)

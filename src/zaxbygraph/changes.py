@@ -141,7 +141,8 @@ def _decode_cursor(token: str) -> tuple:
         raise ValueError("invalid cursor")
     raw = base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True)
     value = json.loads(raw.decode("ascii"))
-    if (not isinstance(value, list) or len(value) != 5 or value[0] != 1
+    if (not isinstance(value, list) or len(value) != 5 or type(value[0]) is not int
+            or value[0] != 1
             or not isinstance(value[1], str) or not isinstance(value[2], str)
             or type(value[3]) is not int or value[3] < 0
             or not isinstance(value[4], str)
@@ -334,6 +335,8 @@ _TRACKER_ACTOR_BUDGET = 10000
 _TRACKER_SCAN_ROW_BUDGET = 100000
 _TRACKER_OLD_REF_BUDGET = 100000
 _TRACKER_OLD_REF_BYTES = 8 * 1024 * 1024
+_TRACKER_ACTOR_REPO_BUDGET = 10000
+_TRACKER_ACTOR_REPO_BYTES = 8 * 1024 * 1024
 
 
 def _fanout_cap() -> int:
@@ -355,11 +358,13 @@ def begin_tracking(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS zc_actor (login TEXT PRIMARY KEY, snapshot TEXT NOT NULL)")
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS zc_actor_refs (login TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT, is_open INTEGER NOT NULL, PRIMARY KEY(login, repo, number))")
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS zc_actor_overflow (login TEXT NOT NULL, repo TEXT NOT NULL, PRIMARY KEY(login, repo))")
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS zc_actor_repos (login TEXT NOT NULL, repo TEXT NOT NULL, PRIMARY KEY(login, repo))")
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS zc_old_actor_refs (login TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT, is_open INTEGER NOT NULL, PRIMARY KEY(login, repo, number))")
     conn.execute("DELETE FROM zc_old_actor_refs")
     conn.execute("DELETE FROM zc_actor")
     conn.execute("DELETE FROM zc_actor_refs")
     conn.execute("DELETE FROM zc_actor_overflow")
+    conn.execute("DELETE FROM zc_actor_repos")
 
 
 def _actor_refs(conn: sqlite3.Connection, login: str, repo: str, cap: int):
@@ -418,21 +423,62 @@ def _actor_refs(conn: sqlite3.Connection, login: str, repo: str, cap: int):
 
 
 def _actor_repos(conn: sqlite3.Connection, login: str):
-    """Visit repos by indexed keyset without materializing a global UNION."""
-    last = ""
-    while True:
-        row = conn.execute(
-            "SELECT MIN(repo) FROM ("
-            "SELECT (SELECT repo FROM sync_state WHERE repo > ? ORDER BY repo LIMIT 1) AS repo "
-            "UNION ALL SELECT (SELECT repo FROM change_repos WHERE repo > ? ORDER BY repo LIMIT 1) "
-            "UNION ALL SELECT (SELECT repo FROM zc_old_actor_refs "
-            "WHERE login = ? AND repo > ? ORDER BY repo LIMIT 1))",
-            (last, last, login, last),
-        ).fetchone()
-        if row is None or row[0] is None:
-            return
-        last = row[0]
-        yield last
+    """Return only repos carrying an old or current reference to ``login``.
+
+    The actor table is global, but its change feed is repo-local.  Scanning
+    every initialized repo and probing all seven ownership paths per repo
+    turns one profile update into unbounded unrelated work.  The TEMP set is
+    transaction/savepoint scoped; rows removed earlier in this transaction
+    enter through ``zc_old_actor_refs`` and therefore remain candidates.
+    """
+    sources = (
+        ("SELECT substr(repo, 1, 4097), length(CAST(repo AS BLOB)) FROM items "
+         "INDEXED BY idx_items_author_repo_number WHERE author = ?", (login,)),
+        ("SELECT substr(repo, 1, 4097), length(CAST(repo AS BLOB)) FROM items "
+         "INDEXED BY idx_items_merged_by_repo_number WHERE merged_by = ?", (login,)),
+        ("SELECT substr(repo, 1, 4097), length(CAST(repo AS BLOB)) FROM comments "
+         "INDEXED BY idx_comments_author_repo_number WHERE author = ?", (login,)),
+        ("SELECT substr(repo, 1, 4097), length(CAST(repo AS BLOB)) FROM reviews "
+         "INDEXED BY idx_reviews_author_repo_number WHERE author = ?", (login,)),
+        ("SELECT substr(repo, 1, 4097), length(CAST(repo AS BLOB)) FROM assignees "
+         "INDEXED BY idx_assignees_login_repo_number WHERE login = ?", (login,)),
+        ("SELECT substr(repo, 1, 4097), length(CAST(repo AS BLOB)) FROM edges "
+         "INDEXED BY idx_edges_actor_src_lookup "
+         "WHERE src_type = 'actor' AND src_id = ? AND dst_type = 'item'", (login,)),
+        ("SELECT substr(repo, 1, 4097), length(CAST(repo AS BLOB)) FROM edges "
+         "INDEXED BY idx_edges_actor_dst_lookup "
+         "WHERE dst_type = 'actor' AND dst_id = ? AND src_type = 'item'", (login,)),
+        ("SELECT substr(repo, 1, 4097), length(CAST(repo AS BLOB)) "
+         "FROM zc_old_actor_refs WHERE login = ?", (login,)),
+    )
+    conn.execute("DELETE FROM zc_actor_repos WHERE login = ?", (login,))
+    scanned = retained = retained_bytes = 0
+    for sql, params in sources:
+        remaining = max(0, _TRACKER_SCAN_ROW_BUDGET - scanned)
+        cursor = conn.execute(sql + " LIMIT ?", (*params, remaining + 1))
+        try:
+            for repo, repo_bytes in cursor:
+                scanned += 1
+                if scanned > _TRACKER_SCAN_ROW_BUDGET:
+                    raise TrackerCapacity("change tracker actor repository scan budget exceeded")
+                if (not isinstance(repo, str) or not isinstance(repo_bytes, int)
+                        or repo_bytes < 0 or repo_bytes > 4096):
+                    raise TrackerCapacity("invalid actor reference repository")
+                inserted = conn.execute(
+                    "INSERT OR IGNORE INTO zc_actor_repos VALUES (?, ?)", (login, repo)
+                ).rowcount
+                if inserted:
+                    retained += 1
+                    retained_bytes += repo_bytes + len(login.encode("utf-8")) + 32
+                    if (retained > _TRACKER_ACTOR_REPO_BUDGET
+                            or retained_bytes > _TRACKER_ACTOR_REPO_BYTES):
+                        raise TrackerCapacity("change tracker actor repository budget exceeded")
+        finally:
+            cursor.close()
+    for (repo,) in conn.execute(
+        "SELECT repo FROM zc_actor_repos WHERE login = ? ORDER BY repo", (login,)
+    ):
+        yield repo
 
 
 def _actor_value(conn: sqlite3.Connection, login: str) -> str:

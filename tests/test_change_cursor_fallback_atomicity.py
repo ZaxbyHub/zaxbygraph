@@ -27,6 +27,28 @@ class ChangeCursorFallbackAtomicityTests(ChangeCursorSupport, unittest.TestCase)
         self.assertEqual(data["events"], [])
         self.assertEqual(data["next_cursor"], cursor)
 
+    def _event_rows(self, conn):
+        return [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT * FROM change_events WHERE repo = ? ORDER BY sequence",
+                (REPO,),
+            )
+        ]
+
+    def _assert_event_rows_unchanged(self, conn, before) -> None:
+        self.assertEqual(self._event_rows(conn), before)
+
+    def _assert_tracker_state_cleared(self, conn) -> None:
+        self.assertFalse(change_tracking.active(conn))
+        self.assertEqual(
+            conn.execute(
+                "SELECT COUNT(*) FROM sqlite_temp_master "
+                "WHERE name IN ('zc_tracking', 'zc_items')"
+            ).fetchone()[0],
+            0,
+        )
+
     def test_actor_change_reverted_after_capacity_replay_does_not_reset(self) -> None:
         self._seed()
         cursor = self._head()
@@ -78,6 +100,11 @@ class ChangeCursorFallbackAtomicityTests(ChangeCursorSupport, unittest.TestCase)
         calls = []
         try:
             conn.execute("BEGIN IMMEDIATE")
+            before_events = self._event_rows(conn)
+            original_title = conn.execute(
+                "SELECT title FROM items WHERE repo = ? AND number = ?",
+                (REPO, 1),
+            ).fetchone()[0]
 
             def mutate_then_fail():
                 calls.append("called")
@@ -94,6 +121,19 @@ class ChangeCursorFallbackAtomicityTests(ChangeCursorSupport, unittest.TestCase)
             with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
                 change_tracking.run_tracked(conn, mutate_then_fail)
             self.assertEqual(len(calls), 1)
+            # The caller may catch the failure and commit its outer
+            # transaction.  Savepoint rollback therefore has to be complete
+            # before this test performs the outer rollback.
+            self.assertTrue(conn.in_transaction)
+            self.assertEqual(
+                conn.execute(
+                    "SELECT title FROM items WHERE repo = ? AND number = ?",
+                    (REPO, 1),
+                ).fetchone()[0],
+                original_title,
+            )
+            self._assert_event_rows_unchanged(conn, before_events)
+            self._assert_tracker_state_cleared(conn)
             conn.rollback()
             self._assert_no_comparison_digest(conn)
             self.assertEqual(
@@ -114,6 +154,11 @@ class ChangeCursorFallbackAtomicityTests(ChangeCursorSupport, unittest.TestCase)
         real_append = changes.append_events
         try:
             conn.execute("BEGIN IMMEDIATE")
+            before_events = self._event_rows(conn)
+            original_title = conn.execute(
+                "SELECT title FROM items WHERE repo = ? AND number = ?",
+                (REPO, 1),
+            ).fetchone()[0]
 
             def append_then_fail(db, repo, rows):
                 real_append(db, repo, rows)
@@ -131,6 +176,19 @@ class ChangeCursorFallbackAtomicityTests(ChangeCursorSupport, unittest.TestCase)
                 with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
                     change_tracking.run_tracked(conn, mutate_title)
             self.assertEqual(len(calls), 1)
+            # append_events ran before the injected error; the inner
+            # savepoint must remove that event and the evidence mutation while
+            # the caller's transaction is still open.
+            self.assertTrue(conn.in_transaction)
+            self.assertEqual(
+                conn.execute(
+                    "SELECT title FROM items WHERE repo = ? AND number = ?",
+                    (REPO, 1),
+                ).fetchone()[0],
+                original_title,
+            )
+            self._assert_event_rows_unchanged(conn, before_events)
+            self._assert_tracker_state_cleared(conn)
             conn.rollback()
             self._assert_no_comparison_digest(conn)
             self.assertEqual(
