@@ -12,6 +12,28 @@ class TrackerCapacity(sqlite3.OperationalError):
     """A deliberate tracker capacity limit, distinct from SQLite faults."""
 
 
+class ChangeConfigError(ValueError):
+    """A caller-fixable change-feed configuration error."""
+
+
+def change_retention() -> int:
+    """Read and validate the per-repository journal retention setting."""
+    import os
+
+    value = os.environ.get("ZAXBYGRAPH_CHANGE_RETENTION", "10000")
+    try:
+        retention = int(value)
+    except (ValueError, TypeError):
+        raise ChangeConfigError(
+            "ZAXBYGRAPH_CHANGE_RETENTION must be a positive integer"
+        ) from None
+    if not 1 <= retention <= 1000000:
+        raise ChangeConfigError(
+            "ZAXBYGRAPH_CHANGE_RETENTION must be between 1 and 1000000"
+        )
+    return retention
+
+
 def migrate_v13(conn: sqlite3.Connection) -> None:
     """Install feed storage and seed existing repositories without history."""
     conn.execute("""
@@ -135,6 +157,7 @@ def read_changes(conn: sqlite3.Connection, repo: str, since: str | None = None,
     """Read one pinned snapshot; the cursor advances over filtered records."""
     import hmac
     import json
+    import re
 
     # Bound both cursor encoding and the repo field in a minimum-size page.
     # This applies only to the feed, leaving existing repo validation intact.
@@ -192,7 +215,9 @@ def read_changes(conn: sqlite3.Connection, repo: str, since: str | None = None,
         else:
             found = conn.execute("SELECT chain_digest FROM change_events WHERE repo = ? AND sequence = ?", (repo, seq)).fetchone()
             expected = found[0] if found else ""
-        if not hmac.compare_digest(digest, expected):
+        if (not isinstance(expected, str)
+                or re.fullmatch(r"[0-9a-f]{64}", expected) is None
+                or not hmac.compare_digest(digest, expected)):
             raise ChangeError("reset_required", "Change cursor diverges from this store.", reason="divergent")
         result["next_cursor"] = since
         scanned = 0
@@ -241,19 +266,12 @@ def append_events(conn: sqlite3.Connection, repo: str, events: list[dict]) -> No
     import datetime
     import hashlib
     import json
-    import os
 
     if not conn.in_transaction:
         raise ValueError("append_events requires an active transaction")
     if not events:
         return
-    value = os.environ.get("ZAXBYGRAPH_CHANGE_RETENTION", "10000")
-    try:
-        retention = int(value)
-    except (ValueError, TypeError):
-        raise ValueError("ZAXBYGRAPH_CHANGE_RETENTION must be a positive integer") from None
-    if not 1 <= retention <= 1000000:
-        raise ValueError("ZAXBYGRAPH_CHANGE_RETENTION must be between 1 and 1000000")
+    retention = change_retention()
     if len(events) > retention:
         reset_repo(conn, repo)
         return

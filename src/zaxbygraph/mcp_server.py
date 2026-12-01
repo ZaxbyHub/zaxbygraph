@@ -48,6 +48,7 @@ import urllib.request
 from pathlib import Path
 
 from zaxbygraph import __version__
+from zaxbygraph import changes
 from zaxbygraph.cli import (
     _brief_query,
     _bundle_query,
@@ -1443,6 +1444,13 @@ def _tool_sql(arguments: dict, ctx) -> dict:
 
 
 def _tool_sync(arguments: dict, ctx) -> dict:
+    try:
+        changes.change_retention()
+    except changes.ChangeConfigError as exc:
+        raise ToolError(
+            "config_error", str(exc),
+            hint="set ZAXBYGRAPH_CHANGE_RETENTION to an integer from 1 through 1000000",
+        ) from exc
     slug, db_path = _resolve_target(arguments, ctx)
     # The sync tool is the one explicit write surface: it may create what
     # a sync would create (cmd_sync's connect() does the same mkdir).

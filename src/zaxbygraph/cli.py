@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from zaxbygraph import __version__
+from zaxbygraph import changes
 from zaxbygraph import claims as claims_mod
 from zaxbygraph import derive
 from zaxbygraph import export
@@ -1200,6 +1201,13 @@ def _run_read(args: argparse.Namespace, query_fn, *extra) -> int:
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
+    try:
+        changes.change_retention()
+    except changes.ChangeConfigError as exc:
+        return emit_failure(
+            args, 2, str(exc), code_key="config_error",
+            hint="set ZAXBYGRAPH_CHANGE_RETENTION to an integer from 1 through 1000000",
+        )
     numbers: list[int] | None = None
     numbers_raw = getattr(args, "numbers", None)
     if numbers_raw is not None:

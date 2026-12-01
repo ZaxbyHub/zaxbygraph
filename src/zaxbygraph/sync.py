@@ -1773,6 +1773,9 @@ def sync_repo(
     built from (`graphql`/`rest`) and is what the result's `source` key
     reports; None (the default) keeps the historical answer, which reports
     `graphql` unless the run itself degraded to REST."""
+    # Fail before state creation, source access, or any evidence mutation. This
+    # is a caller-fixable configuration error, not a failed sync to record.
+    changes.change_retention()
     # Everything that touches the database lives inside the try: the recorder
     # must see prologue failures too (force reset, state-row ensure, pending
     # marker) — a lock or disk fault landing there is still a failed sync and
