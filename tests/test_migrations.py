@@ -1643,7 +1643,9 @@ class FoldCoverageCensusTests(unittest.TestCase):
             if re.search(r"^\s*repo\s+TEXT", body, re.M)
             and re.search(r"^\s*number\s+INTEGER", body, re.M)
         }
-        covered = set(_LOSER_CHILD_TABLES) | {"items", "edges"}
+        # change_events is a hash-chained repository journal, not an item
+        # child: affected feeds reset as a whole instead of deleting one row.
+        covered = set(_LOSER_CHILD_TABLES) | {"items", "edges", "change_events"}
         self.assertEqual(
             number_scoped - covered,
             set(),
@@ -1676,6 +1678,7 @@ class FoldCoverageCensusTests(unittest.TestCase):
             "reviews": "lowered by UPDATE; reviews.id is the PK",
             "edges": "folded separately (shape-aware clause + closes handling)",
             "items": "the fold's subject",
+            "change_events": "hash-chained feed; affected identities reset as a whole",
         }
         uncovered = number_scoped - folded - set(exempt)
         self.assertEqual(uncovered, set(), f"uncovered tables: {uncovered}")

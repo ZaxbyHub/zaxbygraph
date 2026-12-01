@@ -996,7 +996,9 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
     finally:
         ro.close()
 
-def _open_for_read(args: argparse.Namespace) -> tuple[sqlite3.Connection, str | None, Path]:
+def _open_for_read(
+    args: argparse.Namespace, *, allow_uninitialized: bool = False
+) -> tuple[sqlite3.Connection, str | None, Path]:
     """Resolution + corpus guards for every read command (issue #2 AC3/AC4).
 
     Returns (readonly connection, repo-or-None, resolved path). Never
@@ -1100,13 +1102,13 @@ def _open_for_read(args: argparse.Namespace) -> tuple[sqlite3.Connection, str | 
             # no_corpus on every read — decided by the shared corpus_state
             # helper, never the lagging item_count snapshot.
             live_items, last_full_sync_at = corpus_state(conn, slug)
-            if live_items == 0 and last_full_sync_at is None:
+            if not allow_uninitialized and live_items == 0 and last_full_sync_at is None:
                 raise _ReadFailure(
                     3,
                     f"no graph for {slug}; resolved database: {db_path}; "
                     f"run: zaxbygraph sync --repo {slug}",
                 )
-        else:
+        elif not allow_uninitialized:
             others = [
                 r["repo"] for r in conn.execute("SELECT repo FROM sync_state ORDER BY repo")
             ]
@@ -1608,6 +1610,40 @@ def cmd_churn(args: argparse.Namespace) -> int:
         return churn(conn, limit, merged_only=merged_only, repo=repo)
 
     return _run_read(args, _query)
+
+
+def cmd_changes(args: argparse.Namespace) -> int:
+    from zaxbygraph import changes
+
+    if _format_of(args) == "jsonl" or _fields_of(args):
+        return emit_failure(args, 2, "changes requires its cursor and batch metadata; --fields and jsonl are unavailable")
+    repo = None
+    db_path = None
+    try:
+        conn, repo, db_path = _open_for_read(args, allow_uninitialized=True)
+    except _ReadFailure as exc:
+        return emit_failure(args, exc.code, exc.message,
+                            slug=getattr(args, "repo", None),
+                            db_path=getattr(args, "db", None), code_key=exc.code_key)
+    try:
+        if not repo:
+            return emit_failure(args, 2, "changes requires a repository", slug=repo,
+                                db_path=db_path, code_key="repo_required", conn=conn)
+        try:
+            data = changes.read_changes(conn, repo, since=args.since, limit=args.limit,
+                                        scan_budget=args.scan_budget, item=args.item,
+                                        open_only=args.open, max_bytes=args.max_bytes)
+        except changes.ChangeError as exc:
+            error = _error_for(exc.code, exc.message, exc.hint)
+            if exc.details:
+                error.update(exc.details)
+            emit_result(args, None, conn=conn, slug=repo, db_path=db_path,
+                        error=error, identity=False)
+            return 2 if exc.code in ("bad_request", "not_initialized") else 1
+        emit_result(args, data, conn=conn, slug=repo, db_path=db_path)
+        return 0
+    finally:
+        conn.close()
 
 
 def cmd_open(args: argparse.Namespace) -> int:
@@ -3925,6 +3961,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_common(sp, max_age=True)
     sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("changes", help="Read compact evidence change notifications")
+    add_common(sp)
+    sp.add_argument("--since", default="", help="Opaque cursor; empty starts at the current head")
+    sp.add_argument("--limit", type=int, default=100, help="Maximum events per page")
+    sp.add_argument("--scan-budget", type=int, default=None, help="Maximum journal rows scanned")
+    sp.add_argument("--max-bytes", type=int, default=None, help="Maximum serialized event bytes")
+    sp.add_argument("--item", type=int, default=None, help="Filter to one item number")
+    sp.add_argument("--open", action="store_true", help="Include events open before or after the change")
+    sp.set_defaults(func=cmd_changes)
 
     sp = sub.add_parser(
         "search",

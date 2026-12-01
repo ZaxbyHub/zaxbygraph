@@ -17,8 +17,8 @@ AC1 tools/list: every tool dict declares an `outputSchema` dict
 dict whose `readOnlyHint` is a boolean - True for every read tool, and
 not True for the writing tools ("sync" mutates the store; "claim" and
 "release", since issues #77/#74, write GitHub comments through gh —
-absent-on-a-writing-tool reads as False). The registry is exactly the 20
-tools of the extended surface (16 plus claim/release/pr_guard/claims).
+absent-on-a-writing-tool reads as False). The registry is exactly the 21
+tools of the extended surface (16 plus claim/release/pr_guard/claims/changes).
 
 AC2 tools/call: every result carries `structuredContent` equal to
 json.loads(content[0]["text"]) - the CLI JSON envelope
@@ -60,8 +60,10 @@ from zaxbygraph.sync import sync_repo
 import zaxbygraph.mcp_server as mcp_server  # noqa: F401  (base-leg guard)
 
 #: AC1: the exact extended typed-tool surface tools/list must advertise
-#: (16 tools through issue #32; +4 for the claim lifecycle, issues #77/#74).
+#: (16 tools through issue #32; +4 for the claim lifecycle, issues #77/#74;
+#: +1 cursor-based changes reader).
 EXPECTED_TOOLS = {
+    "changes",
     "graph_status",
     "search",
     "get_item",
@@ -171,8 +173,8 @@ class TestMcpTypedToolSurface(unittest.TestCase):
 
     def test_tools_declare_schema_and_annotations(self) -> None:
         """AC1: every tool declares an outputSchema dict and annotations
-        with a correct readOnlyHint; the registry is exactly 20 tools
-        (16 through issue #32, +4 claim tools with issues #77/#74).
+        with a correct readOnlyHint; the registry is exactly 21 tools
+        (16 through issue #32, +4 claim tools with issues #77/#74, +changes).
 
         RED at base (no outputSchema, no annotations, 11 tools); GREEN
         after the fix pins the typed surface."""
@@ -187,15 +189,15 @@ class TestMcpTypedToolSurface(unittest.TestCase):
             # broken list (pr49 review PRR-026).
             self.assertEqual(
                 len(tools),
-                20,
-                "AC1 registry cardinality: tools/list must advertise exactly 20 "
+                21,
+                "AC1 registry cardinality: tools/list must advertise exactly 21 "
                 f"tool entries (a duplicate entry would inflate the list); got "
                 f"{len(tools)}: {names}",
             )
             self.assertEqual(
                 names,
                 EXPECTED_TOOLS,
-                "AC1 registry drift: tools/list must advertise exactly the 20-tool "
+                "AC1 registry drift: tools/list must advertise exactly the 21-tool "
                 f"registry; missing={sorted(EXPECTED_TOOLS - names)} "
                 f"extra={sorted(names - EXPECTED_TOOLS)}",
             )
@@ -476,6 +478,7 @@ class TestMcpTypedToolSurface(unittest.TestCase):
         # on the SAME seeded store (issue #32 AC4 "same envelopes as the
         # CLI commands"). Freshness/db identity fields live outside data.
         parity = (
+            ("changes", {"since": ""}, ["changes", "--since", ""]),
             ("churn", {}, ["churn"]),
             ("churn", {"merged_only": True}, ["churn", "--merged-only"]),
             ("similar_items", {"number": 1}, ["similar", "1"]),
@@ -577,6 +580,41 @@ class TestMcpTypedToolSurface(unittest.TestCase):
                 "not_found",
                 "AC4 cli envelope mismatch: an unknown item must answer the coded "
                 f"not_found error; got {(structured.get('error') or {}).get('code')!r}",
+            )
+        with self.subTest(part="changes failure parity reset_required"):
+            reply = session.call_tool("changes", {"since": "not-a-cursor"})
+            result = reply.get("result") or {}
+            structured = result.get("structuredContent")
+            self.assertIsInstance(
+                structured, dict,
+                "AC4 cli envelope mismatch: a bad changes cursor must carry structuredContent",
+            )
+            self.assertTrue(
+                result.get("isError"),
+                "AC4 cli envelope mismatch: a bad changes cursor must be an MCP tool error",
+            )
+            self.assertIs(structured.get("ok"), False)
+            self.assertIsNone(structured.get("data"))
+            self.assertEqual(
+                (structured.get("error") or {}).get("code"),
+                "reset_required",
+                "AC4 cli envelope mismatch: an invalid changes cursor must answer reset_required",
+            )
+            content = result.get("content") or []
+            self.assertTrue(content, "AC4 cli envelope mismatch: failure content must be present")
+            self.assertEqual(json.loads(content[0]["text"]), structured)
+            cli_code, cli_out, cli_err = run_cli(
+                ["changes", "--since", "not-a-cursor", "--repo", REPO,
+                 "--db", str(self.db_path), "--format", "json"]
+            )
+            cli_envelope = json.loads(cli_out)
+            self.assertNotEqual(cli_code, 0, cli_err)
+            self.assertIs(cli_envelope.get("ok"), False)
+            self.assertIsNone(cli_envelope.get("data"))
+            self.assertEqual(
+                (cli_envelope.get("error") or {}).get("code"),
+                (structured.get("error") or {}).get("code"),
+                "AC4 cli envelope mismatch: MCP changes failure code must match CLI",
             )
         with self.subTest(part="failure parity bad_request"):
             reply = session.call_tool("bundle", {"size": "banana"})

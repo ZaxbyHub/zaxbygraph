@@ -87,6 +87,7 @@ def _guardrail_commands() -> list[list[str]]:
     here."""
     return [
         ["status"],
+        ["changes"],
         ["search", "needle"],
         ["item", "1"],
         ["related", "1"],

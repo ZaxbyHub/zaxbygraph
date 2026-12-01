@@ -80,6 +80,7 @@ every read checks that on open the same way.
 ```bash
 zaxbygraph sync --repo OWNER/REPO     # fetch (incremental after the first run)
 zaxbygraph status                     # what's in the DB, and the watermark
+zaxbygraph changes --repo OWNER/REPO  # compact evidence invalidations
 zaxbygraph search "init hang"         # full-text over titles, bodies, comments
 zaxbygraph item 14                    # one item, with comments/files/edges
 ```
@@ -107,6 +108,39 @@ envelope root):
 
 `ingested` counts items touched by *this* run — `0` on a second run with no
 upstream changes is the expected result, not a failure.
+
+### Compact change feed
+
+`changes` returns compact item/facet invalidations for changes made through
+zaxbygraph's supported writers. It is a notification feed, not a row-level
+audit log: an event says an item may be affected, and `facets` names the
+changed evidence areas. Fetch the item with `item` for current details. Raw
+SQLite writes outside zaxbygraph are unsupported and invalidate feed
+trustworthiness. The implementation does not detect arbitrary writes; after
+such a write, create a fresh database, sync it, and bootstrap a new cursor.
+Release records are corpus-level and do not produce item events, though changes
+to an actor shared with an item can invalidate that item.
+
+An empty `--since` bootstraps at the current feed head and returns no
+historical events. Save `next_cursor` and pass it back as `--since` to read
+forward. Cursor epoch changes, retention expiry, malformed or future cursors,
+and divergent clones return `reset_required`; bootstrap again to resume from
+the new head. The feed does not fabricate events for the existing corpus.
+Its `coverage` block is independent of the sync watermark and reports whether
+the stored sync coverage is complete.
+
+The CLI accepts `--limit` (default 100, maximum 1000), `--max-bytes` (default
+1 MiB, bounded to 16 KiB–1 MiB), `--scan-budget` (default 10,000, maximum
+100,000 scanned rows), `--item NUMBER`, and `--open`. `--open` includes items
+whose stored state was open immediately before or after the event, including
+open-to-closed transitions. Filtering advances the cursor over scanned rows;
+empty pages can therefore still have `has_more: true`. Pages expose
+`last_scanned_batch_id` and `last_scanned_batch_complete`; buffer matching
+events until a batch is complete when processing transaction-level changes.
+Retention defaults to 10,000 event rows per repository and can be configured
+with `ZAXBYGRAPH_CHANGE_RETENTION` (positive integer, maximum 1,000,000).
+Retention is applied to complete batch prefixes; oversized batches reset the
+repository feed rather than being partially retained.
 
 `source` is the source this run actually used: `graphql`, `rest`, or
 `rest (graphql unavailable)` when a GraphQL run degraded to the per-item

@@ -86,6 +86,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 #: a tool-list change must ship with a version bump + CHANGELOG entry and
 #: the new row recorded here.
 RELEASE_PINS: dict[str, tuple[int, str]] = {
+    "0.7.0": (
+        13,
+        "3e37e8900557388b96f10d3e426fcdf0e93286b0fa3cfeb6339447e2c8b30147",
+    ),
     "0.5.0": (
         12,
         "0eb4be5f40db5a88b8ffe9aaff1591a9063197a3361ded7c9ab44af544b8a9fc",

@@ -1,4 +1,4 @@
-# Schema reference (schema version 12, `PRAGMA user_version` = 12)
+# Schema reference (schema version 13, `PRAGMA user_version` = 13)
 
 Canonical column reference for `zaxbygraph sql`. Everything here was read from a
 live database with `PRAGMA table_info`; if you change `src/zaxbygraph/schema.sql`,
@@ -1090,3 +1090,46 @@ never-stored invariants as their #29 siblings. Every result carries
   one read snapshot with the metrics. Stores below the export floor or ahead
   of this build report `corpus_sha256: null` with a `store_too_old` /
   `store_too_new` label instead.
+# Change notification feed
+
+The v13 change feed stores compact notifications for evidence mutations made
+through zaxbygraph's supported writer paths. It is a tracked-writer protocol,
+not an SQLite trigger over arbitrary external connections. Raw writes by other
+programs are unsupported and make the feed untrustworthy; rebuild or
+reinitialize the affected repository before using its cursor again.
+
+Feed events are invalidations, not claims that each named row-level
+relationship changed. They identify the affected item and a bounded set of
+facets, without copying bodies, comments, or raw payloads. Fetch item details
+separately. A migration creates a fresh repository epoch and head/horizon
+anchor but does not invent historical events. The public cursor is opaque and
+bound to repository, epoch, sequence, and chain digest. Empty/null cursor
+starts at the consistent current head. A foreign, expired, future, malformed,
+or divergent cursor returns `reset_required`; bootstrap at the returned feed's
+current head after handling that reset.
+
+Reads pin one SQLite snapshot. A transaction batch can span pages; consumers
+that require transaction-level handling should buffer events until
+`batch_complete` is true. Filters advance over scanned rows, so the cursor may
+progress through an empty filtered page. `has_more`, `scan_limited`,
+`last_scanned_batch_id`, and `last_scanned_batch_complete` distinguish this
+from exhaustion. The open filter uses the persisted pre/post eligibility bits:
+an issue or PR is included when open immediately before or after the event,
+including close and deletion transitions. Changing filters does not replay
+rows already passed by the cursor.
+
+Retention is per repository, defaults to 10,000 event rows, and is configured
+by `ZAXBYGRAPH_CHANGE_RETENTION` (1 through 1,000,000). Only complete batch
+prefixes are pruned; the horizon sequence and digest remain as an anchor.
+If a batch itself exceeds the retention cap, that repository is reset instead
+of retaining a partial batch. Feed coverage is reported independently from
+the sync watermark and reflects sync completeness flags; it does not certify
+the cursor or rewrite the watermark.
+
+CLI: `changes --repo OWNER/REPO [--since CURSOR] [--limit N]
+[--scan-budget N] [--max-bytes N] [--item NUMBER] [--open]`. Defaults are
+100 events, 10,000 scanned rows, and 1 MiB serialized event bytes; bounds are
+1–1000 events, 1–100,000 scanned rows, and 16 KiB–1 MiB. The MCP `changes`
+tool accepts the same names (`since`, `limit`, `scan_budget`, `max_bytes`,
+`item`, `open`, plus the standard repo resolution arguments) and returns the
+same event/page shape and reset errors.

@@ -2,10 +2,12 @@
 
 Deliberately outside the checkpoint manifest. Two properties:
 
-1. `snapshot._REPO_BEARING_TABLES` equals the set of tables a REAL initialized
-   database declares a `repo` column on — derived from `sqlite_master` +
-   `PRAGMA table_info`, not from a hand-maintained list, so a future
-   repo-bearing table (or a dropped oracle member) fails this test.
+1. `snapshot._REPO_BEARING_TABLES` equals the set of corpus tables a REAL
+   initialized database declares a `repo` column on — derived from
+   `sqlite_master` + `PRAGMA table_info`, not from a hand-maintained list, so a
+   future repo-bearing table (or a dropped oracle member) fails this test.
+   The store-local `change_repos` and `change_events` journal tables are
+   explicitly excluded: snapshot staging drops them before publication.
    `issue_field_values` is the concrete member the audit issue's enumeration
    missed.
 2. A completely malformed listing page records EVERY shape, pins ONE floor,
@@ -25,6 +27,8 @@ from zaxbygraph import snapshot
 from zaxbygraph.db import connect, init_schema
 from zaxbygraph.snapshot import _REPO_BEARING_TABLES
 from zaxbygraph.sync import sync_repo
+
+_SNAPSHOT_OMITTED_REPO_TABLES = {"change_repos", "change_events"}
 
 
 def _repo_bearing_tables(conn: sqlite3.Connection) -> set[str]:
@@ -52,8 +56,14 @@ class RepoBearingTableGuardrailTests(unittest.TestCase):
                 conn.close()
         self.assertIn("issue_field_values", actual)
         self.assertEqual(
-            set(_REPO_BEARING_TABLES), actual,
-            "snapshot._REPO_BEARING_TABLES drifted from the initialized schema",
+            actual & _SNAPSHOT_OMITTED_REPO_TABLES,
+            _SNAPSHOT_OMITTED_REPO_TABLES,
+            "the schema census must include the journal tables that snapshot staging omits",
+        )
+        self.assertEqual(
+            set(_REPO_BEARING_TABLES),
+            actual - _SNAPSHOT_OMITTED_REPO_TABLES,
+            "snapshot._REPO_BEARING_TABLES drifted from the transferable corpus schema",
         )
 
     def test_a_dropped_member_is_detectable(self) -> None:
@@ -77,6 +87,8 @@ class RepoBearingTableGuardrailTests(unittest.TestCase):
                     "only/here", real,
                     "the real oracle must see a repo only labels carries",
                 )
+                expected = _repo_bearing_tables(conn) - _SNAPSHOT_OMITTED_REPO_TABLES
+                self.assertEqual(set(snapshot._REPO_BEARING_TABLES), expected)
                 degraded = tuple(
                     t for t in snapshot._REPO_BEARING_TABLES if t != "labels"
                 )
@@ -89,8 +101,8 @@ class RepoBearingTableGuardrailTests(unittest.TestCase):
                     "a dropped member must make its rows invisible",
                 )
                 # ...and the guard's schema-derived comparison is what catches
-                # that omission (labels is in the initialized schema).
-                self.assertNotEqual(set(degraded), _repo_bearing_tables(conn))
+                # that omission (labels is in the transferable corpus schema).
+                self.assertNotEqual(set(degraded), expected)
             finally:
                 conn.close()
 

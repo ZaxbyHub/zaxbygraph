@@ -41,7 +41,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .db import CURRENT_USER_VERSION, _readonly_uri, connect
+from .db import CURRENT_USER_VERSION, _readonly_uri, connect, init_schema
+from . import changes
 from .export import MIN_EXPORT_VERSION, canonical, iter_corpus_content_lines
 
 #: snapshot manifest format stamp
@@ -591,6 +592,17 @@ def _staged_backup(conn: sqlite3.Connection, staged: Path) -> None:
         conn.backup(dst)
     c2 = sqlite3.connect(str(staged))
     try:
+        # The journal is store-local identity, not transportable corpus.
+        # Drop it only in the private backup before hashing or compression.
+        c2.execute("PRAGMA foreign_keys = OFF")
+        c2.execute("BEGIN IMMEDIATE")
+        try:
+            c2.execute("DROP TABLE IF EXISTS change_events")
+            c2.execute("DROP TABLE IF EXISTS change_repos")
+            c2.commit()
+        except BaseException:
+            c2.rollback()
+            raise
         c2.execute("VACUUM")
     finally:
         c2.close()
@@ -892,8 +904,10 @@ def pull(db_path: Path, source: str, force: bool = False,
                 sample = _verify_sample(
                     staged, manifest["repo"], verify_sample, source_factory)
             _write_provenance(staged, manifest)
+            installed_digest = _reset_staged_change_identity(staged, manifest)
             _install(staged, db_path)
-            result = _post_install_check(db_path, manifest)
+            result = _post_install_check(
+                db_path, {**manifest, "corpus_sha256": installed_digest})
             if sample is not None:
                 result["verify_sample"] = sample
             result["manifest"] = manifest
@@ -1529,6 +1543,57 @@ def _write_provenance(staged: Path, manifest: dict) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def _reset_staged_change_identity(staged: Path, manifest: dict) -> str:
+    """Migrate and rotate every imported repo's journal before installation.
+
+    The source's journal describes a different store identity. Corpus
+    verification is repeated after migration and rotation, while the original
+    destination is still untouched. Older schema migrations may legitimately
+    change corpus evidence, so their resulting digest becomes the expected
+    installed digest after the source digest has already been verified.
+    """
+    conn = sqlite3.connect(str(staged))
+    conn.row_factory = sqlite3.Row
+    try:
+        source_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        # Journal tables are untrusted transport data, never corpus. Drop
+        # them before any migration can insert into a pre-created table and
+        # fire an attached trigger. SQLite DROP TABLE does not fire SQL
+        # triggers; disabling foreign keys also prevents implicit FK actions.
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DROP TABLE IF EXISTS change_events")
+            conn.execute("DROP TABLE IF EXISTS change_repos")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        init_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # A current-version snapshot skips the v13 migration, so create
+            # and seed the fresh tables explicitly for all stored repos too.
+            changes.migrate_v13(conn)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        check = conn.execute("PRAGMA quick_check").fetchone()[0]
+        if check != "ok":
+            raise SnapshotError("quick_check_failed", f"quick_check: {check}",
+                                hint="the staged db is corrupt")
+    finally:
+        conn.close()
+    digest = _corpus_digest(staged, manifest["repo"])
+    if source_version == CURRENT_USER_VERSION and digest != manifest["corpus_sha256"]:
+        raise SnapshotError(
+            "corpus_mismatch", "staged corpus changed while rotating its journal",
+            hint="the destination was not replaced",
+        )
+    return digest
 
 
 def _now_iso() -> str:

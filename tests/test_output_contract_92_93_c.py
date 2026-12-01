@@ -82,6 +82,24 @@ from test_output_contract_92_93_e import (  # noqa: E402
     wrong_envelope_rejections,
 )
 
+# Keep the command sweeps honest when a new CLI output shape joins the
+# registry. These local entries pin `changes` with real success and failure
+# envelopes while the shared command table remains frozen.
+SUCCESS_CALLS = {
+    **SUCCESS_CALLS,
+    "changes": (["--since", ""], False, "current change-feed head"),
+}
+FAILURE_CALLS = {
+    **FAILURE_CALLS,
+    "changes": [
+        (["--since", "not-a-cursor"], False, "invalid cursor -> reset_required", "null"),
+    ],
+}
+REAL_MINUS_DECLARED_ALLOWLIST = {
+    **REAL_MINUS_DECLARED_ALLOWLIST,
+    "changes": frozenset(),
+}
+
 
 class _SweepCase(unittest.TestCase):
     """One seeded store per test; the shared sweep helpers."""

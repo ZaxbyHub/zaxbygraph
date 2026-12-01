@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TextIO
 
+from zaxbygraph import change_tracking, changes
 from zaxbygraph.extract import item_kind
 from zaxbygraph.github import (
     GitHubError,
@@ -775,14 +776,18 @@ def _mark_gone(
     the verdict with a null http_status (no fetch happened on this row)."""
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.execute(
-            "UPDATE items SET state = ?, state_reason = ? "
-            "WHERE repo = ? AND number = ?",
-            (verdict, f"marked {verdict}: {note}", repo, number),
-        )
+        def mark() -> None:
+            if change_tracking.active(conn):
+                change_tracking.track_item(conn, repo, number)
+            conn.execute(
+                "UPDATE items SET state = ?, state_reason = ? "
+                "WHERE repo = ? AND number = ?",
+                (verdict, f"marked {verdict}: {note}", repo, number),
+            )
+        change_tracking.run_tracked(conn, mark)
         log_fetch(conn, repo, "item", str(number), note=f"marked {verdict}: {note}", status=None)
         conn.commit()
-    except Exception:
+    except BaseException:
         conn.rollback()
         raise
 
@@ -894,7 +899,7 @@ def _ingest_and_mark_gone(
     if not exists:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            ingest_item(
+            change_tracking.run_tracked(conn, lambda: ingest_item(
                 conn, repo, list_raw,
                 pull_raw=None,
                 issue_comments=[], review_comments=[],
@@ -902,9 +907,9 @@ def _ingest_and_mark_gone(
                 include_patches=include_patches,
                 children_complete=_gone_children_complete(),
                 advance_watermark=advance_watermark,
-            )
+            ))
             conn.commit()
-        except Exception:
+        except BaseException:
             conn.rollback()
             raise
         _write_gone_bundle(jsonl_handle, number, list_raw, gone_note)
@@ -1327,7 +1332,7 @@ def _retry_torn_pending(
             continue  # still torn: stays pending
         conn.execute("BEGIN IMMEDIATE")
         try:
-            ingest_item(
+            change_tracking.run_tracked(conn, lambda: ingest_item(
                 conn, repo, row,
                 pull_raw=pull_raw,
                 issue_comments=issue_comments,
@@ -1341,9 +1346,9 @@ def _retry_torn_pending(
                 links_incomplete=links_incomplete,
                 pr_commits=pr_commits,
                 advance_watermark=True,
-            )
+            ))
             conn.commit()
-        except Exception:
+        except BaseException:
             conn.rollback()
             raise
         # A resolved torn item is as stored as any listing-ingested item,
@@ -1595,6 +1600,7 @@ def _ensure_state_row(
             """,
             (repo, 1 if include_patches else 0, fetch_source),
         )
+    changes.ensure_repo(conn, repo)
     conn.commit()
 
 
@@ -2278,7 +2284,7 @@ def sync_repo(
 
                         conn.execute("BEGIN IMMEDIATE")
                         try:
-                            ingest_item(
+                            change_tracking.run_tracked(conn, lambda: ingest_item(
                                 conn,
                                 repo,
                                 list_raw,
@@ -2294,7 +2300,7 @@ def sync_repo(
                                 links_incomplete=links_incomplete,
                                 pr_commits=pr_commits,
                                 advance_watermark=numbers is None,
-                            )
+                            ))
                             # The note covers the fetch-fallback sections
                             # only. The v10 connection gates (links_*/,
                             # pr_commits) are NOT fallback signals: an absent
@@ -2397,7 +2403,7 @@ def sync_repo(
                                     note="truncated at GitHub 3000-file cap",
                                 )
                             conn.commit()
-                        except Exception:
+                        except BaseException:
                             conn.rollback()
                             raise
                         if number not in ingested_numbers:
@@ -2534,7 +2540,7 @@ def sync_repo(
         conn.execute("BEGIN IMMEDIATE")
         try:
             if numbers is None:
-                replace_releases(conn, repo, releases)
+                change_tracking.run_tracked(conn, lambda: replace_releases(conn, repo, releases))
             mark_sync_finished(
                 conn,
                 repo,
@@ -2557,7 +2563,7 @@ def sync_repo(
                 )
             recount(conn, repo)
             conn.commit()
-        except Exception:
+        except BaseException:
             conn.rollback()
             raise
         for rec in releases:

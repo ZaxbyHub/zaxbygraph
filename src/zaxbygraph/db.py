@@ -12,13 +12,13 @@ from zaxbygraph.extract import (
 )
 
 SCHEMA_NAME = "schema.sql"
-SCHEMA_VERSION = "12"
+SCHEMA_VERSION = "13"
 
 #: `PRAGMA user_version` is the authoritative schema state. Databases created
 #: before this framework (v1) carry 0 with the tables already present and are
 #: migrated in place; fresh databases are created at the current shape. The
 #: `meta.schema_version` row is informational only.
-CURRENT_USER_VERSION = 12
+CURRENT_USER_VERSION = 13
 
 #: Feature gates compare against the slot that INTRODUCED a capability, never
 #: against CURRENT_USER_VERSION: a read-only store several slots behind must
@@ -2145,6 +2145,12 @@ def migrate_v11_to_v12(conn: sqlite3.Connection) -> None:
     _rederive_keyword_edges_v12(conn)
 
 
+def migrate_v12_to_v13(conn: sqlite3.Connection) -> None:
+    from .changes import migrate_v13
+
+    migrate_v13(conn)
+
+
 #: Forward-only, ordered. Each entry runs in its own transaction that ends by
 #: stamping `PRAGMA user_version` (the pragma is transactional).
 MIGRATIONS = [
@@ -2159,6 +2165,7 @@ MIGRATIONS = [
     (10, migrate_v9_to_v10),
     (11, migrate_v10_to_v11),
     (12, migrate_v11_to_v12),
+    (13, migrate_v12_to_v13),
 ]
 
 
@@ -2181,6 +2188,8 @@ _TABLE_INTRODUCED_VERSION = {
     "item_events": 10,
     "pr_commits": 10,
     "sync_pending": 12,
+    "change_repos": 13,
+    "change_events": 13,
 }
 
 
@@ -2206,6 +2215,12 @@ def init_schema(conn: sqlite3.Connection) -> None:
             conn.rollback()
             raise
         version = target
+    # merged_by arrived in v7; bootstrap DDL runs before that migration.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_repo_merged_by "
+        "ON items(repo, merged_by, number)"
+    )
+    conn.commit()
     # v12 shape convergence for a store stamped 12 by an INTERMEDIATE build
     # of this same unreleased slot: that build's CREATE TABLE IF NOT EXISTS
     # created sync_pending WITHOUT computed_at, CREATE IF NOT EXISTS is a
@@ -2223,6 +2238,19 @@ def init_schema(conn: sqlite3.Connection) -> None:
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute("ALTER TABLE sync_pending ADD COLUMN computed_at TEXT")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    # Converge stores created by an intermediate, unreleased v13 build.
+    # Recheck under the write lock in case another opener already repaired it.
+    change_cols = {r[1] for r in conn.execute("PRAGMA table_info(change_repos)")}
+    if change_cols and "comparison_digest" not in change_cols:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            locked_cols = {r[1] for r in conn.execute("PRAGMA table_info(change_repos)")}
+            if "comparison_digest" not in locked_cols:
+                conn.execute("ALTER TABLE change_repos ADD COLUMN comparison_digest BLOB")
             conn.commit()
         except BaseException:
             conn.rollback()
