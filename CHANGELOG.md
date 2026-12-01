@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+- **#118** The `brief`, `claim`, `release`, `pr-guard`, `overlap`, and
+  `what-closed` item-number positionals now require canonical ASCII digits in
+  the signed 64-bit positive range. Previously accepted forms such as `+10`
+  and `1_0` now fail with a usage error. MCP `sql` reports missing tables and
+  columns as `no_such_table` and `no_such_column` instead of `runtime`; clients
+  matching `runtime` for those errors should also handle the new codes.
+
 ## [0.7.0] - 2026-11-30
 
 Cursor-based evidence change feeds and schema v13. The feed versions material

@@ -129,7 +129,7 @@ class McpSqlErrorTests(TempDBTest):
         session.initialize()
 
         response = session.call_tool(
-            "sql", {"repo": REPO, "statement": "SELECT no_such_col FROM items"}
+            "sql", {"repo": REPO, "statement": "SELECT unknown_function(number) FROM items"}
         )
         result, env = tool_envelope(self, response, "FB2")
         self.assertIs(result.get("isError"), True, "FB2: a runtime sql error sets isError")

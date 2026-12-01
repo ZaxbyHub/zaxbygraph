@@ -4241,7 +4241,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="One issue's work packet: features, body, comments, files, analog (derived, read-only)",
     )
     add_common(sp, max_age=True)
-    sp.add_argument("number", type=int)
+    sp.add_argument("number", type=_positional_number)
     sp.add_argument(
         "--budget-tokens", dest="budget_tokens", type=int, default=4000,
         help="Packet budget in tokens (chars/4; positive integer, default 4000)",
@@ -4267,7 +4267,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_common(sp, repo=True)
     sp.add_argument(
-        "numbers", type=int, nargs="+", metavar="N",
+        "numbers", type=_positional_number, nargs="+", metavar="N",
         help="Issue numbers to claim (posted in ascending order)",
     )
     sp.add_argument(
@@ -4284,7 +4284,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_common(sp, repo=True)
     sp.add_argument(
-        "numbers", type=int, nargs="+", metavar="N",
+        "numbers", type=_positional_number, nargs="+", metavar="N",
         help="Issue numbers whose active claim carries the token",
     )
     sp.add_argument(
@@ -4304,7 +4304,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_common(sp, repo=True)
     sp.add_argument(
-        "numbers", type=int, nargs="+", metavar="N",
+        "numbers", type=_positional_number, nargs="+", metavar="N",
         help="Issue numbers to check for an open closing PR",
     )
     sp.add_argument("--config", help="Explicit [claims] TOML (highest precedence)")
@@ -4429,7 +4429,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Shared files for each pair of PRs (the collision check)",
     )
     add_common(sp, max_age=True)
-    sp.add_argument("numbers", type=int, nargs="+", metavar="NUMBER")
+    sp.add_argument("numbers", type=_positional_number, nargs="+", metavar="NUMBER")
     sp.set_defaults(func=cmd_overlap)
 
     sp = sub.add_parser(
@@ -4446,7 +4446,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Closing PRs and commits for an issue, with edge provenance",
     )
     add_common(sp, max_age=True)
-    sp.add_argument("number", type=int)
+    sp.add_argument("number", type=_positional_number)
     sp.set_defaults(func=cmd_what_closed)
 
     sp = sub.add_parser(
