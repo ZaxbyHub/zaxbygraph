@@ -175,6 +175,31 @@ class SearchQualityTests(TempDBTest):
         self.assertIsNone(row["review_match"])
 
 
+    def test_comment_locator_tracks_ties_and_deletion(self) -> None:
+        self.src.add_issue(issue(7, title="Crash during shutdown", body="stack trace"))
+        self.sync()
+        for source_id, body, url in (
+            (60, "zephyr upper", "https://example.test/comment/60"),
+            (30, "zephyr lower", None),
+        ):
+            self.conn.execute(
+                "INSERT INTO comments (github_id, repo, number, kind, body, html_url, raw_json)"
+                " VALUES (?, ?, 7, 'issue_comment', ?, ?, '{}')",
+                (source_id, REPO, body, url),
+            )
+        row = search(self.conn, "zephyr", repo=REPO)["items"][0]
+        self.assertEqual(row["matching_comments"], 2)
+        self.assertIn("lower", row["comment_snippet"])
+        self.assertEqual(row["comment_match"], {
+            "repo": REPO, "kind": "issue_comment", "id": 30, "url": None,
+        })
+        self.conn.execute("DELETE FROM comments WHERE repo = ? AND github_id = 30", (REPO,))
+        row = search(self.conn, "zephyr", repo=REPO)["items"][0]
+        self.assertEqual(row["number"], 7)
+        self.assertIn("upper", row["comment_snippet"])
+        self.assertEqual(row["comment_match"]["url"], "https://example.test/comment/60")
+
+
 class TokenizerParityTests(TempDBTest):
     """Guardrail: schema.sql (fresh DBs) and the v2->v3 migration DDL (rebuilt
     DBs) must agree on the porter tokenizer (issue #4 AC6/AC7)."""

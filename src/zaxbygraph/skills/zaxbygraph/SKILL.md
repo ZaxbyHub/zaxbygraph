@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.7.0 hash=1e112050d7f05b2028837ff11a08e172e54950cb8637ca09ec64771384fb75a1 -->
+<!-- zaxbygraph skill-version: 0.7.0 hash=2c6b9e00e109722bb6f7c76682325916fbd21ca2dd907fc0ca2f3438ceff3547 -->
 
 # ZaxbyGraph
 
@@ -377,7 +377,10 @@ usage error).
 **Payloads (`data`):** `status` → `{repos[], counts[], schema_version, tool_version}` · `search` →
 `{items[], matched_mode, total_matches, corpus_items, index_stale}`
 (comment hits merge into their item: `matching_comments` +
-`comment_snippet`; `index_stale` is true when the DB predates the schema —
+`comment_snippet` and its exact `comment_match` locator; review snippets use
+  `review_match`. A locator has `repo`, `kind`, `id`, and a nullable stored
+  `url`. On older versions, use the comment-source SQL recipe to look up
+  the stored URL. `index_stale` is true when the DB predates the schema —
 reads never migrate) · `item` → all item
 columns plus
 `labels[] comments[] reviews[] files[] edges[]` (comments use the first/last/
