@@ -131,7 +131,7 @@ class TestAc4McpFailureFreshness(unittest.TestCase):
         legs = [
             ("get_item", {"repo": REPO, "number": 99999}, None, ("not_found",), "ghost number"),
             ("file_history", {"repo": REPO, "path": "src/nothing-here.py"}, None, ("unknown_path",), "unknown path"),
-            ("sql", {"repo": REPO, "statement": "SELECT * FROM nope_table"}, None, ("runtime", "no_such_table"), "bad statement"),
+            ("sql", {"repo": REPO, "statement": "SELECT * FROM nope_table"}, None, ("no_such_table",), "bad statement"),
             # (d) the same post-open failure through a MODERN protocol call.
             ("get_item", {"repo": REPO, "number": 99999}, _MODERN_META, ("not_found",), "modern-era ghost number"),
         ]

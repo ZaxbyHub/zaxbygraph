@@ -55,6 +55,7 @@ from zaxbygraph.cli import (
     _claims_query,
     _freshness,
     _item_count,
+    _NO_SUCH_RE,
     _resolve_weight_config,
     _similar_query,
     _triage_query,
@@ -1324,13 +1325,6 @@ def _tool_open_items(arguments: dict, ctx) -> dict:
         conn.close()
 
 
-#: sqlite error-message classifier for the sql tool's error mapping
-#: (issue #71 AC11): an unknown table gets the store's real table list as
-#: the hint. The error CODE stays exactly as today (`runtime` at this
-#: surface) — only the hint key is added, mirroring the CLI's cmd_sql.
-_NO_SUCH_TABLE_RE = re.compile(r"^no such table", re.IGNORECASE)
-
-
 def _tool_sql(arguments: dict, ctx) -> dict:
     statement = arguments.get("statement")
     if not isinstance(statement, str) or not statement.strip():
@@ -1398,10 +1392,11 @@ def _tool_sql(arguments: dict, ctx) -> dict:
         # column/table, malformed expressions) to ValueError — the single
         # most common failure of an sql tool. It must answer as the
         # envelope error object, never escape the protocol frame. The code
-        # stays `runtime` exactly as before; only the hint is enriched
-        # (issue #71 AC11: an unknown table names the store's real tables).
+        # matches the CLI missing-name codes while retaining the existing hints.
         message = str(exc)
-        if _NO_SUCH_TABLE_RE.match(message):
+        missing = _NO_SUCH_RE.match(message)
+        code = missing.group(1).lower().replace(" ", "_") if missing else "runtime"
+        if code == "no_such_table":
             hint = store_tables_hint(guarded) or (
                 "check table names with the zaxbygraph://schema resource"
             )
@@ -1409,7 +1404,7 @@ def _tool_sql(arguments: dict, ctx) -> dict:
             hint = "check column names with the zaxbygraph://schema resource"
         guarded.close()
         raise ToolError(
-            "runtime",
+            code,
             message,
             hint=hint,
             slug=slug,
@@ -3255,7 +3250,7 @@ _TOOLS: list[dict] = [
     },
     {
         "name": "sql",
-        "description": "Read-only SQL (one SELECT/WITH/EXPLAIN) with the same guards as the CLI; rows are positional arrays matching the returned columns",
+        "description": "Read-only SQL (one SELECT/WITH/EXPLAIN) with the same guards as the CLI; rows are positional arrays matching the returned columns. Missing tables and columns return no_such_table and no_such_column; unknown functions return runtime.",
         "inputSchema": _schema({"statement": {"type": "string"}, "limit": _LIMIT, **_REPO_DB}, ["statement"]),
     },
     {

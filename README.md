@@ -1013,6 +1013,11 @@ refuses device paths (`--out NUL`).
 
 ## MCP server
 
+MCP `sql` reports missing tables and columns as `no_such_table` and
+`no_such_column`. Clients that previously matched `runtime` for these
+request errors should also handle the new codes; unknown SQL functions
+continue to report `runtime`.
+
 `zaxbygraph mcp` runs a stdio MCP (Model Context Protocol) server — the same
 data, exposed as typed tools so agents stop re-deriving cwd, column names and
 output shapes every session (issues #7, #32, #33). It is a thin adapter over
@@ -1234,6 +1239,10 @@ Machine-readable rules, worth knowing before scripting against this:
   resolved DB holds other repos but not this one. SQL missing table or column
   names (`no_such_table` / `no_such_column`) are request errors and exit 2.
   Compatibility: these missing-name errors previously exited 1 and now exit 2.
+  The `brief`, `claim`, `release`, `pr-guard`, `overlap`, and `what-closed`
+  item-number positionals accept only ASCII digits in the range 1 through
+  9223372036854775807. Forms such as `+10` and `1_0`, previously accepted,
+  now exit 2 before the command runs.
   **`1`** — a runtime failure: item not found, sync error, an authorizer
   denial at execution time, or one of the per-attempt refusals below. **`3`** — no corpus for the resolved repo
   (issue #2): the resolved DB is missing or holds nothing for it; the message
