@@ -2197,9 +2197,9 @@ _TOOL_SHAPES: dict[str, dict] = {
         ),
         "row_fields": {
             "items": (
-                "author", "comment_snippet", "html_url", "kind",
+                "author", "comment_match", "comment_snippet", "html_url", "kind",
                 "matching_comments", "matching_reviews", "number", "repo",
-                "review_snippet", "snippet", "state", "title", "updated_at",
+                "review_match", "review_snippet", "snippet", "state", "title", "updated_at",
             ),
         },
         "data": _props(
@@ -2207,7 +2207,8 @@ _TOOL_SHAPES: dict[str, dict] = {
                 "items": _open_objects(
                     "hit rows: {repo, number, kind, title, state, author,"
                     " updated_at, html_url, snippet, matching_comments,"
-                    " comment_snippet, matching_reviews, review_snippet}"
+                    " comment_snippet, comment_match, matching_reviews, review_snippet, review_match}."
+                    " Locators are null or {repo, kind, id, url}; url can be null."
                 ),
                 "matched_mode": _STR,
                 "total_matches": _INT,

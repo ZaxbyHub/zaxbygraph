@@ -165,6 +165,14 @@ class SearchQualityTests(TempDBTest):
         self.assertGreaterEqual(row.get("matching_comments"), 1)
         # the snippet highlights the matched term with the « » markers
         self.assertIn("«zephyr»", row.get("comment_snippet", ""))
+        source = self.conn.execute(
+            "SELECT github_id, html_url FROM comments WHERE repo = ? AND number = ?",
+            (REPO, 7),
+        ).fetchone()
+        self.assertEqual(row["comment_match"], {
+            "repo": REPO, "kind": "issue_comment", "id": source[0], "url": source[1],
+        })
+        self.assertIsNone(row["review_match"])
 
 
 class TokenizerParityTests(TempDBTest):
