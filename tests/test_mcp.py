@@ -86,6 +86,7 @@ EXPECTED_TOOLS = {
     "graph_status",
     "search",
     "get_item",
+    "resolve_ref",
     "related",
     "path",
     "pr_overlap",
@@ -378,7 +379,7 @@ def seed_small_db(db_path: Path) -> None:
 
 
 class McpProtocolTests(unittest.TestCase):
-    """AC1: initialize then tools/list over stdio advertise the 21 typed
+    """AC1: initialize then tools/list over stdio advertise the 22 typed
     tools, each with a JSON input schema."""
 
     def setUp(self) -> None:
