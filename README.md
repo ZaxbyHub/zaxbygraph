@@ -525,7 +525,7 @@ pattern alone ("Working this issue now ..."), held by no token.
 zaxbygraph claim N... [--settle-seconds S]        # post a claim (live GitHub write)
 zaxbygraph release N... --token TOK | --tokenless # end matching claims
 zaxbygraph pr-guard N...                          # open PRs closing a named issue
-zaxbygraph claims [--live] [--window-only]         # active + stale claim listing
+zaxbygraph claims [--live [--window-only]]         # active + stale claim listing
 ```
 
 `claim` validates the login (trusted claim authors: the repo owner, org
