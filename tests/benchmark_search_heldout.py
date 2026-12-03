@@ -357,15 +357,26 @@ def run(
     candidate_limit: int,
     repeats: int,
     bootstrap_samples: int,
+    *,
+    period_snapshots: bool = False,
 ) -> dict[str, Any]:
-    db_paths = {case["repo"]: _database_path(cache_root, case["repo"]) for case in cases}
-    conns: dict[str, sqlite3.Connection] = {}
+    def snapshot_key(case: dict[str, Any]) -> tuple[str, str]:
+        period = case["period"] if period_snapshots else ""
+        if period_snapshots and period not in {"early", "late"}:
+            raise ValueError("snapshot period must be early or late")
+        return case["repo"], period
+
+    db_paths = {
+        (repo, period): _database_path(cache_root / period, repo)
+        for repo, period in map(snapshot_key, cases)
+    }
+    conns: dict[tuple[str, str], sqlite3.Connection] = {}
     records: list[dict[str, Any]] = []
     try:
         for repo, path in db_paths.items():
             conns[repo] = _open_readonly(path)
         for index, case in enumerate(cases):
-            conn = conns[case["repo"]]
+            conn = conns[snapshot_key(case)]
             method_rows: dict[str, list[dict[str, Any]]] = {}
             method_candidates: dict[str, list[dict[str, Any]]] = {}
             timings: dict[str, list[float]] = {method: [] for method in METHODS}
@@ -492,8 +503,8 @@ def run(
             for key, value in sorted(values.items())
         }
     cache_bytes = {}
-    for repo, path in db_paths.items():
-        cache_bytes[repo] = sum(
+    for (repo, period), path in db_paths.items():
+        cache_bytes[f"{repo}:{period}" if period else repo] = sum(
             candidate.stat().st_size
             for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm"))
             if candidate.is_file()
@@ -514,6 +525,12 @@ def run(
         "stratified": stratified,
         "cache_bytes_by_repo": cache_bytes,
         "cases": records,
+        "main_evaluation": {
+            method: _summarize_group(
+                [record for record in records if record["family"] != "citation-control"],
+                method, "shipped_fts", bootstrap_samples,
+            ) for method in METHODS
+        } if any(record["family"] != "citation-control" for record in records) else {},
     }
 
 
@@ -521,6 +538,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--cache-root", type=Path, required=True)
+    parser.add_argument("--period-snapshots", action="store_true",
+                        help="read early/ and late/ snapshot trees beneath cache root")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--candidate-limit", type=int, default=20)
     parser.add_argument("--repeats", type=int, default=7)
@@ -538,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
         cases = _validate_cases(args.cases)
         result = run(
             cases, args.cache_root, args.top_k, args.candidate_limit,
-            args.repeats, args.bootstrap_samples,
+            args.repeats, args.bootstrap_samples, period_snapshots=args.period_snapshots,
         )
     except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
