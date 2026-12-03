@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import tempfile
+from contextlib import closing
 import unittest
 from pathlib import Path
 
@@ -23,7 +24,7 @@ class SearchBenchmarkTests(unittest.TestCase):
         self.assertFalse(_rank_metrics(case, [{"number": 1}], 5)["no_match_correct"])
 
     def test_lexical_hydration_bounds_child_materialization(self):
-        with sqlite3.connect(":memory:") as conn:
+        with closing(sqlite3.connect(":memory:")) as conn:
             conn.row_factory = sqlite3.Row
             conn.executescript("""
                 CREATE TABLE items(repo, number, kind, title, body, state, updated_at, html_url);
@@ -38,7 +39,7 @@ class SearchBenchmarkTests(unittest.TestCase):
         self.assertLess(len(row["_child_text"][0]), 20000)
 
     def test_closure_fanout_is_bounded(self):
-        with sqlite3.connect(":memory:") as conn:
+        with closing(sqlite3.connect(":memory:")) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("CREATE TABLE edges(repo,src_id,dst_id,rel,confidence,source,src_type,dst_type)")
             conn.executemany(
@@ -48,7 +49,6 @@ class SearchBenchmarkTests(unittest.TestCase):
             self.assertEqual(len(_closing_neighbors(conn, "a/b", [1])[1]), 200)
 
     def test_open_readonly_pins_snapshot_across_concurrent_commit(self):
-        from contextlib import closing
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "history.db"

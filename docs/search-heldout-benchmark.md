@@ -26,6 +26,8 @@ Sizes and SHA-256 values refer to history.db only. The result artifact counts th
 
 ## Results and decision
 
+This table summarizes all 20 cases, including the four literal citation controls. The result artifact also reports the 16-question retrieval evaluation separately under `main_evaluation`.
+
 | Method | Mean relevant-set recall@5 | MRR@5 | Mean candidate-set recall | Median ms | p95 ms | Median projected result bytes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Shipped FTS | 0.750 | 0.642 | 0.875 | 36.6 | 371.8 | 3531 |
