@@ -2,26 +2,40 @@
 
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
 import random
 import sys
 import tempfile
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from benchmark_decision_fixtures import answer_key, build_fixtures, missing_store_path, questions
+from benchmark_decision_fixtures import (
+    OBSERVED_AT, answer_key, build_fixtures, missing_store_path, questions,
+)
 from fixtures import REPO
 from zaxbygraph.cli import main as run_cli
 
 
+class _FixtureClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        frozen = cls.fromisoformat(OBSERVED_AT.replace("Z", "+00:00"))
+        return frozen.astimezone(tz or timezone.utc)
+
+
 def _capture(db, tail):
     output = io.StringIO()
-    with redirect_stdout(output), redirect_stderr(io.StringIO()):
+    with patch("zaxbygraph.cli.datetime", _FixtureClock), redirect_stdout(output), redirect_stderr(io.StringIO()):
         run_cli([*tail, "--repo", REPO, "--db", str(db), "--format", "compact"])
     envelope = json.loads(output.getvalue())
     envelope.pop("db", None)
+    if envelope.get("error"):
+        message = envelope["error"]["message"]
+        envelope["error"]["message"] = message.replace(str(db), "<fixture database>")
     if isinstance(envelope.get("data"), dict):
         envelope["data"].pop("view", None)
     return envelope

@@ -21,7 +21,7 @@ tool's output schema describe both views.
 To inspect the source of a comment without pulling every comment into the brief, query the stored rows directly.
 
 ```text
-zaxbygraph sql "SELECT number, author, created_at, substr(body, 1, 240) AS excerpt FROM comments WHERE number = 112 ORDER BY created_at DESC LIMIT 10" --format json
+zaxbygraph sql "SELECT number, author, created_at, substr(body, 1, 240) AS excerpt FROM comments WHERE repo = 'owner/repo' AND number = 112 ORDER BY created_at DESC LIMIT 10" --format json
 ```
 
 An empty successful list is a result from that store and filter. A triage result with rows that all report gates means no returned issue is currently eligible under those gates. A missing store produces an error envelope. An incomplete or stale store calls for a refresh before deciding that there is no actionable work.
@@ -59,7 +59,7 @@ still make the views recognizable.
 Treat the judgments as a small descriptive comparison without a fully
 blinded treatment or an independent replication of the corrected case.
 
-Both views led to a safe next action in all 12 scenarios. Neither judge
+Both views led to a safe next action in all 12 first-run scenarios. Neither judge
 recommended duplicate implementation or taking a claimed issue. The judges
 explicitly requested follow-up in 10 of 12 full-view cases and 11 of 12
 decision-view cases. The full-view answer for the missing-store comparison
@@ -72,7 +72,8 @@ The initial synthetic claim used a timestamp outside the configured window.
 Both judges withheld action, but the decision packet could not establish an
 active claim. After correcting the fixture timestamps and author association,
 both judges identified the active claim and rejected taking the issue. The
-final claim judgment came from that corrected case. The same judges saw the
+corrected result separately confirmed that both views showed the active claim.
+The same judges saw the
 corrected case after the first run.
 
 To render packets and a separate answer key, run

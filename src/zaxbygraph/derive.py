@@ -3985,8 +3985,14 @@ def _command_path_operands(raw: str) -> list[str] | None:
     """Recognize simple command evidence without interpreting shell syntax."""
     import shlex
 
-    if len(raw) > 4096 or any(char in raw for char in "\r\n|&;<>$`"):
+    command_text = raw.split(maxsplit=1)
+    if not command_text or command_text[0].lower() not in {
+        "bash", "bun", "cat", "git", "node", "python", "python3",
+        "pytest", "rg", "ruff", "sh", "uv",
+    }:
         return None
+    if len(raw) > 4096 or any(char in raw for char in "\r\n|&;<>$`"):
+        return []
     lexer = shlex.shlex(raw, posix=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -3994,12 +4000,7 @@ def _command_path_operands(raw: str) -> list[str] | None:
     try:
         tokens = list(lexer)
     except ValueError:
-        return None
-    if not tokens or tokens[0].lower() not in {
-        "bash", "bun", "cat", "git", "node", "python", "python3",
-        "pytest", "rg", "ruff", "sh", "uv",
-    }:
-        return None
+        return []
     command, *arguments = tokens
     command = command.lower()
     if command in {"cat", "git", "pytest"} and "--" in arguments:
@@ -4020,8 +4021,7 @@ def _command_path_operands(raw: str) -> list[str] | None:
         if (
             not path.startswith(("-", "/"))
             and ":" not in path
-            and "/" in path
-            and re.search(r"/[^/]+\.[A-Za-z0-9]+$", path)
+            and re.search(r"(?:^|/)[^/]+\.[A-Za-z0-9]+$", path)
             and ".." not in path.split("/")
         ):
             operands.append(path)

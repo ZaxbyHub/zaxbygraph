@@ -53,7 +53,7 @@ Rules:
 - One `sync` per run unless `status` shows `last_error` (resume) or the lead suspects review-only updates that did not bump `updated_at` (`--force`).
 - Dump truncated JSON into packets. Do not paste full issue threads into the lead context.
 - Forbidden after a successful sync: `gh api --paginate` of issues, pulls, comments, or reviews into the lead.
-- `closes` records a GitHub-reported timeline closure or PR closing reference. A commit closer records `closed_by_commit` and also records `closes` when its SHA is a stored PR's merge commit. `closes_keyword` records keywords in PR descriptions or retained commit messages. The same phrase in an issue body, comment, or review records a mention. Check `edges.source` for provenance. When neither closing relation supports a candidate, label the link `UNVERIFIED HYPOTHESIS` or fetch the named item directly.
+- `closes` records a GitHub-reported timeline closure or PR closing reference. A commit closer records `closed_by_commit` and also records `closes` when its SHA is a stored PR's merge commit or GitHub identifies the PR itself as the closer. `closes_keyword` records keywords in PR descriptions or retained commit messages. The same phrase in an issue body, comment, or review records a mention. Check `edges.source` for provenance. When neither closing relation supports a candidate, label the link `UNVERIFIED HYPOTHESIS` or fetch the named item directly.
 - Collectors do not cluster, assign severity, or write a taxonomy.
 
 The lead then writes, from packets plus its own targeted `item` / `related` / `sql` re-queries:

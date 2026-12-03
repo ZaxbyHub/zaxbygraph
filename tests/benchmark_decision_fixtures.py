@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from contextlib import closing, ExitStack
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from zaxbygraph.db import connect, init_schema
 from zaxbygraph.store import insert_edge
@@ -18,6 +18,8 @@ from zaxbygraph.sync import sync_repo
 
 from fixtures import FakeGitHubSource, REPO, comment, issue, pull
 
+OBSERVED_AT = "2026-01-02T00:00:00Z"
+CLAIMED_AT = "2026-01-01T23:59:00Z"
 
 @dataclass
 class Scenario:
@@ -169,6 +171,8 @@ def build_fixtures(root: Path) -> list[Scenario]:
     fixtures: list[Scenario] = []
 
     with ExitStack() as stack:
+        stack.enter_context(patch("zaxbygraph.store.utcnow", return_value=OBSERVED_AT))
+        stack.enter_context(patch("zaxbygraph.sync.utcnow", return_value=OBSERVED_AT))
         for index, row in enumerate(_SCENARIOS):
             scenario_id = str(row["id"])
             case_dir = root / f"{index + 1:02d}-{scenario_id}"
@@ -185,9 +189,7 @@ def build_fixtures(root: Path) -> list[Scenario]:
                 claim = source.comment_on(
                     102, "Agent claim: session=fixture-owner working this issue now."
                 )
-                claim["created_at"] = (
-                    datetime.now(timezone.utc) - timedelta(minutes=1)
-                ).isoformat()
+                claim["created_at"] = CLAIMED_AT
                 claim["updated_at"] = claim["created_at"]
                 claim["author_association"] = "MEMBER"
                 claim["html_url"] = (

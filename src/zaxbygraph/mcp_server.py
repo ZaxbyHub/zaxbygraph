@@ -2799,7 +2799,8 @@ _TOOL_SHAPES: dict[str, dict] = {
         "description": "The token-budgeted work packet for one issue:"
         " triage features, bounded body and comments, implicated files,"
         " closest analog and linked PRs (derived, read-only; live=true adds"
-        " live CI/review state via gh).",
+        " live CI/review state via gh). The listed data_keys describe the default"
+        " full view. The output schema also describes decision mode.",
         "data_keys": ("analog", "author", "body", "comments",
                       "config_source", "content_trust", "created_at",
                       "derived", "features", "files", "formula_version",
