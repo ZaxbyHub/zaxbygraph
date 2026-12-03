@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.7.0 hash=2c6b9e00e109722bb6f7c76682325916fbd21ca2dd907fc0ca2f3438ceff3547 -->
+<!-- zaxbygraph skill-version: 0.7.0 hash=6aef59affe430db09c405743d938a906013624efb707ba479d12b990c3a1445a -->
 
 # ZaxbyGraph
 
@@ -160,6 +160,17 @@ registers it.
 - The CLI remains the fallback surface. Writes: `sync` exists on BOTH surfaces
   (CLI command and MCP tool), and a stale MCP read also starts a background
   sync — the MCP surface is not read-only.
+
+For older versions without `comment_match`, look up a citation by rerunning
+the comment search for the parent. Substitute the FTS expression, repository,
+and item number. Use the same bot filter if the original search excluded bots.
+
+```bash
+zaxbygraph sql "SELECT c.kind, c.github_id, c.html_url, snippet(comments_fts, -1, '«', '»', '…', 12) AS excerpt FROM comments_fts JOIN comments AS c ON c.pk = comments_fts.rowid WHERE comments_fts MATCH 'zephyr' AND c.repo = 'owner/repo' AND c.number = 42 ORDER BY bm25(comments_fts), c.kind, c.github_id LIMIT 1" --repo owner/repo
+```
+
+Older versions may pick a different snippet when BM25 ties. Cite the returned
+URL only after confirming that this row contains the evidence you need.
 
 ## Which command answers which question
 

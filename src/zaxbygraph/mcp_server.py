@@ -2114,6 +2114,18 @@ def _props(fields: dict, required: tuple | None = None) -> dict:
     return out
 
 
+_SEARCH_MATCH = {
+    "type": ["object", "null"],
+    "properties": {
+        "repo": _STR,
+        "kind": {"enum": ["issue_comment", "review_comment", "review"]},
+        "id": _INT,
+        "url": {"type": ["string", "null"]},
+    },
+    "required": ["repo", "kind", "id", "url"],
+}
+
+
 _TOOL_SHAPES: dict[str, dict] = {
     "changes": {
         "cli": "changes",
@@ -2204,12 +2216,13 @@ _TOOL_SHAPES: dict[str, dict] = {
         },
         "data": _props(
             {
-                "items": _open_objects(
-                    "hit rows: {repo, number, kind, title, state, author,"
-                    " updated_at, html_url, snippet, matching_comments,"
-                    " comment_snippet, comment_match, matching_reviews, review_snippet, review_match}."
-                    " Locators are null or {repo, kind, id, url}; url can be null."
-                ),
+                "items": {
+                    "type": "array",
+                    "items": _props({
+                        "comment_match": _SEARCH_MATCH,
+                        "review_match": _SEARCH_MATCH,
+                    }),
+                },
                 "matched_mode": _STR,
                 "total_matches": _INT,
                 "strict_matches": _INT,
