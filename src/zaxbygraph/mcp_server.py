@@ -2023,21 +2023,38 @@ def _tool_changes(arguments: dict, ctx) -> dict:
 
 def _tool_claims(arguments: dict, ctx) -> dict:
     live = _bool_arg(arguments, "live")
+    window_only = _bool_arg(arguments, "window_only")
     slug, db_path = _resolve_target(arguments, ctx)
+    if window_only and not live:
+        raise ToolError(
+            "bad_request",
+            "window_only requires live=true",
+            hint="pass live=true with window_only=true to read the active claim window",
+            slug=slug,
+            db_path=db_path,
+        )
     if live:
         def _flow(repo: str, cfg: dict):
             from zaxbygraph import claims as claims_mod
 
             try:
-                return "claimed", claims_mod.list_claims_live(repo, cfg), None
+                return "claimed", claims_mod.list_claims_live(
+                    repo, cfg, window_only=window_only
+                ), None
             except claims_mod.GhFailure as exc:
                 return (
                     "github_unreachable",
                     {
                         "outcome": "github_unreachable",
-                        "details": {"reason": exc.message},
+                        "details": {
+                            "reason": exc.message,
+                            **({"kind": exc.kind} if exc.kind else {}),
+                        },
                         "claims_config": claims_mod.claims_config_echo(cfg),
                         "config_source": cfg.get("_config_source") or "built-ins",
+                        "live": True,
+                        **({"window_only": True} if window_only else {}),
+                        "derived": False,
                     },
                     f"GitHub could not be reached: {exc.message}",
                 )
@@ -3028,7 +3045,8 @@ _TOOL_SHAPES: dict[str, dict] = {
         " the later of the last incremental listing stamp and the last"
         " completed full sync's stamp; with no stamp or for later-dated claims,"
         " the issue's latest observation proof is used); live=true reads the"
-        " repo-wide comments feed from GitHub with wall-clock ages.",
+        " repo-wide comments feed from GitHub with wall-clock ages;"
+        " window_only=true limits a live read to the active claim window.",
         # FB-024: `claims`/`stale_claims` are CONDITIONAL, not
         # always-present. A live read that FAILED must not fabricate an empty
         # listing out of a read that never happened (the rule
@@ -3056,6 +3074,8 @@ _TOOL_SHAPES: dict[str, dict] = {
                 ),
                 "derived": _BOOL,
                 "live": _BOOL,
+                "window_only": _BOOL,
+                "details": _OPEN_OBJ,
                 "truncated": {
                     "type": "boolean",
                     "description": "present when the live presentation cap"
@@ -3454,13 +3474,18 @@ _TOOLS: list[dict] = [
     },
     {
         "name": "claims",
-        "description": "Active and stale work-claim comments with parsed evidence (the CLI claims command; derived ages use the later of the last incremental listing stamp and the last completed full sync's stamp; with no stamp or for later-dated claims, the issue's latest observation proof is used; live=true reads GitHub with wall-clock ages)",
+        "description": "Active and stale work-claim comments with parsed evidence (the CLI claims command; derived ages use the later of the last incremental listing stamp and the last completed full sync's stamp; with no stamp or for later-dated claims, the issue's latest observation proof is used; live=true reads GitHub with wall-clock ages; window_only=true limits a live read to the active claim window)",
         "inputSchema": _schema(
             {
                 "live": {
                     "type": "boolean",
                     "default": False,
                     "description": "Read the repo-wide comment feed from GitHub at call time (live: true, derived: false; the store is never written)",
+                },
+                "window_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "For live claims, read only comments in the active claim window. The default reads the full comment feed.",
                 },
                 **_REPO_DB,
             }

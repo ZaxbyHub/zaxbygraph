@@ -525,7 +525,7 @@ pattern alone ("Working this issue now ..."), held by no token.
 zaxbygraph claim N... [--settle-seconds S]        # post a claim (live GitHub write)
 zaxbygraph release N... --token TOK | --tokenless # end matching claims
 zaxbygraph pr-guard N...                          # open PRs closing a named issue
-zaxbygraph claims [--live]                        # active + stale claim listing
+zaxbygraph claims [--live] [--window-only]         # active + stale claim listing
 ```
 
 `claim` validates the login (trusted claim authors: the repo owner, org
@@ -592,14 +592,51 @@ file is byte-identical when no refresh is requested; the claim workflow
 writes GitHub comments only, while `claims --max-age` may write it via
 `sync` (and `doctor --consolidate` can write it directly).
 
-Safety reads fail CLOSED, and their caps surface as `github_unreachable`
-with the reason in `details`: the repo-wide comment feed is paged to 40
-pages x 100 (a feed that FILLS all 40 pages — 4000 comments — cannot be
-listed live, because a full page cannot prove there is no next one), and so
-is each named issue's own comment history (read by `claim` and `release`),
-and the open-PR list is capped at 500 (a repository with 500 or more open
-PRs cannot pass `claim`, `pr-guard` or `claims --live`; `release` reads only
-the named issues' own histories and has no PR-list cap). A cap is a refusal, not a verdict that the work is free.
+For a large repository, `claims --live --window-only` reads the complete
+repo-wide comment feed updated since one second before the configured
+claim-window boundary, then returns claims created within `[claims]
+window_hours`, including released or closed entries for context. It does not
+apply the 500-entry presentation limit and omits older stale claims. The
+windowed read must exhaust the feed to prove coverage. It reads at most 200
+pages; if it reaches that cap first, the command exits 6 with
+`data.details.kind: "page_cap"` and does not return a partial listing. It also
+retains at most 16 MiB of recognized claim and release comment text. Exceeding
+that budget exits 6 with `data.details.kind: "text_budget"`, without a partial
+listing. Non-claim and non-release comment bodies are discarded after page
+validation. Without `--window-only`, `claims --live` continues to request the
+full feed and fails closed at its page cap. An exactly full final page is
+accepted after an exhaustion probe. The MCP `claims` tool accepts
+`live=true, window_only=true` for the same windowed view. If the windowed read observes a claim created
+after its listing anchor, it refuses with a retry message instead of omitting
+the in-flight claim. Live pagination is not an atomic GitHub snapshot. For a
+selected issue, `claim N` reads that issue's full comment history and `pr-guard
+N` checks closing PRs, each within its documented caps.
+
+Claim phrases are configurable with `[claims] patterns`; phrases that do not
+match a configured pattern are not parsed as claims. Add locally used claim
+formats to this setting instead of assuming arbitrary natural language will
+be recognized.
+
+Safety reads fail CLOSED, and page caps surface as `github_unreachable` with
+`details.kind: "page_cap"`. Inspect `details.reason` to identify the capped
+read. The full repo-wide comment feed for `claims --live` is capped at 40
+pages x 100. Its exact-full final page is checked with an exhaustion probe.
+The `--window-only` feed is capped at 200 pages. Each named issue's own comment
+history (read by `claim` and `release`) is capped at 40 x 100, and the open-PR
+list used by `claim`, `pr-guard` and `claims --live` is capped at 500. A
+repository with 500 or more open PRs cannot pass those commands; `release`
+reads only the named issues' own histories and has no PR-list cap. A cap is a
+refusal, not a verdict that the work is free. A full comment-feed cap affects
+`claims --live`, not the separate `pr-guard` or per-issue comment reads used by
+`claim` and `release`, subject to their own caps. If the full comment feed is
+capped, use `claims --live --window-only`. If that windowed feed or its text
+budget is capped, use `claim N` to attempt work on one named issue or
+`pr-guard N` for a read-only closing-PR check, provided each required read is
+within its cap. If the open-PR list itself is
+capped, inspect the exact issue and relevant PR records in GitHub for
+investigation; the CLI has no targeted override, and the capped result does
+not authorize a claim. Never infer that omitted or unread entries mean work is
+available.
 
 A release needs no trusted author: the claim token is public in the claim
 comment (it is an identifier, not a secret), so any commenter whose comment

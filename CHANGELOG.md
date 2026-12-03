@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+- **#125** Live claim listings can request the complete configured claim window
+  with `claims --live --window-only` on repositories whose full comment feed
+  exceeds the safety page cap. The windowed feed is bounded to 200 pages and
+  16 MiB of recognized claim/release text, includes released and closed entries
+  for context, and is not an atomic GitHub
+  snapshot. It refuses with a retry message if it observes a claim created
+  after its listing anchor. Exactly exhausted feeds at the cap are accepted,
+  while incomplete feeds fail closed with `details.kind: "page_cap"`; the text
+  budget refusal uses `details.kind: "text_budget"`. The
+  skill uses `details.reason` to distinguish full-feed, window-feed and
+  open-PR-list caps, and documents the limits of each recovery path. The
+  existing `[claims] patterns` setting is the supported way to recognize additional
+  claim phrases, including `Claiming for active work`.
 - **#118** The `brief`, `claim`, `release`, `pr-guard`, `overlap`, and
   `what-closed` item-number positionals now require canonical ASCII digits in
   the signed 64-bit positive range. Previously accepted forms such as `+10`

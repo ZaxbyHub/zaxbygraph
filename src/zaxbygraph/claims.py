@@ -14,9 +14,9 @@ surfaces in a payload.
 
 gh routing rules (the live seam): ``gh api`` carries explicit
 ``repos/O/R/...`` routes (never ``-R`` -- ``gh api`` rejects it); ``-R O/R``
-appears ONLY on the ``gh pr list`` call. No window-bound ``since=`` appears
-anywhere: every read is a FULL history read, because an expired claim must
-still be listed and a safety read must be complete.
+appears ONLY on the ``gh pr list`` call. The optional windowed live listing
+uses ``since=``; per-issue safety reads and the default listing use full
+history.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Sequence
 
 try:  # Python 3.11+ stdlib
@@ -82,6 +82,11 @@ _GH_TIMEOUT_S_DEFAULT = 30.0
 #: of proceeding on partial evidence. Only the repo-wide presentation feed
 #: may cap, and only AFTER complete collection.
 _SAFETY_MAX_PAGES = 40
+#: An explicit windowed listing may need to span a busy recent feed. It is
+#: still bounded and refuses rather than returning an incomplete window.
+_WINDOW_MAX_PAGES = 200
+#: Bound retained comment text as well as page count for busy repositories.
+_WINDOW_MAX_RETAINED_TEXT_BYTES = 16 * 1024 * 1024
 #: The page size every paged gh read requests; the completeness check uses
 #: the RAW page length against it (FB-018).
 _PAGE_SIZE = 100
@@ -863,9 +868,10 @@ def _runner(run_gh: Callable | None) -> Callable:
 class _GhFailure(Exception):
     """A gh call that failed before anything could be posted."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, kind: str | None = None) -> None:
         super().__init__(message)
         self.message = message
+        self.kind = kind
 
 
 #: Public alias: the CLI/MCP adapters catch this to translate a failed gh
@@ -1000,7 +1006,7 @@ def _resolve_login_trust(
     return False, probes
 
 
-# -- paged FULL reads (never a window-bound since=) --------------------------
+# -- paged reads -------------------------------------------------------------
 
 
 def _read_page_stream(
@@ -1009,14 +1015,19 @@ def _read_page_stream(
     *,
     max_pages: int,
     what: str,
+    probe_after_cap: bool = False,
+    require_cursor_progress: bool = False,
+    retain: Callable[[dict], bool] | None = None,
 ) -> list[dict]:
-    """A paged FULL read: every page joined until exhausted (a page shorter
-    than the page size, or a page whose comment ids were all already seen).
-    Reaching ``max_pages`` raises -- the caller decides fail-closed (a
-    safety read) or truncated (a presentation read)."""
+    """Read until exhaustion and refuse when the page budget is exceeded.
+
+    Repo-wide listings can probe one page beyond the budget to distinguish an
+    exactly full final page from an incomplete result. Safety callers retain
+    their stricter budget. Windowed reads require advancing page IDs.
+    """
     out: list[dict] = []
     seen_ids: set = set()
-    for page_no in range(1, max_pages + 1):
+    for page_no in range(1, max_pages + 1 + int(probe_after_cap)):
         rc, stdout, stderr = runner(argv_for_page(page_no))
         _check_rc(rc, stderr, f"{what} page {page_no}")
         try:
@@ -1025,6 +1036,14 @@ def _read_page_stream(
             raise _GhFailure(f"gh {what} page {page_no} was unparseable: {exc}") from exc
         if not isinstance(payload, list):
             raise _GhFailure(f"gh {what} page {page_no} was not a list")
+        if page_no > max_pages:
+            if not payload:
+                return out
+            raise _GhFailure(
+                f"gh {what} exceeded the page cap ({max_pages} pages) without exhausting"
+                " the listing",
+                kind="page_cap",
+            )
         malformed = [e for e in payload if not isinstance(e, dict)]
         if malformed:
             # A safety read is complete or it fails closed (FB-018): a
@@ -1037,12 +1056,21 @@ def _read_page_stream(
                 + "; the read fails closed rather than dropping unknown content"
             )
         entries = list(payload)
+        if require_cursor_progress:
+            ids = [entry.get("id") for entry in entries]
+            if any(type(value) is not int or value <= 0 for value in ids):
+                raise _GhFailure(f"gh {what} page {page_no} had invalid comment ids")
+            if len(set(ids)) != len(ids) or seen_ids.intersection(ids):
+                raise _GhFailure(
+                    f"gh {what} page {page_no} overlapped an earlier page;"
+                    " the listing may be incomplete"
+                )
         page_ids = {
             e["id"] for e in entries if isinstance(e.get("id"), int)
         }
         fresh = bool(page_ids - seen_ids) if page_ids else None
         seen_ids |= page_ids
-        out.extend(entries)
+        out.extend(entry for entry in entries if retain is None or retain(entry))
         # Completeness is judged on the RAW page length (FB-018): counting
         # only well-formed entries would treat a full page carrying one
         # malformed element as the final page and silently truncate the
@@ -1050,12 +1078,17 @@ def _read_page_stream(
         if len(payload) < _PAGE_SIZE:
             return out
         if fresh is False:
+            if require_cursor_progress:
+                raise _GhFailure(
+                    f"gh {what} page {page_no} did not advance; the listing may be incomplete"
+                )
             # A page of only-already-seen comment ids: the listing is
             # exhausted (a server that ignores the page cursor).
             return out
     raise _GhFailure(
         f"gh {what} exceeded the page cap ({max_pages} pages) without exhausting"
-        " the listing"
+        " the listing",
+        kind="page_cap",
     )
 
 
@@ -1140,7 +1173,8 @@ def _open_closing_prs(runner: Callable, repo: str) -> list[dict]:
         # collisions" from truncated evidence.
         raise _GhFailure(
             f"gh pr list returned the full --limit {_PR_LIST_LIMIT} cap;"
-            " the closing-reference read may be partial"
+            " the closing-reference read may be partial",
+            kind="page_cap",
         )
     out: list[dict] = []
     for entry in payload:
@@ -1233,34 +1267,94 @@ def _live_claims_for_issue(
     return adjusted
 
 
-def list_claims_live(repo: str, cfg: dict, run_gh: Callable | None = None) -> dict:
-    """The ``claims --live`` view: the repo-wide comments feed (paged, FULL
-    -- no ``since=``, because expired claims must be listed), each candidate
-    re-validated through its own issue read plus the open-PR list. The store
-    is never opened for writing and never synced."""
+def list_claims_live(
+    repo: str, cfg: dict, run_gh: Callable | None = None, *, window_only: bool = False
+) -> dict:
+    """Read the repo-wide feed and revalidate each candidate issue and PR.
+
+    By default this reads full history, including expired claims. Window mode
+    requests comments updated since just before the configured claim window,
+    and retains claims created in that window. GitHub pagination is a live view rather
+    than a snapshot, so concurrent edits or deletions can change the feed.
+    Neither mode writes to or synchronizes the store.
+    """
     runner = _runner(run_gh)
+    anchor = _now().replace(microsecond=0)
+    since = ""
+    window_start = None
+    if window_only:
+        # Include the whole boundary second, including callers whose clock
+        # has subsecond precision. GitHub's filter is on updated_at, so this
+        # also retains older comments edited within the window.
+        try:
+            window_start = anchor - timedelta(hours=cfg.get("window_hours", 72))
+            cutoff = window_start - timedelta(seconds=1)
+        except OverflowError:
+            window_start = cutoff = datetime.min.replace(tzinfo=timezone.utc)
+        since = "&since=" + cutoff.isoformat(timespec="seconds").replace("+00:00", "Z")
 
     def _argv(page: int) -> list[str]:
         return [
             "gh", "api",
-            f"repos/{repo}/issues/comments?page={page}&per_page={_PAGE_SIZE}",
+            f"repos/{repo}/issues/comments?page={page}&per_page={_PAGE_SIZE}{since}",
         ]
 
+    retained_text_bytes = 0
+
+    def _retain_window_entry(entry: dict) -> bool:
+        nonlocal retained_text_bytes
+        body = entry.get("body")
+        if not isinstance(body, str):
+            raise _GhFailure("gh issues/comments contained a comment with an invalid body")
+        relevant = parse_release(body, cfg) is not None or parse_claim(body, cfg) is not None
+        if relevant:
+            try:
+                retained_text_bytes += len(body.encode("utf-8"))
+            except UnicodeEncodeError as exc:
+                raise _GhFailure("gh issues/comments contained invalid comment text") from exc
+            if retained_text_bytes > _WINDOW_MAX_RETAINED_TEXT_BYTES:
+                raise _GhFailure(
+                    "gh issues/comments exceeded the live window text budget",
+                    kind="text_budget",
+                )
+        return relevant
+
     feed = _read_page_stream(
-        runner, _argv, max_pages=_SAFETY_MAX_PAGES, what="issues/comments"
+        runner, _argv,
+        max_pages=_WINDOW_MAX_PAGES if window_only else _SAFETY_MAX_PAGES,
+        what="issues/comments", probe_after_cap=True,
+        require_cursor_progress=window_only,
+        retain=_retain_window_entry if window_only else None,
     )
 
     by_issue: dict[int, list[dict]] = {}
     for entry in feed:
+        if window_only:
+            created = _parse_instant(entry.get("created_at"))
+            if created is None:
+                raise _GhFailure("gh issues/comments contained claim or release text with an invalid creation time")
+            if created > anchor:
+                raise _GhFailure(
+                    "gh issues/comments contained claim or release text newer than the listing anchor;"
+                    " retry the live listing"
+                )
         number = entry.get("issue_number")
         if number is None:
             url = str(entry.get("issue_url") or "")
             match = re.search(r"/issues/(\d+)$", url)
-            number = int(match.group(1)) if match else None
+            number = match.group(1) if match else None
         try:
+            if window_only and type(number) not in (int, str):
+                raise ValueError("invalid issue number type")
             number = int(number)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            if window_only:
+                raise _GhFailure(
+                    "gh issues/comments contained claim or release text with an invalid issue number"
+                ) from exc
             continue
+        if window_only and number <= 0:
+            raise _GhFailure("gh issues/comments contained claim or release text with an invalid issue number")
         by_issue.setdefault(number, []).append(entry)
 
     prs = _open_closing_prs(runner, repo)
@@ -1272,6 +1366,12 @@ def list_claims_live(repo: str, cfg: dict, run_gh: Callable | None = None) -> di
     claims: list[dict] = []
     for number in sorted(by_issue):
         comments = by_issue[number]
+        if not any(
+            parse_release(c.get("body"), cfg) is None
+            and parse_claim(c.get("body"), cfg) is not None
+            for c in comments
+        ):
+            continue
         # PR-conversation comments are not issue claims: the per-candidate
         # issue read tells issue from PR (a pull_request key) and supplies
         # the open/closed state. The read is a SAFETY read: a candidate
@@ -1281,7 +1381,10 @@ def list_claims_live(repo: str, cfg: dict, run_gh: Callable | None = None) -> di
         record = _issue_record(runner, repo, number)
         if isinstance(record.get("pull_request"), dict):
             continue  # a PR conversation thread, not an issue claim
-        issue_open = str(record.get("state") or "").lower() == "open"
+        state = str(record.get("state") or "").lower()
+        if window_only and state not in ("open", "closed"):
+            raise _GhFailure(f"gh issues/{number} returned an invalid issue state")
+        issue_open = state == "open"
         rows = [
             (
                 number,
@@ -1297,10 +1400,15 @@ def list_claims_live(repo: str, cfg: dict, run_gh: Callable | None = None) -> di
             )
             for c in comments
         ]
+        classification_time = anchor if window_only else _now()
         entries = collect_claims(
-            None, "", rows, cfg, _now().strftime("%Y-%m-%dT%H:%M:%SZ")
+            None, "", rows, cfg, classification_time.strftime("%Y-%m-%dT%H:%M:%SZ")
         )
         for entry in entries:
+            created = _parse_instant(entry.get("created_at"))
+            if window_only:
+                if created < window_start:
+                    continue
             if issue_open and number not in closes_by_issue:
                 claims.append(entry)
             else:
@@ -1313,7 +1421,7 @@ def list_claims_live(repo: str, cfg: dict, run_gh: Callable | None = None) -> di
         key=lambda c: (str(c.get("created_at") or ""), c.get("comment_id") or 0)
     )
     newest_first = list(reversed(claims))
-    truncated = len(newest_first) > _PRESENTATION_MAX_ENTRIES
+    truncated = not window_only and len(newest_first) > _PRESENTATION_MAX_ENTRIES
     if truncated:
         newest_first = newest_first[:_PRESENTATION_MAX_ENTRIES]
     window = float(cfg.get("window_hours", 72) or 0)
@@ -1327,6 +1435,7 @@ def list_claims_live(repo: str, cfg: dict, run_gh: Callable | None = None) -> di
         "stale_claims": stale,
         "derived": False,
         "live": True,
+        **({"window_only": True} if window_only else {}),
         "truncated": truncated,
         "claims_config": claims_config_echo(cfg),
         "config_source": cfg.get("_config_source") or "built-ins",
@@ -1416,9 +1525,12 @@ def _sync_numbers_hint(numbers: Iterable[int]) -> str:
 
 
 def _gh_unreachable(exc: _GhFailure) -> tuple[str, dict, str]:
+    details = {"reason": exc.message}
+    if exc.kind is not None:
+        details["kind"] = exc.kind
     return (
         "github_unreachable",
-        {"outcome": "github_unreachable", "details": {"reason": exc.message}},
+        {"outcome": "github_unreachable", "details": details},
         f"GitHub could not be reached: {exc.message}",
     )
 

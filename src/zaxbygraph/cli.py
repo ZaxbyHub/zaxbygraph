@@ -2500,17 +2500,32 @@ def _claims_query(
 
 
 def cmd_claims(args: argparse.Namespace) -> int:
+    if bool(getattr(args, "window_only", False)) and not bool(
+        getattr(args, "live", False)
+    ):
+        return emit_failure(
+            args,
+            2,
+            "--window-only requires --live",
+            code_key="bad_request",
+            hint="pass --live with --window-only to read the active claim window",
+        )
     if bool(getattr(args, "live", False)):
 
         def _flow(repo: str, cfg: dict):
             try:
-                return "claimed", claims_mod.list_claims_live(repo, cfg), None
+                return "claimed", claims_mod.list_claims_live(
+                    repo, cfg, window_only=bool(getattr(args, "window_only", False))
+                ), None
             except claims_mod.GhFailure as exc:
                 return (
                     "github_unreachable",
                     {
                         "outcome": "github_unreachable",
-                        "details": {"reason": exc.message},
+                        "details": {
+                            "reason": exc.message,
+                            **({"kind": exc.kind} if exc.kind else {}),
+                        },
                         "claims_config": claims_mod.claims_config_echo(cfg),
                         "config_source": cfg.get("_config_source") or "built-ins",
                         # FB-024: the listing's always-present keys. A live
@@ -2520,6 +2535,7 @@ def cmd_claims(args: argparse.Namespace) -> int:
                         # stale_claims listings stay ABSENT rather than
                         # fabricated empty from a read that never happened.
                         "live": True,
+                        **({"window_only": True} if getattr(args, "window_only", False) else {}),
                         "derived": False,
                     },
                     f"GitHub could not be reached: {exc.message}",
@@ -4336,6 +4352,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--live", action="store_true",
         help="Read the repo-wide comment feed from GitHub at call time"
         " (live: true, derived: false; the store is never written)",
+    )
+    sp.add_argument(
+        "--window-only", action="store_true",
+        help="Limit the live comments feed to the active claim window (requires --live)",
     )
     sp.add_argument("--config", help="Explicit [claims] TOML (highest precedence)")
     sp.set_defaults(func=cmd_claims)
