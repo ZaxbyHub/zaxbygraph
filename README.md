@@ -326,6 +326,10 @@ size, bounded by `top_k` when no explicit `--pool` is given); `brief` is one
 
 ### Triage, bundles and work packets — `triage`, `bundle`, `brief`
 
+Use `brief N --view decision` for gates, fixing PR evidence, file candidates,
+and coverage. See the [evidence query recipes](docs/decision-view.md) for CLI
+and MCP examples.
+
 Three more derived reads (same `derived: true` contract, read-only, store
 bytes unchanged) form the work-selection layer: they rank what is worth
 doing, group it, and hand one item's context to an agent.
@@ -333,7 +337,7 @@ doing, group it, and hand one item's context to an agent.
 ```bash
 zaxbygraph triage [--limit 20] [--cursor T:N] [--top-k K] [--include-gated] [--as-of T] [--config TRIAGE.toml]
 zaxbygraph bundle [--size 2-3] [--count 5] [--pool N,M] [--exclude N,M] [--allow-shared-files] [--max-files N] [--budget-tokens B] [--as-of T] [--config TRIAGE.toml]
-zaxbygraph brief N [--budget-tokens 4000] [--live] [--config TRIAGE.toml]
+zaxbygraph brief N [--view full|decision] [--budget-tokens 4000] [--live] [--config TRIAGE.toml]
 ```
 
 `triage` scores every open issue in two stages. Pre-v7 stores (reads never

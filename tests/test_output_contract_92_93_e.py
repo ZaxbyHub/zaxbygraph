@@ -74,6 +74,20 @@ def validate(schema, value, path: str, errors: list) -> None:
     if not isinstance(schema, dict):
         errors.append(f"{path}: schema node is not an object: {schema!r}")
         return
+    if "const" in schema and value != schema["const"]:
+        errors.append(f"{path}: expected constant {schema['const']!r}")
+        return
+    if "anyOf" in schema:
+        failures = []
+        for branch in schema["anyOf"]:
+            branch_errors = []
+            validate(branch, value, path, branch_errors)
+            if not branch_errors:
+                break
+            failures.extend(branch_errors)
+        else:
+            errors.append(f"{path}: no schema variant matched: {failures}")
+            return
     declared = schema.get("type")
     if declared is not None:
         names = declared if isinstance(declared, list) else [declared]

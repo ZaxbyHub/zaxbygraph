@@ -1791,7 +1791,8 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
     finally:
         conn.close()
     emit_result(
-        args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line
+        args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line,
+        truncated=getattr(args, "view", None) == "decision" and bool(data.get("truncated")),
     )
     return 0
 
@@ -2067,6 +2068,7 @@ def _brief_query(
     live: bool,
     exclude_bots: bool,
     config: str | None,
+    view: str,
     repo: str,
     db_path: Path | None = None,
 ) -> dict:
@@ -2074,6 +2076,10 @@ def _brief_query(
 
     store_cfg, cwd_cfg, explicit = _resolve_weight_config(db_path, config)
     weights = _derive.load_weights(store_cfg, cwd_cfg, explicit)
+    # Both public readers close this connection after building the envelope.
+    # Keep the decision payload and envelope on the same database snapshot.
+    if view == "decision" and not conn.in_transaction:
+        conn.execute("BEGIN")
     return _derive.brief(
         conn,
         repo,
@@ -2083,6 +2089,7 @@ def _brief_query(
         live=live,
         weights=weights,
         exclude_bots=exclude_bots,
+        view=view,
     )
 
 
@@ -2206,6 +2213,7 @@ def cmd_brief(args: argparse.Namespace) -> int:
         bool(getattr(args, "live", False)),
         bool(getattr(args, "no_bots", False)),
         args.config,
+        getattr(args, "view", "full"),
     )
 
 
@@ -3735,7 +3743,7 @@ def _schema_output_shape(args: argparse.Namespace, command: str) -> int:
     land with #70's registry extension)."""
     # Lazy import: mcp_server imports this module at scope, so the CLI only
     # pulls the registry (and its heavier imports) when --output runs.
-    from zaxbygraph.mcp_server import CLI_OUTPUT_SHAPES
+    from zaxbygraph.mcp_server import CLI_OUTPUT_SHAPES, _DECISION_BRIEF_DATA
 
     entry = CLI_OUTPUT_SHAPES.get(command)
     if entry is None:
@@ -3750,6 +3758,11 @@ def _schema_output_shape(args: argparse.Namespace, command: str) -> int:
             code_key="bad_request",
             hint=f"read commands with declared shapes: {known}",
         )
+    schema = _full_envelope_schema(command)
+    if command == "brief":
+        schema["properties"]["data"] = {
+            "anyOf": [schema["properties"]["data"], _DECISION_BRIEF_DATA],
+        }
     emit_result(
         args,
         {
@@ -3758,7 +3771,7 @@ def _schema_output_shape(args: argparse.Namespace, command: str) -> int:
             "data_kind": entry.get("data_kind", "object"),
             "description": entry["description"],
             "mcp_tool": entry.get("mcp_tool"),
-            "schema": _full_envelope_schema(command),
+            "schema": schema,
         },
         slug=getattr(args, "repo", None) or None,
         db_path=getattr(args, "db", None),
@@ -4259,6 +4272,10 @@ def build_parser() -> argparse.ArgumentParser:
         " out of the packet; reports bots_omitted (filtered rows)",
     )
     sp.add_argument("--config", help="Explicit [triage] TOML (highest precedence)")
+    sp.add_argument(
+        "--view", choices=("full", "decision"), default="full",
+        help="Return the full work packet or a compact decision view",
+    )
     sp.set_defaults(func=cmd_brief)
 
     sp = sub.add_parser(

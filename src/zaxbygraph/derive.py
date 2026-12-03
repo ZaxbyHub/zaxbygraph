@@ -37,6 +37,7 @@ import math
 import re
 import sqlite3
 import tomllib
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
@@ -3980,6 +3981,123 @@ def _brief_live(
     return {"prs": prs, "omitted_prs": omitted_prs}, None
 
 
+def _command_path_operands(raw: str) -> list[str] | None:
+    """Recognize simple command evidence without interpreting shell syntax."""
+    import shlex
+
+    if len(raw) > 4096 or any(char in raw for char in "\r\n|&;<>$`"):
+        return None
+    lexer = shlex.shlex(raw, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.escape = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    if not tokens or tokens[0].lower() not in {
+        "bash", "bun", "cat", "git", "node", "python", "python3",
+        "pytest", "rg", "ruff", "sh", "uv",
+    }:
+        return None
+    command, *arguments = tokens
+    command = command.lower()
+    if command in {"cat", "git", "pytest"} and "--" in arguments:
+        candidates = arguments[arguments.index("--") + 1:]
+    elif command in {"bash", "bun", "node", "python", "python3", "sh"}:
+        candidates = arguments[:1]
+    elif command in {"cat", "pytest"}:
+        candidates = []
+        for argument in arguments:
+            if argument.startswith("-"):
+                break
+            candidates.append(argument)
+    else:
+        candidates = []
+    operands = []
+    for token in candidates:
+        path = token.replace("\\", "/")
+        if (
+            not path.startswith(("-", "/"))
+            and ":" not in path
+            and "/" in path
+            and re.search(r"/[^/]+\.[A-Za-z0-9]+$", path)
+            and ".." not in path.split("/")
+        ):
+            operands.append(path)
+    return list(dict.fromkeys(operands))
+
+
+def _decision_files(
+    references: Iterable[tuple[str, str]], vocabulary: set[str],
+) -> dict:
+    by_suffix: dict[str, list[str]] = {}
+    for path in vocabulary:
+        parts = PurePosixPath(path).parts
+        for index in range(len(parts)):
+            by_suffix.setdefault("/".join(parts[index:]), []).append(path)
+    paths = set()
+    commands = []
+    resolved = set()
+    unverified = set()
+    for raw, origin in references:
+        operands = _command_path_operands(raw)
+        if operands is None:
+            path = _norm_path(raw)
+            if not path:
+                continue
+            match = _resolve_ref(path, vocabulary, by_suffix)
+            if match is not None:
+                resolved.add(match)
+            else:
+                paths.add(path)
+        else:
+            for operand in operands:
+                match = _resolve_ref(_norm_path(operand), vocabulary, by_suffix)
+                if match is None:
+                    unverified.add(operand)
+                else:
+                    resolved.add(match)
+            commands.append({
+                "raw": _untrusted(raw),
+                "origin": origin,
+                "path_operands": operands,
+            })
+    return {
+        "resolved": sorted(resolved),
+        "unresolved": [
+            {"path": path, "not_in_vocabulary": True} for path in sorted(paths)
+        ],
+        "unresolved_count": len(paths),
+        "unverified_operands": sorted(unverified),
+        "command_evidence": commands,
+    }
+
+
+def _decision_references(conn, repo, number, exclude_bots):
+    """Return exact stored refs without leaking filtered bot text."""
+    bot_filter = ""
+    if exclude_bots:
+        bot_filter = """
+            AND NOT EXISTS (
+                SELECT 1 FROM comments c JOIN actors a ON a.login = c.author
+                WHERE c.repo = p.repo AND c.number = p.number AND a.is_bot = 1
+                  AND p.origin = c.kind || ':' || c.github_id
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM reviews r JOIN actors a ON a.login = r.author
+                WHERE r.repo = p.repo AND r.number = p.number AND a.is_bot = 1
+                  AND p.origin = 'review:' || r.id
+            )
+        """
+    return conn.execute(
+        "SELECT p.path, p.origin FROM item_path_refs p"
+        " WHERE p.repo = ? AND p.number = ?" + bot_filter +
+        " ORDER BY p.path, p.origin",
+        (repo, number),
+    )
+
+
 def brief(
     conn: sqlite3.Connection,
     repo: str,
@@ -3990,6 +4108,7 @@ def brief(
     gh_path: str = "gh",
     weights: dict | None = None,
     exclude_bots: bool = False,
+    view: str = "full",
 ) -> dict:
     """The work packet for one issue (issue #30, 04-root-cause.md section
     4): the triage feature row, the body truncated at paragraph boundaries,
@@ -4038,6 +4157,8 @@ def brief(
         # Mirrors --size: a non-positive budget is a bad request, never a
         # silently-disabled cap (pr45 review K09).
         raise ValueError("budget-tokens must be a positive integer")
+    if view == "decision" and live:
+        raise ValueError("the decision view uses stored evidence; use the full view for live reads")
     cfg = load_triage_config(*_triage_config_chain(conn, config))
     # Single-row compute (issue #70 AC1): the packet needs THIS
     # issue's row, not the whole ranking - the hotspot normalisation
@@ -4184,6 +4305,7 @@ def brief(
         " LEFT JOIN actors la ON la.login = i.author" if exclude_bots else ""
     )
     linked: list[dict] = []
+    fixing: dict[int, set[str]] = {}
     live_prs: set[int] = set()
     omitted_prs: set[int] = set()
     # linked_pr: the issue (src) points at its linked PR (dst); the closes
@@ -4217,7 +4339,7 @@ def brief(
             }
         )
     for erow in conn.execute(
-        "SELECT CAST(e.src_id AS INTEGER) AS pr, i.title AS pr_title,"
+        "SELECT CAST(e.src_id AS INTEGER) AS pr, i.title AS pr_title, e.rel,"
         f" i.state AS pr_state{link_bot_select} FROM edges e JOIN items i"
         " ON i.repo = e.repo AND i.number = CAST(e.src_id AS INTEGER)"
         f"{link_bot_join}"
@@ -4227,6 +4349,10 @@ def brief(
         (repo, str(number)),
     ):
         pr = erow["pr"]
+        if view == "decision" and erow["pr_state"] == "open" and (
+            not exclude_bots or not erow["author_is_bot"]
+        ):
+            fixing.setdefault(pr, set()).add(erow["rel"])
         if pr is None or pr in live_prs or pr in omitted_prs:
             continue
         if exclude_bots and erow["author_is_bot"]:
@@ -4312,6 +4438,89 @@ def brief(
 
     if comments_capped:
         packet["truncated"] = True
+
+    if view == "decision":
+        references = ()
+        if compute["caps"].has_path_refs:
+            references = _decision_references(conn, repo, number, exclude_bots)
+        claim_evidence = row.get("claim_evidence")
+        omitted_sections = ["body", "comments", "scores", "weights"]
+        if exclude_bots and claim_evidence and conn.execute(
+            "SELECT 1 FROM actors WHERE login = ? AND is_bot = 1",
+            (claim_evidence.get("author"),),
+        ).fetchone():
+            claim_evidence = None
+            omitted_sections.append("claim_evidence")
+        state_row = conn.execute(
+            "SELECT * FROM sync_state WHERE repo = ?", (repo,)
+        ).fetchone()
+        state = dict(state_row) if state_row is not None else {}
+        pending = None
+        if "listing_floor_active" in state:
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM sync_pending WHERE repo = ?", (repo,)
+            ).fetchone()[0]
+        blockers = [
+            blocker[0] for blocker in conn.execute(
+                "SELECT DISTINCT i.number FROM edges e JOIN items i"
+                " ON i.repo = e.repo AND CAST(i.number AS TEXT) = e.dst_id"
+                " WHERE e.repo = ? AND e.src_type = 'item' AND e.src_id = ?"
+                " AND e.dst_type = 'item' AND e.rel = 'blocked_by'"
+                " AND i.state = 'open' ORDER BY i.number",
+                (repo, str(number)),
+            )
+        ]
+        decision = {
+            "view": "decision",
+            "repo": repo,
+            "number": number,
+            "title": features["title"],
+            "gates": features["gates"],
+            "blocking": {
+                "source": compute["blocking_source"],
+                "open_items": blockers,
+            },
+            "claim_evidence": claim_evidence,
+            "ranked": features["ranked"],
+            "coverage": {
+                "listing_floor_active": state.get("listing_floor_active"),
+                "listing_floor": state.get("listing_floor"),
+                "full_sync_pending": state.get("full_sync_pending"),
+                "include_patches": state.get("include_patches"),
+                "pending_obligations": pending,
+                "last_sync_failed": (
+                    state["last_error"] is not None if state else None
+                ),
+            },
+            "files": _decision_files(references, compute["ctx"]["vocab"]),
+            "analog": analog_block,
+            "linked_prs": linked,
+            "fixing_prs": [
+                {"number": pr, "relations": sorted(relations)}
+                for pr, relations in sorted(fixing.items())
+            ],
+            **{key: packet[key] for key in ("live", "live_error", "bots_omitted")
+               if key in packet},
+            "content_trust": packet["content_trust"],
+            "full_brief": {"number": number, "view": "full"},
+            "omitted_sections": omitted_sections,
+            "truncated": bool(packet.get("truncated") or packet.get("live_error")),
+            "derived": True,
+        }
+        encoded = json.dumps(decision, ensure_ascii=True, separators=(",", ":"))
+        if len(encoded) > budget_tokens * 4:
+            decision["truncated"] = True
+            for key in (
+                "live", "linked_prs", "files", "analog", "claim_evidence",
+                "fixing_prs", "blocking",
+            ):
+                if key in decision:
+                    decision[key] = None
+                    decision["omitted_sections"].append(key)
+                encoded = json.dumps(decision, ensure_ascii=True, separators=(",", ":"))
+                if len(encoded) <= budget_tokens * 4:
+                    break
+        return decision
 
     if budget_tokens:
         budget_chars = budget_tokens * 4
