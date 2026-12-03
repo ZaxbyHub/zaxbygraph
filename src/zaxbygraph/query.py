@@ -616,31 +616,43 @@ def _hydrate_search_hit(
         snippet = found[0] if found else ""
     rec["matching_comments"] = int(hit["matching_comments"] or 0)
     comment_snippet: str = ""
+    rec["comment_match"] = None
     if rec["matching_comments"]:
         comment_bots = _COMMENT_BOT_FILTER if exclude_bots else ""
         found = conn.execute(
-            "SELECT snippet(comments_fts, -1, '«', '»', '…', 12) "
+            "SELECT snippet(comments_fts, -1, '«', '»', '…', 12), "
+            "comments.kind, comments.github_id, comments.html_url "
             "FROM comments_fts JOIN comments ON comments.pk = comments_fts.rowid "
             "WHERE comments_fts MATCH ? AND comments.repo = ? AND comments.number = ?"
             f"{comment_bots} "
-            "ORDER BY bm25(comments_fts) ASC LIMIT 1",
+            "ORDER BY bm25(comments_fts), comments.kind, comments.github_id LIMIT 1",
             (match, repo, number),
         ).fetchone()
-        comment_snippet = found[0] if found else ""
+        if found is not None:
+            comment_snippet, kind, source_id, url = found
+            rec["comment_match"] = {
+                "repo": repo, "kind": kind, "id": source_id, "url": url,
+            }
     rec["comment_snippet"] = comment_snippet
     rec["matching_reviews"] = int(hit["matching_reviews"] or 0)
     review_snippet: str = ""
+    rec["review_match"] = None
     if rec["matching_reviews"]:
         review_bots = _REVIEW_BOT_FILTER if exclude_bots else ""
         found = conn.execute(
-            "SELECT snippet(reviews_fts, -1, '«', '»', '…', 12) "
+            "SELECT snippet(reviews_fts, -1, '«', '»', '…', 12), "
+            "'review', reviews.id, reviews.html_url "
             "FROM reviews_fts JOIN reviews ON reviews.id = reviews_fts.rowid "
             "WHERE reviews_fts MATCH ? AND reviews.repo = ? AND reviews.number = ?"
             f"{review_bots} "
-            "ORDER BY bm25(reviews_fts) ASC LIMIT 1",
+            "ORDER BY bm25(reviews_fts), reviews.id LIMIT 1",
             (match, repo, number),
         ).fetchone()
-        review_snippet = found[0] if found else ""
+        if found is not None:
+            review_snippet, kind, source_id, url = found
+            rec["review_match"] = {
+                "repo": repo, "kind": kind, "id": source_id, "url": url,
+            }
     rec["review_snippet"] = review_snippet
     rec["snippet"] = snippet or comment_snippet or review_snippet
     return rec

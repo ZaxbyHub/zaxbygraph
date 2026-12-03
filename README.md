@@ -727,6 +727,11 @@ above comment-only matches, an adjacent-phrase hit in the item text ranks
 above scattered same-tier tokens, then bm25 with `updated_at` and
 `(repo, number)` as the stable tie-breaks.
 
+`comment_match` and `review_match` identify the exact rows used for the
+corresponding snippets. Each is null or an object with `repo`, `kind`, `id`,
+and the stored `url` (null when unavailable). The top-level `html_url`
+still points to the parent issue or pull request.
+
 ```json
 {
   "items": [{
@@ -737,6 +742,8 @@ above scattered same-tier tokens, then bm25 with `updated_at` and
     "snippet": "«Init» hangs on empty repo",
     "matching_comments": 0,
     "comment_snippet": "",
+  "comment_match": null,
+  "review_match": null,
     "matching_reviews": 0,
     "review_snippet": ""
   }],

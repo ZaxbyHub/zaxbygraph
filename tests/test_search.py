@@ -165,6 +165,39 @@ class SearchQualityTests(TempDBTest):
         self.assertGreaterEqual(row.get("matching_comments"), 1)
         # the snippet highlights the matched term with the « » markers
         self.assertIn("«zephyr»", row.get("comment_snippet", ""))
+        source = self.conn.execute(
+            "SELECT github_id, html_url FROM comments WHERE repo = ? AND number = ?",
+            (REPO, 7),
+        ).fetchone()
+        self.assertEqual(row["comment_match"], {
+            "repo": REPO, "kind": "issue_comment", "id": source[0], "url": source[1],
+        })
+        self.assertIsNone(row["review_match"])
+
+
+    def test_comment_locator_tracks_ties_and_deletion(self) -> None:
+        self.src.add_issue(issue(7, title="Crash during shutdown", body="stack trace"))
+        self.sync()
+        for source_id, body, url in (
+            (60, "zephyr upper", "https://example.test/comment/60"),
+            (30, "zephyr lower", None),
+        ):
+            self.conn.execute(
+                "INSERT INTO comments (github_id, repo, number, kind, body, html_url, raw_json)"
+                " VALUES (?, ?, 7, 'issue_comment', ?, ?, '{}')",
+                (source_id, REPO, body, url),
+            )
+        row = search(self.conn, "zephyr", repo=REPO)["items"][0]
+        self.assertEqual(row["matching_comments"], 2)
+        self.assertIn("lower", row["comment_snippet"])
+        self.assertEqual(row["comment_match"], {
+            "repo": REPO, "kind": "issue_comment", "id": 30, "url": None,
+        })
+        self.conn.execute("DELETE FROM comments WHERE repo = ? AND github_id = 30", (REPO,))
+        row = search(self.conn, "zephyr", repo=REPO)["items"][0]
+        self.assertEqual(row["number"], 7)
+        self.assertIn("upper", row["comment_snippet"])
+        self.assertEqual(row["comment_match"]["url"], "https://example.test/comment/60")
 
 
 class TokenizerParityTests(TempDBTest):

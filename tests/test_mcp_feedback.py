@@ -48,11 +48,24 @@ class McpCursorTests(TempDBTest):
 
     def test_search_and_file_history_page_forward(self) -> None:
         _seed_searchable(self.src, 25)
+        self.src.comment_on(101, "locatorprobe unique evidence")
         self.sync()
         pin_env_for(self, Path(self._td.name), db=self.db_path)
         session = McpSession(self, cwd=str(self._td.name))
         self.addCleanup(session.stop)
         session.initialize()
+
+        response = session.call_tool("search", {"query": "locatorprobe", "repo": REPO})
+        _result, citation = tool_envelope(self, response, "locator")
+        row = citation["data"]["items"][0]
+        expected = self.conn.execute(
+            "SELECT github_id, html_url FROM comments WHERE repo = ? AND number = 101", (REPO,),
+        ).fetchone()
+        self.assertIn("locatorprobe", row["comment_snippet"])
+        self.assertEqual(row["comment_match"], {
+            "repo": REPO, "kind": "issue_comment", "id": expected[0], "url": expected[1],
+        })
+        self.assertIsNone(row["review_match"])
 
         response = session.call_tool("search", {"query": "needle", "repo": REPO})
         _result, env = tool_envelope(self, response, "FB1")
