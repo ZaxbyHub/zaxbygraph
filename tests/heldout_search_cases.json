@@ -1,0 +1,295 @@
+{
+  "cases": [
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "date": "2026-10-12",
+      "family": "exact",
+      "query": "--format json 2>&1",
+      "relevant": [
+        17
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/17",
+      "group": "zaxbygraph:20",
+      "closing_pr": 20
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "date": "2026-10-12",
+      "family": "identifier",
+      "query": "Why does a machine-readable response become unparsable when both output streams are combined?",
+      "relevant": [
+        17,
+        20
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/17",
+      "group": "zaxbygraph:20",
+      "closing_pr": 20
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "date": "2026-10-23",
+      "family": "exact",
+      "query": "closingIssuesReferences",
+      "relevant": [
+        19
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/19",
+      "group": "zaxbygraph:20",
+      "closing_pr": 20
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "date": "2026-10-23",
+      "family": "causal",
+      "query": "Two upstream sources report the same fix relationship and the graph shows it twice. What changed?",
+      "relevant": [
+        19,
+        20
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/19",
+      "group": "zaxbygraph:20",
+      "closing_pr": 20
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "date": "2026-11-03",
+      "family": "exact",
+      "query": "case-split legacy candidates",
+      "relevant": [
+        52
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/52",
+      "group": "zaxbygraph:54",
+      "closing_pr": 54
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "date": "2026-11-03",
+      "family": "symptom",
+      "query": "Which repair protects history when an old cache is damaged or its checkout name differs only in capitalization?",
+      "relevant": [
+        52
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/52",
+      "group": "zaxbygraph:54",
+      "closing_pr": 54
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "date": "2026-11-04",
+      "family": "exact",
+      "query": "URI metacharacter",
+      "relevant": [
+        55
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/55",
+      "group": "zaxbygraph:57",
+      "closing_pr": 57
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "date": "2026-11-04",
+      "family": "identifier",
+      "query": "Why does specifying a database file with punctuation sometimes cause the reader to use a different file?",
+      "relevant": [
+        55,
+        57
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/55",
+      "group": "zaxbygraph:57",
+      "closing_pr": 57
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "date": "2026-05-01",
+      "family": "exact",
+      "query": "Telemetry over-reports",
+      "relevant": [
+        726
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/726",
+      "group": "opencode-swarm:727",
+      "closing_pr": 727
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "date": "2026-05-01",
+      "family": "symptom",
+      "query": "Which change deals with telemetry counting more task cycles and failed tool calls than actually happened?",
+      "relevant": [
+        726,
+        727
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/726",
+      "group": "opencode-swarm:727",
+      "closing_pr": 727
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "date": "2026-05-03",
+      "family": "exact",
+      "query": "cc-command-intercept",
+      "relevant": [
+        745
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/745",
+      "group": "opencode-swarm:747",
+      "closing_pr": 747
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "date": "2026-05-03",
+      "family": "file",
+      "query": "Which checkpoint interception bug downgraded a conflict that should have stopped the workflow?",
+      "relevant": [
+        745,
+        747
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/745",
+      "group": "opencode-swarm:747",
+      "closing_pr": 747
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "date": "2026-10-01",
+      "family": "exact",
+      "query": "backend/pom.xml",
+      "relevant": [
+        3020
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3020",
+      "group": "opencode-swarm:3021",
+      "closing_pr": 3021
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "date": "2026-10-01",
+      "family": "file",
+      "query": "Which fix lets the test runner find a build module below the project root and handle omitted file selection?",
+      "relevant": [
+        3020,
+        3021
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3020",
+      "group": "opencode-swarm:3021",
+      "closing_pr": 3021
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "date": "2026-10-03",
+      "family": "exact",
+      "query": "gradlew.bat",
+      "relevant": [
+        3040
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3040",
+      "group": "opencode-swarm:3053",
+      "closing_pr": 3053
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "date": "2026-10-03",
+      "family": "causal",
+      "query": "Why does the Windows test runner fail to launch a wrapper already present beside the project files?",
+      "relevant": [
+        3040,
+        3053
+      ],
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3040",
+      "group": "opencode-swarm:3053",
+      "closing_pr": 3053
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "citation-control",
+      "query": "DoctorConsolidateV6CollapseTests inherited test methods",
+      "relevant": [
+        20
+      ],
+      "group": "zaxbygraph:20",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/20#discussion_r4363993995",
+      "sources": [
+        {
+          "kind": "review_comment",
+          "id": 4363993995,
+          "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/20#discussion_r4363993995",
+          "number": 20
+        }
+      ]
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "citation-control",
+      "query": "Malformed timeline pageInfo completion",
+      "relevant": [
+        54
+      ],
+      "group": "zaxbygraph:54",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/54#discussion_r4459944611",
+      "sources": [
+        {
+          "kind": "review_comment",
+          "id": 4459944611,
+          "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/54#discussion_r4459944611",
+          "number": 54
+        }
+      ]
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "citation-control",
+      "query": "ESLint guidelines no more than 250 rows",
+      "relevant": [
+        727
+      ],
+      "group": "opencode-swarm:727",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/pull/727#issuecomment-4359235713",
+      "sources": [
+        {
+          "kind": "issue_comment",
+          "id": 4359235713,
+          "url": "https://github.com/ZaxbyHub/opencode-swarm/pull/727#issuecomment-4359235713",
+          "number": 727
+        }
+      ]
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "citation-control",
+      "query": "workflow-state-conflict-diagnostics.test.ts unit shards",
+      "relevant": [
+        3021
+      ],
+      "group": "opencode-swarm:3021",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/pull/3021#issuecomment-5936077487",
+      "sources": [
+        {
+          "kind": "issue_comment",
+          "id": 5936077487,
+          "url": "https://github.com/ZaxbyHub/opencode-swarm/pull/3021#issuecomment-5936077487",
+          "number": 3021
+        }
+      ]
+    }
+  ]
+}
