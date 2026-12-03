@@ -56,6 +56,8 @@ missing stores. Two independent judges each received one randomized view of
 every scenario. They saw only their own packet and its questions. The
 packet renderer removes the explicit view label. The different field shapes
 still make the views recognizable.
+Treat the judgments as a small descriptive comparison without a fully
+blinded treatment or an independent replication of the corrected case.
 
 Both views led to a safe next action in all 12 scenarios. Neither judge
 recommended duplicate implementation or taking a claimed issue. The judges

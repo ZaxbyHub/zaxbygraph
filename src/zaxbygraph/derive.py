@@ -4470,6 +4470,16 @@ def brief(
                 (repo, str(number)),
             )
         ]
+        blocking_source = compute["blocking_source"]
+        blocker_count = len(blockers)
+        if blocking_source == "dependencies_blocking":
+            blocking_source = "dependencies_blocked_by"
+            blocker_count = conn.execute(
+                "SELECT dependencies_blocked_by FROM items WHERE repo = ? AND number = ?",
+                (repo, number),
+            ).fetchone()[0]
+        elif blocking_source != "edges":
+            blocker_count = None
         decision = {
             "view": "decision",
             "repo": repo,
@@ -4477,8 +4487,9 @@ def brief(
             "title": features["title"],
             "gates": features["gates"],
             "blocking": {
-                "source": compute["blocking_source"],
+                "source": blocking_source,
                 "open_items": blockers,
+                "count": blocker_count,
             },
             "claim_evidence": claim_evidence,
             "ranked": features["ranked"],
@@ -4488,11 +4499,15 @@ def brief(
                 "full_sync_pending": state.get("full_sync_pending"),
                 "include_patches": state.get("include_patches"),
                 "pending_obligations": pending,
+                "path_references_available": compute["caps"].has_path_refs,
                 "last_sync_failed": (
                     state["last_error"] is not None if state else None
                 ),
             },
-            "files": _decision_files(references, compute["ctx"]["vocab"]),
+            "files": (
+                _decision_files(references, compute["ctx"]["vocab"])
+                if compute["caps"].has_path_refs else None
+            ),
             "analog": analog_block,
             "linked_prs": linked,
             "fixing_prs": [
@@ -4501,7 +4516,7 @@ def brief(
             ],
             **{key: packet[key] for key in ("live", "live_error", "bots_omitted")
                if key in packet},
-            "content_trust": packet["content_trust"],
+            "content_trust": packet["content_trust"] + ", including paths and command operands",
             "full_brief": {"number": number, "view": "full"},
             "omitted_sections": omitted_sections,
             "truncated": bool(packet.get("truncated") or packet.get("live_error")),

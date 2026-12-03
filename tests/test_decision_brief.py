@@ -14,6 +14,27 @@ from zaxbygraph.sync import sync_repo
 
 
 class DecisionBriefContract(unittest.TestCase):
+    def test_decision_distinguishes_unavailable_paths_and_listing_only_blockers(self):
+        with tempfile.TemporaryDirectory() as directory, closing(
+            connect(Path(directory) / "history.db")
+        ) as conn:
+            init_schema(conn)
+            source = FakeGitHubSource()
+            source.add_issue(issue(1))
+            sync_repo(conn, source, REPO)
+            conn.execute("DROP TABLE item_path_refs")
+            conn.execute(
+                "UPDATE items SET dependencies_blocked_by = 2 WHERE repo = ? AND number = 1",
+                (REPO,),
+            )
+            view = derive.brief(conn, REPO, 1, view="decision")
+            self.assertIsNone(view["files"])
+            self.assertFalse(view["coverage"]["path_references_available"])
+            self.assertIn("blocked", view["gates"])
+            self.assertEqual(view["blocking"], {
+                "source": "dependencies_blocked_by", "open_items": [], "count": 2,
+            })
+
     def test_cli_offers_opt_in_decision_view(self):
         parser = cli.build_parser()
         self.assertEqual(parser.parse_args(["brief", "1"]).view, "full")

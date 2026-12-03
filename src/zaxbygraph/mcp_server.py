@@ -3107,7 +3107,10 @@ def _output_schema_for(tool_name: str) -> dict:
     elif isinstance(declared, list) and "null" not in declared:
         data["type"] = [*declared, "null"]
     if tool_name == "brief":
-        data = {"anyOf": [data, _DECISION_BRIEF_DATA]}
+        data = {
+            "properties": {"body": data["properties"]["body"]},
+            "anyOf": [data, _DECISION_BRIEF_DATA],
+        }
     return {
         "type": "object",
         "properties": {
