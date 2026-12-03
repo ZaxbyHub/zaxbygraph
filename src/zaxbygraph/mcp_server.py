@@ -1724,14 +1724,20 @@ def _tool_brief(arguments: dict, ctx) -> dict:
     budget_tokens = _int_arg(arguments, "budget_tokens", 4000)
     live = _bool_arg(arguments, "live")
     exclude_bots = _bool_arg(arguments, "exclude_bots")
+    view = arguments.get("view", "full")
+    if view not in ("full", "decision"):
+        raise ToolError("bad_request", "brief view must be full or decision")
     slug, db_path = _resolve_target(arguments, ctx)
     conn = _open_corpus(slug, db_path)
     try:
         data = _translated_derive(
             _brief_query, conn, slug, db_path, number, budget_tokens, live,
-            exclude_bots, None,
+            exclude_bots, None, view,
         )
-        return _read_envelope(conn, slug, db_path, data, False, ctx)
+        return _read_envelope(
+            conn, slug, db_path, data,
+            view == "decision" and bool(data.get("truncated")), ctx,
+        )
     finally:
         conn.close()
 
@@ -2793,7 +2799,8 @@ _TOOL_SHAPES: dict[str, dict] = {
         "description": "The token-budgeted work packet for one issue:"
         " triage features, bounded body and comments, implicated files,"
         " closest analog and linked PRs (derived, read-only; live=true adds"
-        " live CI/review state via gh).",
+        " live CI/review state via gh). The listed data_keys describe the default"
+        " full view. The output schema also describes decision mode.",
         "data_keys": ("analog", "author", "body", "comments",
                       "config_source", "content_trust", "created_at",
                       "derived", "features", "files", "formula_version",
@@ -3067,6 +3074,24 @@ _TOOL_SHAPES: dict[str, dict] = {
 }
 
 
+_DECISION_BRIEF_DATA = _props(
+    {
+        "view": {"const": "decision"},
+        "repo": _STR,
+        "number": _INT,
+        "title": _OPEN_OBJ,
+        "gates": {"type": "array", "items": _STR},
+        "ranked": _BOOL,
+        "coverage": _OPEN_OBJ,
+        "full_brief": _OPEN_OBJ,
+        "omitted_sections": {"type": "array", "items": _STR},
+        "truncated": _BOOL,
+    },
+    required=("view", "repo", "number", "title", "gates", "ranked", "coverage",
+              "full_brief", "omitted_sections", "truncated"),
+)
+
+
 def _output_schema_for(tool_name: str) -> dict:
     """The tool's outputSchema, derived from the shape registry (issue #72
     C17): the shared envelope object plus the tool's own data member.
@@ -3082,6 +3107,11 @@ def _output_schema_for(tool_name: str) -> dict:
         data["type"] = [declared, "null"]
     elif isinstance(declared, list) and "null" not in declared:
         data["type"] = [*declared, "null"]
+    if tool_name == "brief":
+        data = {
+            "properties": {"body": data["properties"]["body"]},
+            "anyOf": [data, _DECISION_BRIEF_DATA],
+        }
     return {
         "type": "object",
         "properties": {
@@ -3342,6 +3372,7 @@ _TOOLS: list[dict] = [
             {
                 "number": {"type": "integer"},
                 "budget_tokens": {"type": "integer", "minimum": 1},
+                "view": {"type": "string", "enum": ["full", "decision"], "default": "full"},
                 "live": {"type": "boolean", "description": "Query live CI/review state via gh"},
                 "exclude_bots": {
                     "type": "boolean",

@@ -187,7 +187,7 @@ zaxbygraph sql "SELECT ..." --format json
 
 One `sync` per run unless `status` shows `last_error` (resume) or you suspect review-only updates that did not bump `updated_at` (`--force`). Dump truncated JSON into packets. Forbidden after a successful sync: `gh api --paginate` of issues, pulls, comments, or reviews into the lead.
 
-Two closing relations in this DB: `closes` is GitHub's own report (timeline closed events — commit-message auto-close is covered there, always as `closed_by_commit`, with `closes` only when the sha is a stored PR's merge commit or the closer is the PR itself — plus PR closing references), and `closes_keyword` is a closing keyword in bodies/comments/review bodies. Provenance rides `edges.source`. If a candidate depends on a link neither relation shows, label it `UNVERIFIED HYPOTHESIS` or fetch that single item — do not re-page the corpus.
+`closes` records a GitHub-reported timeline closure or PR closing reference. A commit closer records `closed_by_commit` and also records `closes` when its SHA is a stored PR's merge commit or GitHub identifies the PR itself as the closer. `closes_keyword` records closing keywords in PR descriptions or retained commit messages. The same wording in issue bodies, comments, or reviews records a mention. Check `edges.source` for provenance. If neither closing relation supports a candidate, label the link `UNVERIFIED HYPOTHESIS` or fetch the named item directly.
 
 If `zaxbygraph` is missing but `gh` or a GitHub API tool works: name the gap, then paginate until exhausted. Enumerate every issue and every pull request, open and closed, with title, labels, state, dates, author, linked items, closing commit.
 

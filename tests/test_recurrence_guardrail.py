@@ -54,6 +54,9 @@ class FilterAnnotationGuardrailTests(unittest.TestCase):
     #: filters, with the recorded reason. Keyed by normalized SQL text
     #: (whitespace-collapsed, constant parts in source order).
     ALLOWLIST = {
+        "SELECT COUNT(*) FROM sync_pending WHERE repo = ?":
+            "decision coverage: every outstanding retry in this repository"
+            " is an obligation regardless of item state or actor",
         "SELECT dst_id, COUNT(DISTINCT src_id) AS n FROM edges WHERE repo = ?"
         " AND rel IN ('duplicate_of', 'duplicate_keyword')"
         " AND src_type = 'item' AND dst_type = 'item' GROUP BY dst_id":

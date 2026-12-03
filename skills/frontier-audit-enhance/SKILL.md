@@ -69,8 +69,9 @@ The graph has two closing relations: `closes` is GitHub's own report (timeline
 closed events — which cover commit-message auto-close, where a commit closer
 always yields `closed_by_commit` and yields `closes` only when the sha is a
 stored PR's merge commit or the closer is the PR itself — plus PR closing
-references), and `closes_keyword` is a closing keyword in a body, comment, or
-review body. Treat provenance via `edges.source`.
+references). `closes_keyword` records a closing keyword from a PR description
+or retained commit message. The same phrase in an issue body, comment, or
+review records a mention. Check `edges.source` for provenance.
 
 ## Start
 

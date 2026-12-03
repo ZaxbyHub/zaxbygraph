@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.7.0 hash=6aef59affe430db09c405743d938a906013624efb707ba479d12b990c3a1445a -->
+<!-- zaxbygraph skill-version: 0.7.0 hash=d1dc0d3bd8bddb0c023647d795ab5868593b2e81c0dcef6d7c296ad7435673dc -->
 
 # ZaxbyGraph
 
@@ -192,6 +192,7 @@ URL only after confirming that this row contains the evidence you need.
 | Small independent work packets for parallel agents | `bundle` — greedy bundles over the triage pool (partner choice by mean pair affinity, per-pair floor + anchor admission, cohesion stop, hub files exempt from cross-bundle disjointness): members, per-pair `anchors` (strongest-first), file sets, co-changed tests, open-PR collisions, dependency order; pool members no bundle absorbs are explained in `unbundled: [{number, reason}]` |
 | The same answers at a past instant | `triage --as-of T` / `bundle --as-of T` — answer from a temp-table as-of snapshot view (items created at/before T, text at its revision-current state, undated label/assignee/field rows suppressed); the store file is never written |
 | One issue's complete work packet | `brief N` — triage features, budget-truncated body, top comments, implicated files, closest PR analog, linked PRs |
+| One issue's compact decision view | `brief N --view decision` or MCP `brief` with `view="decision"` — gates, fixing PRs, files, listing coverage, and explicit omissions. Use the full brief for source text and live review details. |
 | Anything the above don't shape | `sql "SELECT …"` |
 | Feed a graph viewer or join to a code graph | `export-graph` |
 | Pin exactly which corpus an answer was computed from | `export-corpus` — deterministic hash-stamped JSONL snapshot (artifact bytes, not an envelope) |
@@ -512,9 +513,10 @@ raise the timeout instead of retrying blind.
 ## Interpreting `closes` correctly
 
 There are two closing relations. `closes_keyword` edges come from **closing
-keywords in bodies, comments, and review bodies** — `close`, `closes`,
+keywords in PR descriptions and retained commit messages** — `close`, `closes`,
 `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves`, `resolved` —
-followed by `#N` or a same-repo URL. A missing `closes_keyword` edge means
+followed by `#N` or a same-repo URL. The same wording in issue bodies,
+comments, or reviews contributes a mention. A missing `closes_keyword` edge means
 *no keyword said so*, not that the two items are unrelated.
 
 `closes` edges are what **GitHub reported**: `closed` timeline events

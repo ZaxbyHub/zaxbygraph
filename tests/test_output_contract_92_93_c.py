@@ -146,8 +146,16 @@ class _SweepCase(unittest.TestCase):
             schema.get("type"), "object",
             f"{tag}: {command}: the schema must describe the envelope object; got type {schema.get('type')!r}",
         )
+        structural_schema = schema
+        if command == "brief":
+            variants = schema["properties"]["data"]["anyOf"]
+            self.assertEqual(len(variants), 2)
+            structural_schema = {
+                **schema, "properties": {**schema["properties"], "data": variants[0]},
+            }
         defects = schema_defects(
-            schema, command, (data.get("data_keys") or []), data.get("data_kind") or "object"
+            structural_schema, command, (data.get("data_keys") or []),
+            data.get("data_kind") or "object"
         )
         self.assertFalse(
             defects,
@@ -291,7 +299,7 @@ class TestAc10SuccessSchemaSweep(_SweepCase):
             f" always-present keys; declared {sorted(declared)}, real {sorted(real.keys())}",
         )
         schema = data.get("schema") or {}
-        data_required = ((schema.get("properties") or {}).get("data") or {}).get("required") or []
+        data_required = schema["properties"]["data"]["anyOf"][0]["required"]
         self.assertEqual(
             sorted(data_required), sorted(real.keys()),
             "OC-AC10: the emitted schema's required data keys for brief must"
