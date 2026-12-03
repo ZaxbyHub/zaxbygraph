@@ -3985,23 +3985,26 @@ def _command_path_operands(raw: str) -> list[str] | None:
     """Recognize simple command evidence without interpreting shell syntax."""
     import shlex
 
-    command_text = raw.split(maxsplit=1)
-    if not command_text or command_text[0].lower() not in {
+    limited = raw[:4096]
+    lexer = shlex.shlex(limited, posix=True, punctuation_chars="|&;<>")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.escape = ""
+    try:
+        command = lexer.get_token()
+    except ValueError:
+        return None
+    if command is None or command.lower() not in {
         "bash", "bun", "cat", "git", "node", "python", "python3",
         "pytest", "rg", "ruff", "sh", "uv",
     }:
         return None
     if len(raw) > 4096 or any(char in raw for char in "\r\n|&;<>$`"):
         return []
-    lexer = shlex.shlex(raw, posix=True)
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    lexer.escape = ""
     try:
-        tokens = list(lexer)
+        arguments = list(lexer)
     except ValueError:
         return []
-    command, *arguments = tokens
     command = command.lower()
     if command in {"cat", "git", "pytest"} and "--" in arguments:
         candidates = arguments[arguments.index("--") + 1:]

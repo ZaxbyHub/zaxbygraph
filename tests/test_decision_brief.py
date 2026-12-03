@@ -49,6 +49,9 @@ class DecisionBriefContract(unittest.TestCase):
         self.assertIsNone(derive._command_path_operands("docs/new file.md"))
         self.assertEqual(derive._command_path_operands('python "scripts/my check.py'), [])
         self.assertEqual(derive._command_path_operands("pytest README.md"), ["README.md"])
+        self.assertEqual(
+            derive._command_path_operands("'pytest' tests/a.py"), ["tests/a.py"],
+        )
         self.assertEqual(derive._command_path_operands("pytest tests/a.py | cat"), [])
         self.assertEqual(derive._command_path_operands("python https://example.com/check.py"), [])
         self.assertEqual(derive._command_path_operands("pytest -k tests/test_widget.py"), [])
