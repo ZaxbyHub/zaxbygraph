@@ -1,0 +1,514 @@
+{
+  "cases": [
+    {
+      "id": "zg-oct-01",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "symptom",
+      "query": "As an issue and PR corpus grows, cold sync slows and graph reads repeatedly scan edges. Which work item targets both scaling problems?",
+      "relevant": [
+        22
+      ],
+      "group": "zaxbyhub/zaxbygraph:35",
+      "date": "2026-10-25",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/22"
+    },
+    {
+      "id": "zg-oct-02",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "causal",
+      "query": "Which sync work addresses API schema drift and incomplete child sections, while preserving a replayable record of the fetch?",
+      "relevant": [
+        23,
+        37
+      ],
+      "group": "zaxbyhub/zaxbygraph:37",
+      "date": "2026-10-25",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/23"
+    },
+    {
+      "id": "zg-oct-03",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "identifier",
+      "query": "Which work makes demand, ownership, and dependencies queryable, while also enabling search over review text and changed paths?",
+      "relevant": [
+        24,
+        38
+      ],
+      "group": "zaxbyhub/zaxbygraph:38",
+      "date": "2026-10-25",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/24"
+    },
+    {
+      "id": "zg-oct-04",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "symptom",
+      "query": "Where is the plan to retain evidence when an issue's description is edited or deleted, so earlier wording remains answerable?",
+      "relevant": [
+        25
+      ],
+      "group": "zaxbyhub/zaxbygraph:39",
+      "date": "2026-10-25",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/25"
+    },
+    {
+      "id": "zg-oct-05",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "file",
+      "query": "Which issue proposes links from issue text to named repository files, error strings, and pull requests?",
+      "relevant": [
+        26
+      ],
+      "group": "zaxbyhub/zaxbygraph:41",
+      "date": "2026-10-25",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/26"
+    },
+    {
+      "id": "zg-oct-06",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "exact_control",
+      "query": "What GitHub-reported relationship coverage was added by PR #41 for blocked-by dependencies, parent and duplicate links, reopen events, open linked PRs, and commit-message references?",
+      "relevant": [
+        27,
+        41
+      ],
+      "group": "zaxbyhub/zaxbygraph:41",
+      "date": "2026-10-25",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/27"
+    },
+    {
+      "id": "zg-nov-01",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "symptom",
+      "query": "Which consolidation work covers adopting a truncated database image, losing rows that cannot be copied back, or aborting because one candidate diverges?",
+      "relevant": [
+        56,
+        58
+      ],
+      "group": "zaxbyhub/zaxbygraph:58",
+      "date": "2026-11-04",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/56"
+    },
+    {
+      "id": "zg-nov-02",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "identifier",
+      "query": "On Python 3.14, what issue describes doctor consolidation silently dropping a candidate SQLite `-wal` file when it cannot inspect the sidecar?",
+      "relevant": [
+        59
+      ],
+      "group": "zaxbyhub/zaxbygraph:60",
+      "date": "2026-11-07",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/59"
+    },
+    {
+      "id": "zg-nov-03",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "causal",
+      "query": "Which snapshot-pull issue says an uninspectable destination can bypass both the multi-repository and newer-local-store refusals?",
+      "relevant": [
+        61
+      ],
+      "group": "zaxbyhub/zaxbygraph:63",
+      "date": "2026-11-07",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/61"
+    },
+    {
+      "id": "zg-nov-04",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "exact_control",
+      "query": "Which export follow-up says an `os.path.exists` error-swallow can skip the hard-link alias guard?",
+      "relevant": [
+        62
+      ],
+      "group": "zaxbyhub/zaxbygraph:63",
+      "date": "2026-11-07",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/62"
+    },
+    {
+      "id": "zg-nov-05",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "symptom",
+      "query": "Which work item addresses long syncs skipping records, stalling around rate limits, and failing where GraphQL is unavailable?",
+      "relevant": [
+        65
+      ],
+      "group": "zaxbyhub/zaxbygraph:76",
+      "date": "2026-11-09",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/65"
+    },
+    {
+      "id": "zg-nov-06",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "symptom",
+      "query": "What sync issue combines a pathological comment that can wedge processing with inaccurate handling of item deletions?",
+      "relevant": [
+        66
+      ],
+      "group": "zaxbyhub/zaxbygraph:76",
+      "date": "2026-11-09",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/66"
+    },
+    {
+      "id": "sw-may-01",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "file",
+      "query": "Which follow-up lists seven review findings for command conflict prevention and calls for FR-014 tests of 10,000-token processing time and idempotency in `cc-command-intercept`?",
+      "relevant": [
+        740
+      ],
+      "group": "zaxbyhub/opencode-swarm:740",
+      "date": "2026-05-03",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/740"
+    },
+    {
+      "id": "sw-may-02",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "causal",
+      "query": "How can independent phases and tasks run in parallel without launching work that depends on unfinished prerequisites?",
+      "relevant": [
+        753
+      ],
+      "group": "zaxbyhub/opencode-swarm:753",
+      "date": "2026-05-04",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/753"
+    },
+    {
+      "id": "sw-may-03",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "symptom",
+      "query": "Which report describes architects doing implementation work instead of delegating reading and coding to the coder agent, contributing to context rot?",
+      "relevant": [
+        755
+      ],
+      "group": "zaxbyhub/opencode-swarm:755",
+      "date": "2026-05-04",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/755"
+    },
+    {
+      "id": "sw-may-04",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "symptom",
+      "query": "Which report says a provider error stops the loop even though Swarm should continue, and asks for enforced continuation?",
+      "relevant": [
+        756
+      ],
+      "group": "zaxbyhub/opencode-swarm:756",
+      "date": "2026-05-04",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/756"
+    },
+    {
+      "id": "sw-may-05",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "identifier",
+      "query": "Which request proposes increasing `max_concurrent_tasks` to ten or more by default, with adaptive reduction when errors occur?",
+      "relevant": [
+        758
+      ],
+      "group": "zaxbyhub/opencode-swarm:758",
+      "date": "2026-05-04",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/758"
+    },
+    {
+      "id": "sw-may-06",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "identifier",
+      "query": "Which feature request proposes rewriting opencode-swarm around `@effect/ai` to make concurrency and effects more declarative?",
+      "relevant": [
+        760
+      ],
+      "group": "zaxbyhub/opencode-swarm:760",
+      "date": "2026-05-05",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/760"
+    },
+    {
+      "id": "sw-oct-01",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "file",
+      "query": "Which syntax-check bug makes valid React `.tsx` files fail because the TypeScript profile selects a grammar without JSX support?",
+      "relevant": [
+        3013,
+        3017
+      ],
+      "group": "zaxbyhub/opencode-swarm:3017",
+      "date": "2026-09-30",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3013"
+    },
+    {
+      "id": "sw-oct-02",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "causal",
+      "query": "Where is the context-map gap tracked where the hook does not pass decisions and capsules do not consume them, despite documentation claims?",
+      "relevant": [
+        3016,
+        3023
+      ],
+      "group": "zaxbyhub/opencode-swarm:3023",
+      "date": "2026-10-01",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3016"
+    },
+    {
+      "id": "sw-oct-03",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "identifier",
+      "query": "On OpenCode v2, which issue reports `opencode/minimax-m2.5-free` unavailable and a `fallback_models` chain that never advances?",
+      "relevant": [
+        3022
+      ],
+      "group": "zaxbyhub/opencode-swarm:3029",
+      "date": "2026-10-01",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3022"
+    },
+    {
+      "id": "sw-oct-04",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "symptom",
+      "query": "After the third `/swarm reset-session`, what report describes reviewer and test-engineer gate evidence no longer persisting?",
+      "relevant": [
+        3032
+      ],
+      "group": "zaxbyhub/opencode-swarm:3038",
+      "date": "2026-10-02",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3032"
+    },
+    {
+      "id": "sw-oct-05",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "exact_control",
+      "query": "Which merge-group flake report names `delegation-gate-retry-sounding-board-manual.test.ts` and `hydration-populate-guard.test.ts` for review?",
+      "relevant": [
+        3033
+      ],
+      "group": "zaxbyhub/opencode-swarm:3033",
+      "date": "2026-10-02",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3033"
+    },
+    {
+      "id": "sw-oct-06",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "identifier",
+      "query": "After reset and Stage B redispatch, what separate issue reports `knowledge_receipt` rejected with `wrong_session`?",
+      "relevant": [
+        3036
+      ],
+      "group": "zaxbyhub/opencode-swarm:3038",
+      "date": "2026-10-03",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3036"
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "citation-control",
+      "query": "DoctorConsolidateV6CollapseTests inherited test methods",
+      "relevant": [
+        20
+      ],
+      "group": "zaxbyhub/zaxbygraph:20",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/20#discussion_r4363993995",
+      "sources": [
+        {
+          "kind": "review_comment",
+          "id": 4363993995,
+          "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/20#discussion_r4363993995",
+          "number": 20
+        }
+      ]
+    },
+    {
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "citation-control",
+      "query": "Malformed timeline pageInfo completion",
+      "relevant": [
+        54
+      ],
+      "group": "zaxbyhub/zaxbygraph:54",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/54#discussion_r4459944611",
+      "sources": [
+        {
+          "kind": "review_comment",
+          "id": 4459944611,
+          "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/54#discussion_r4459944611",
+          "number": 54
+        }
+      ]
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "citation-control",
+      "query": "ESLint guidelines no more than 250 rows",
+      "relevant": [
+        727
+      ],
+      "group": "zaxbyhub/opencode-swarm:727",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/pull/727#issuecomment-4359235713",
+      "sources": [
+        {
+          "kind": "issue_comment",
+          "id": 4359235713,
+          "url": "https://github.com/ZaxbyHub/opencode-swarm/pull/727#issuecomment-4359235713",
+          "number": 727
+        }
+      ]
+    },
+    {
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "citation-control",
+      "query": "workflow-state-conflict-diagnostics.test.ts unit shards",
+      "relevant": [
+        3021
+      ],
+      "group": "zaxbyhub/opencode-swarm:3021",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/pull/3021#issuecomment-5936077487",
+      "sources": [
+        {
+          "kind": "issue_comment",
+          "id": 5936077487,
+          "url": "https://github.com/ZaxbyHub/opencode-swarm/pull/3021#issuecomment-5936077487",
+          "number": 3021
+        }
+      ]
+    },
+    {
+      "id": "absent-zaxbygraph-early",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "no-match",
+      "group": "absent-zaxbygraph-early",
+      "query": "zbgmissingf17c804929",
+      "relevant": []
+    },
+    {
+      "id": "absent-zaxbygraph-late",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "no-match",
+      "group": "absent-zaxbygraph-late",
+      "query": "zbgmissingf17c804930",
+      "relevant": []
+    },
+    {
+      "id": "absent-opencode-swarm-early",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "no-match",
+      "group": "absent-opencode-swarm-early",
+      "query": "zbgmissingf17c804931",
+      "relevant": []
+    },
+    {
+      "id": "absent-opencode-swarm-late",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "no-match",
+      "group": "absent-opencode-swarm-late",
+      "query": "zbgmissingf17c804932",
+      "relevant": []
+    },
+    {
+      "id": "citation-zaxbygraph-early",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "citation-control",
+      "query": "Which PR #35 review comment warned that PRAGMA optimize could fail after sync committed and recommended treating transient lock errors as best-effort?",
+      "relevant": [
+        35
+      ],
+      "group": "zaxbyhub/zaxbygraph:35",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/35#discussion_r4372363286",
+      "sources": [
+        {
+          "kind": "review_comment",
+          "id": 4372363286,
+          "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/35#discussion_r4372363286",
+          "number": 35
+        }
+      ]
+    },
+    {
+      "id": "citation-zaxbygraph-late",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "citation-control",
+      "query": "Which PR #63 comment reported the embedded null byte ValueError and confirmed the regression failed when one alias-inspection handler was reverted?",
+      "relevant": [
+        63
+      ],
+      "group": "zaxbyhub/zaxbygraph:63",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/63#issuecomment-6731877828",
+      "sources": [
+        {
+          "kind": "issue_comment",
+          "id": 6731877828,
+          "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/63#issuecomment-6731877828",
+          "number": 63
+        }
+      ]
+    },
+    {
+      "id": "citation-opencode-swarm-early",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "citation-control",
+      "query": "Which issue #755 comment reported Kimi inventing time pressure and skipping coder delegation despite the guardrails?",
+      "relevant": [
+        755
+      ],
+      "group": "zaxbyhub/opencode-swarm:755",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/755#issuecomment-4374631986",
+      "sources": [
+        {
+          "kind": "issue_comment",
+          "id": 4374631986,
+          "url": "https://github.com/ZaxbyHub/opencode-swarm/issues/755#issuecomment-4374631986",
+          "number": 755
+        }
+      ]
+    },
+    {
+      "id": "citation-opencode-swarm-late",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "citation-control",
+      "query": "Which PR #3017 comment is the drift-check report with two RULESET_DIVERGENCE notices about the intended-required drift context?",
+      "relevant": [
+        3017
+      ],
+      "group": "zaxbyhub/opencode-swarm:3017",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/pull/3017#issuecomment-5928002931",
+      "sources": [
+        {
+          "kind": "issue_comment",
+          "id": 5928002931,
+          "url": "https://github.com/ZaxbyHub/opencode-swarm/pull/3017#issuecomment-5928002931",
+          "number": 3017
+        }
+      ]
+    }
+  ]
+}

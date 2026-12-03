@@ -1,0 +1,3097 @@
+{
+  "aggregate": {
+    "closes_expansion": {
+      "candidate_recall": 0.9,
+      "delta_mrr_ci95": {
+        "case_count": 20,
+        "ci95_high": 0,
+        "ci95_low": -0.07936507936507937,
+        "cluster_count": 7,
+        "mean": -0.04166666666666667
+      },
+      "delta_recall_at_k_ci95": {
+        "case_count": 20,
+        "ci95_high": 0.0625,
+        "ci95_low": 0,
+        "cluster_count": 7,
+        "mean": 0.025
+      },
+      "median_latency_ms": 92.73835000931285,
+      "mrr": 0.6,
+      "n": 20,
+      "p95_latency_ms": 598.5765000223182,
+      "recall_at_k": 0.775,
+      "response_bytes_median": 2817,
+      "source_accuracy": 1
+    },
+    "lexical_rerank": {
+      "candidate_recall": 0.875,
+      "delta_mrr_ci95": {
+        "case_count": 20,
+        "ci95_high": 0.125,
+        "ci95_low": -0.1272727272727273,
+        "cluster_count": 7,
+        "mean": 0.0008333333333333332
+      },
+      "delta_recall_at_k_ci95": {
+        "case_count": 20,
+        "ci95_high": 0.17647058823529413,
+        "ci95_low": -0.05555555555555555,
+        "cluster_count": 7,
+        "mean": 0.05
+      },
+      "median_latency_ms": 180.98380003357306,
+      "mrr": 0.6425,
+      "n": 20,
+      "p95_latency_ms": 649.7691000113264,
+      "recall_at_k": 0.8,
+      "response_bytes_median": 3631,
+      "source_accuracy": 1
+    },
+    "shipped_fts": {
+      "candidate_recall": 0.875,
+      "delta_mrr_ci95": {
+        "case_count": 20,
+        "ci95_high": 0,
+        "ci95_low": 0,
+        "cluster_count": 7,
+        "mean": 0
+      },
+      "delta_recall_at_k_ci95": {
+        "case_count": 20,
+        "ci95_high": 0,
+        "ci95_low": 0,
+        "cluster_count": 7,
+        "mean": 0
+      },
+      "median_latency_ms": 36.57075003138743,
+      "mrr": 0.6416666666666667,
+      "n": 20,
+      "p95_latency_ms": 371.8374999589287,
+      "recall_at_k": 0.75,
+      "response_bytes_median": 3531,
+      "source_accuracy": 1
+    }
+  },
+  "bootstrap_samples": 2000,
+  "cache_bytes_by_repo": {
+    "zaxbyhub/opencode-swarm": 249602048,
+    "zaxbyhub/zaxbygraph": 17715200
+  },
+  "candidate_limit": 20,
+  "case_count": 20,
+  "cases": [
+    {
+      "case_id": 0,
+      "date": "2026-10-12",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/17",
+      "family": "exact",
+      "group": "zaxbygraph:20",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 23.102099949028343,
+          "p95_latency_ms": 26.48220001719892,
+          "response_bytes": 3573
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 87.91820000624284,
+          "p95_latency_ms": 89.64930003276095,
+          "response_bytes": 3712
+        },
+        "shipped_fts": {
+          "median_latency_ms": 9.391999978106469,
+          "p95_latency_ms": 12.104000023100525,
+          "response_bytes": 3573
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 35,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "17": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "17": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "17": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "early",
+      "query": "--format json 2>&1",
+      "relevant": [
+        17
+      ],
+      "repo": "zaxbyhub/zaxbygraph",
+      "repo_period": "zaxbyhub/zaxbygraph|early"
+    },
+    {
+      "case_id": 1,
+      "date": "2026-10-12",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/17",
+      "family": "identifier",
+      "group": "zaxbygraph:20",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 94.11920001730323,
+          "p95_latency_ms": 102.72650001570582,
+          "response_bytes": 3364
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 182.0397000410594,
+          "p95_latency_ms": 196.23539998428896,
+          "response_bytes": 4164
+        },
+        "shipped_fts": {
+          "median_latency_ms": 38.2629000232555,
+          "p95_latency_ms": 42.23600000841543,
+          "response_bytes": 4157
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 47,
+          "rank": 1,
+          "recall_at_k": 0.5,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "17": null,
+            "20": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "17": 1,
+            "20": 2
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 0.5,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "17": null,
+            "20": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "early",
+      "query": "Why does a machine-readable response become unparsable when both output streams are combined?",
+      "relevant": [
+        17,
+        20
+      ],
+      "repo": "zaxbyhub/zaxbygraph",
+      "repo_period": "zaxbyhub/zaxbygraph|early"
+    },
+    {
+      "case_id": 2,
+      "date": "2026-10-23",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/19",
+      "family": "exact",
+      "group": "zaxbygraph:20",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 4.156399983912706,
+          "p95_latency_ms": 5.2140000043436885,
+          "response_bytes": 3090
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 31.70049999607727,
+          "p95_latency_ms": 40.213000029325485,
+          "response_bytes": 3553
+        },
+        "shipped_fts": {
+          "median_latency_ms": 2.5449999957345426,
+          "p95_latency_ms": 3.6686999956145883,
+          "response_bytes": 3797
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 13,
+          "rank": 4,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.25,
+          "relevant_ranks_at_k": {
+            "19": 4
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 8,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "19": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 8,
+          "rank": 2,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.5,
+          "relevant_ranks_at_k": {
+            "19": 2
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "early",
+      "query": "closingIssuesReferences",
+      "relevant": [
+        19
+      ],
+      "repo": "zaxbyhub/zaxbygraph",
+      "repo_period": "zaxbyhub/zaxbygraph|early"
+    },
+    {
+      "case_id": 3,
+      "date": "2026-10-23",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/19",
+      "family": "causal",
+      "group": "zaxbygraph:20",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 170.6040999852121,
+          "p95_latency_ms": 193.28120001591742,
+          "response_bytes": 2676
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 234.44509995169938,
+          "p95_latency_ms": 267.3515999922529,
+          "response_bytes": 4171
+        },
+        "shipped_fts": {
+          "median_latency_ms": 66.14670000271872,
+          "p95_latency_ms": 77.2121999762021,
+          "response_bytes": 4012
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 38,
+          "rank": 3,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.3333333333333333,
+          "relevant_ranks_at_k": {
+            "19": 5,
+            "20": 3
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.5,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "19": null,
+            "20": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.5,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 2,
+          "recall_at_k": 0.5,
+          "reciprocal_rank": 0.5,
+          "relevant_ranks_at_k": {
+            "19": null,
+            "20": 2
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "early",
+      "query": "Two upstream sources report the same fix relationship and the graph shows it twice. What changed?",
+      "relevant": [
+        19,
+        20
+      ],
+      "repo": "zaxbyhub/zaxbygraph",
+      "repo_period": "zaxbyhub/zaxbygraph|early"
+    },
+    {
+      "case_id": 4,
+      "date": "2026-11-03",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/52",
+      "family": "exact",
+      "group": "zaxbygraph:54",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 25.33830003812909,
+          "p95_latency_ms": 28.82030000910163,
+          "response_bytes": 2136
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 109.35659997630864,
+          "p95_latency_ms": 116.30680004600435,
+          "response_bytes": 2915
+        },
+        "shipped_fts": {
+          "median_latency_ms": 6.519299990031868,
+          "p95_latency_ms": 9.186399984173477,
+          "response_bytes": 2261
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 41,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "52": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "52": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "52": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "late",
+      "query": "case-split legacy candidates",
+      "relevant": [
+        52
+      ],
+      "repo": "zaxbyhub/zaxbygraph",
+      "repo_period": "zaxbyhub/zaxbygraph|late"
+    },
+    {
+      "case_id": 5,
+      "date": "2026-11-03",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/52",
+      "family": "symptom",
+      "group": "zaxbygraph:54",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 107.2330999886617,
+          "p95_latency_ms": 132.81959999585524,
+          "response_bytes": 3456
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 189.4688000320457,
+          "p95_latency_ms": 212.9852999933064,
+          "response_bytes": 4048
+        },
+        "shipped_fts": {
+          "median_latency_ms": 45.55049998452887,
+          "p95_latency_ms": 56.701499968767166,
+          "response_bytes": 4217
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 41,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "52": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 2,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.5,
+          "relevant_ranks_at_k": {
+            "52": 2
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "52": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "late",
+      "query": "Which repair protects history when an old cache is damaged or its checkout name differs only in capitalization?",
+      "relevant": [
+        52
+      ],
+      "repo": "zaxbyhub/zaxbygraph",
+      "repo_period": "zaxbyhub/zaxbygraph|late"
+    },
+    {
+      "case_id": 6,
+      "date": "2026-11-04",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/55",
+      "family": "exact",
+      "group": "zaxbygraph:57",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 6.182299985084683,
+          "p95_latency_ms": 7.82880000770092,
+          "response_bytes": 2691
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 50.982600019779056,
+          "p95_latency_ms": 52.69189999671653,
+          "response_bytes": 3513
+        },
+        "shipped_fts": {
+          "median_latency_ms": 3.037200018297881,
+          "p95_latency_ms": 3.589699976146221,
+          "response_bytes": 3513
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 2,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.5,
+          "relevant_ranks_at_k": {
+            "55": 2
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 12,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "55": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 12,
+          "rank": 2,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.5,
+          "relevant_ranks_at_k": {
+            "55": 2
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "late",
+      "query": "URI metacharacter",
+      "relevant": [
+        55
+      ],
+      "repo": "zaxbyhub/zaxbygraph",
+      "repo_period": "zaxbyhub/zaxbygraph|late"
+    },
+    {
+      "case_id": 7,
+      "date": "2026-11-04",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/55",
+      "family": "identifier",
+      "group": "zaxbygraph:57",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 162.33169997576624,
+          "p95_latency_ms": 179.03200001455843,
+          "response_bytes": 3163
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 244.236099999398,
+          "p95_latency_ms": 277.9146999819204,
+          "response_bytes": 4403
+        },
+        "shipped_fts": {
+          "median_latency_ms": 57.66420002328232,
+          "p95_latency_ms": 67.24360003136098,
+          "response_bytes": 4052
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 0,
+          "candidate_relevant": 0,
+          "candidate_total": 42,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "55": null,
+            "57": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0,
+          "candidate_relevant": 0,
+          "candidate_total": 20,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "55": null,
+            "57": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 0,
+          "candidate_relevant": 0,
+          "candidate_total": 20,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "55": null,
+            "57": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "late",
+      "query": "Why does specifying a database file with punctuation sometimes cause the reader to use a different file?",
+      "relevant": [
+        55,
+        57
+      ],
+      "repo": "zaxbyhub/zaxbygraph",
+      "repo_period": "zaxbyhub/zaxbygraph|late"
+    },
+    {
+      "case_id": 8,
+      "date": "2026-05-01",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/726",
+      "family": "exact",
+      "group": "opencode-swarm:727",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 49.247899965848774,
+          "p95_latency_ms": 60.86780002806336,
+          "response_bytes": 2038
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 73.52249999530613,
+          "p95_latency_ms": 79.9923000158742,
+          "response_bytes": 3087
+        },
+        "shipped_fts": {
+          "median_latency_ms": 32.55509998416528,
+          "p95_latency_ms": 34.16989999823272,
+          "response_bytes": 2323
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 34,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "726": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "726": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "726": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "early",
+      "query": "Telemetry over-reports",
+      "relevant": [
+        726
+      ],
+      "repo": "zaxbyhub/opencode-swarm",
+      "repo_period": "zaxbyhub/opencode-swarm|early"
+    },
+    {
+      "case_id": 9,
+      "date": "2026-05-01",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/726",
+      "family": "symptom",
+      "group": "opencode-swarm:727",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 511.4995000185445,
+          "p95_latency_ms": 570.3131000045687,
+          "response_bytes": 2564
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 544.526300043799,
+          "p95_latency_ms": 617.7174999611452,
+          "response_bytes": 4059
+        },
+        "shipped_fts": {
+          "median_latency_ms": 323.8310000160709,
+          "p95_latency_ms": 371.8374999589287,
+          "response_bytes": 3741
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 0,
+          "candidate_relevant": 0,
+          "candidate_total": 38,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "726": null,
+            "727": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0,
+          "candidate_relevant": 0,
+          "candidate_total": 20,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "726": null,
+            "727": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 0,
+          "candidate_relevant": 0,
+          "candidate_total": 20,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "726": null,
+            "727": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "early",
+      "query": "Which change deals with telemetry counting more task cycles and failed tool calls than actually happened?",
+      "relevant": [
+        726,
+        727
+      ],
+      "repo": "zaxbyhub/opencode-swarm",
+      "repo_period": "zaxbyhub/opencode-swarm|early"
+    },
+    {
+      "case_id": 10,
+      "date": "2026-05-03",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/745",
+      "family": "exact",
+      "group": "opencode-swarm:747",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 8.165000006556511,
+          "p95_latency_ms": 9.578800003509969,
+          "response_bytes": 2365
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 24.19159997953102,
+          "p95_latency_ms": 25.059200008399785,
+          "response_bytes": 2062
+        },
+        "shipped_fts": {
+          "median_latency_ms": 4.36190003529191,
+          "p95_latency_ms": 5.565500003285706,
+          "response_bytes": 2365
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 28,
+          "rank": 3,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.3333333333333333,
+          "relevant_ranks_at_k": {
+            "745": 3
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 2,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.5,
+          "relevant_ranks_at_k": {
+            "745": 2
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 3,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.3333333333333333,
+          "relevant_ranks_at_k": {
+            "745": 3
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "early",
+      "query": "cc-command-intercept",
+      "relevant": [
+        745
+      ],
+      "repo": "zaxbyhub/opencode-swarm",
+      "repo_period": "zaxbyhub/opencode-swarm|early"
+    },
+    {
+      "case_id": 11,
+      "date": "2026-05-03",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/745",
+      "family": "file",
+      "group": "opencode-swarm:747",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 234.74719998193905,
+          "p95_latency_ms": 262.61620002333075,
+          "response_bytes": 2868
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 257.15359998866916,
+          "p95_latency_ms": 297.09480004385114,
+          "response_bytes": 3326
+        },
+        "shipped_fts": {
+          "median_latency_ms": 196.3800000376068,
+          "p95_latency_ms": 203.78080004593357,
+          "response_bytes": 2868
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 27,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "745": 1,
+            "747": 4
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 20,
+          "rank": 4,
+          "recall_at_k": 0.5,
+          "reciprocal_rank": 0.25,
+          "relevant_ranks_at_k": {
+            "745": 4,
+            "747": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "745": 1,
+            "747": 4
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "early",
+      "query": "Which checkpoint interception bug downgraded a conflict that should have stopped the workflow?",
+      "relevant": [
+        745,
+        747
+      ],
+      "repo": "zaxbyhub/opencode-swarm",
+      "repo_period": "zaxbyhub/opencode-swarm|early"
+    },
+    {
+      "case_id": 12,
+      "date": "2026-10-01",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3020",
+      "family": "exact",
+      "group": "opencode-swarm:3021",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 3.5912999883294106,
+          "p95_latency_ms": 3.9471000200137496,
+          "response_bytes": 2766
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 8.533599961083382,
+          "p95_latency_ms": 9.636100032366812,
+          "response_bytes": 2437
+        },
+        "shipped_fts": {
+          "median_latency_ms": 3.0670000123791397,
+          "p95_latency_ms": 3.9899999974295497,
+          "response_bytes": 2437
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 5,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "3020": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 4,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "3020": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 4,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "3020": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "late",
+      "query": "backend/pom.xml",
+      "relevant": [
+        3020
+      ],
+      "repo": "zaxbyhub/opencode-swarm",
+      "repo_period": "zaxbyhub/opencode-swarm|late"
+    },
+    {
+      "case_id": 13,
+      "date": "2026-10-01",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3020",
+      "family": "file",
+      "group": "opencode-swarm:3021",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 559.7515000263229,
+          "p95_latency_ms": 598.5765000223182,
+          "response_bytes": 2892
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 627.7269999845885,
+          "p95_latency_ms": 657.1067999466322,
+          "response_bytes": 3951
+        },
+        "shipped_fts": {
+          "median_latency_ms": 353.16519998013973,
+          "p95_latency_ms": 402.8042000136338,
+          "response_bytes": 3916
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 39,
+          "rank": 4,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.25,
+          "relevant_ranks_at_k": {
+            "3020": 5,
+            "3021": 4
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "3020": 3,
+            "3021": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 20,
+          "rank": 2,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.5,
+          "relevant_ranks_at_k": {
+            "3020": 3,
+            "3021": 2
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "late",
+      "query": "Which fix lets the test runner find a build module below the project root and handle omitted file selection?",
+      "relevant": [
+        3020,
+        3021
+      ],
+      "repo": "zaxbyhub/opencode-swarm",
+      "repo_period": "zaxbyhub/opencode-swarm|late"
+    },
+    {
+      "case_id": 14,
+      "date": "2026-10-03",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3040",
+      "family": "exact",
+      "group": "opencode-swarm:3053",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 3.629300044849515,
+          "p95_latency_ms": 4.999099997803569,
+          "response_bytes": 2245
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 11.196699982974678,
+          "p95_latency_ms": 12.277100002393126,
+          "response_bytes": 2595
+        },
+        "shipped_fts": {
+          "median_latency_ms": 2.273100020829588,
+          "p95_latency_ms": 4.031200020108372,
+          "response_bytes": 2555
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 10,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "3040": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 7,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "3040": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 7,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "3040": 1
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "late",
+      "query": "gradlew.bat",
+      "relevant": [
+        3040
+      ],
+      "repo": "zaxbyhub/opencode-swarm",
+      "repo_period": "zaxbyhub/opencode-swarm|late"
+    },
+    {
+      "case_id": 15,
+      "date": "2026-10-03",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3040",
+      "family": "causal",
+      "group": "opencode-swarm:3053",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 495.64860004466027,
+          "p95_latency_ms": 612.0066000148654,
+          "response_bytes": 3549
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 593.6565000447445,
+          "p95_latency_ms": 649.7691000113264,
+          "response_bytes": 3971
+        },
+        "shipped_fts": {
+          "median_latency_ms": 304.0143999969587,
+          "p95_latency_ms": 336.39579999726266,
+          "response_bytes": 3549
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 33,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "3040": null,
+            "3053": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 20,
+          "rank": 5,
+          "recall_at_k": 0.5,
+          "reciprocal_rank": 0.2,
+          "relevant_ranks_at_k": {
+            "3040": null,
+            "3053": 5
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 2,
+          "candidate_total": 20,
+          "rank": null,
+          "recall_at_k": 0,
+          "reciprocal_rank": 0,
+          "relevant_ranks_at_k": {
+            "3040": null,
+            "3053": null
+          },
+          "source_accuracy": null,
+          "source_correct": 0,
+          "source_judged": 0
+        }
+      },
+      "period": "late",
+      "query": "Why does the Windows test runner fail to launch a wrapper already present beside the project files?",
+      "relevant": [
+        3040,
+        3053
+      ],
+      "repo": "zaxbyhub/opencode-swarm",
+      "repo_period": "zaxbyhub/opencode-swarm|late"
+    },
+    {
+      "case_id": 16,
+      "date": null,
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/20#discussion_r4363993995",
+      "family": "citation-control",
+      "group": "zaxbygraph:20",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 91.35750000132248,
+          "p95_latency_ms": 106.27330001443624,
+          "response_bytes": 3423
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 179.92790002608672,
+          "p95_latency_ms": 190.48829999519512,
+          "response_bytes": 4203
+        },
+        "shipped_fts": {
+          "median_latency_ms": 34.87860003951937,
+          "p95_latency_ms": 39.66700000455603,
+          "response_bytes": 4218
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 44,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "20": 1
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "20": 1
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "20": 1
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        }
+      },
+      "period": "early",
+      "query": "DoctorConsolidateV6CollapseTests inherited test methods",
+      "relevant": [
+        20
+      ],
+      "repo": "zaxbyhub/zaxbygraph",
+      "repo_period": "zaxbyhub/zaxbygraph|early"
+    },
+    {
+      "case_id": 17,
+      "date": null,
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/54#discussion_r4459944611",
+      "family": "citation-control",
+      "group": "zaxbygraph:54",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 35.47950001666322,
+          "p95_latency_ms": 38.45950000686571,
+          "response_bytes": 3111
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 139.41110001178458,
+          "p95_latency_ms": 148.33500003442168,
+          "response_bytes": 3709
+        },
+        "shipped_fts": {
+          "median_latency_ms": 17.8396999835968,
+          "p95_latency_ms": 22.18420000281185,
+          "response_bytes": 3463
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 40,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "54": 1
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "54": 1
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "54": 1
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        }
+      },
+      "period": "late",
+      "query": "Malformed timeline pageInfo completion",
+      "relevant": [
+        54
+      ],
+      "repo": "zaxbyhub/zaxbygraph",
+      "repo_period": "zaxbyhub/zaxbygraph|late"
+    },
+    {
+      "case_id": 18,
+      "date": null,
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/pull/727#issuecomment-4359235713",
+      "family": "citation-control",
+      "group": "opencode-swarm:727",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 276.06320002814755,
+          "p95_latency_ms": 348.3026000321843,
+          "response_bytes": 2701
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 309.9642999586649,
+          "p95_latency_ms": 355.7101000333205,
+          "response_bytes": 3396
+        },
+        "shipped_fts": {
+          "median_latency_ms": 251.90989999100566,
+          "p95_latency_ms": 304.6707999892533,
+          "response_bytes": 3318
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 30,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "727": 1
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 5,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.2,
+          "relevant_ranks_at_k": {
+            "727": 5
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 1,
+          "recall_at_k": 1,
+          "reciprocal_rank": 1,
+          "relevant_ranks_at_k": {
+            "727": 1
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        }
+      },
+      "period": "early",
+      "query": "ESLint guidelines no more than 250 rows",
+      "relevant": [
+        727
+      ],
+      "repo": "zaxbyhub/opencode-swarm",
+      "repo_period": "zaxbyhub/opencode-swarm|early"
+    },
+    {
+      "case_id": 19,
+      "date": null,
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/pull/3021#issuecomment-5936077487",
+      "family": "citation-control",
+      "group": "opencode-swarm:3021",
+      "manifest_id": null,
+      "measurements": {
+        "closes_expansion": {
+          "median_latency_ms": 222.26000000955537,
+          "p95_latency_ms": 480.38199997972697,
+          "response_bytes": 2267
+        },
+        "lexical_rerank": {
+          "median_latency_ms": 240.99819996627048,
+          "p95_latency_ms": 324.9229000066407,
+          "response_bytes": 3312
+        },
+        "shipped_fts": {
+          "median_latency_ms": 170.86359998211265,
+          "p95_latency_ms": 188.06209997273982,
+          "response_bytes": 3122
+        }
+      },
+      "methods": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 29,
+          "rank": 3,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.3333333333333333,
+          "relevant_ranks_at_k": {
+            "3021": 3
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 5,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.2,
+          "relevant_ranks_at_k": {
+            "3021": 5
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "candidate_relevant": 1,
+          "candidate_total": 20,
+          "rank": 2,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.5,
+          "relevant_ranks_at_k": {
+            "3021": 2
+          },
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
+        }
+      },
+      "period": "late",
+      "query": "workflow-state-conflict-diagnostics.test.ts unit shards",
+      "relevant": [
+        3021
+      ],
+      "repo": "zaxbyhub/opencode-swarm",
+      "repo_period": "zaxbyhub/opencode-swarm|late"
+    }
+  ],
+  "main_evaluation": {
+    "closes_expansion": {
+      "candidate_recall": 0.875,
+      "delta_mrr_ci95": {
+        "case_count": 16,
+        "ci95_high": 0,
+        "ci95_low": -0.07575757575757576,
+        "cluster_count": 7,
+        "mean": -0.04166666666666667
+      },
+      "delta_recall_at_k_ci95": {
+        "case_count": 16,
+        "ci95_high": 0.075,
+        "ci95_low": 0,
+        "cluster_count": 7,
+        "mean": 0.03125
+      },
+      "mrr": 0.5416666666666666,
+      "n": 16,
+      "recall_at_k": 0.71875,
+      "source_accuracy": null
+    },
+    "lexical_rerank": {
+      "candidate_recall": 0.84375,
+      "delta_mrr_ci95": {
+        "case_count": 16,
+        "ci95_high": 0.19285714285714287,
+        "ci95_low": -0.05357142857142857,
+        "cluster_count": 7,
+        "mean": 0.06979166666666667
+      },
+      "delta_recall_at_k_ci95": {
+        "case_count": 16,
+        "ci95_high": 0.21875,
+        "ci95_low": -0.0625,
+        "cluster_count": 7,
+        "mean": 0.0625
+      },
+      "mrr": 0.653125,
+      "n": 16,
+      "recall_at_k": 0.75,
+      "source_accuracy": null
+    },
+    "shipped_fts": {
+      "candidate_recall": 0.84375,
+      "delta_mrr_ci95": {
+        "case_count": 16,
+        "ci95_high": 0,
+        "ci95_low": 0,
+        "cluster_count": 7,
+        "mean": 0
+      },
+      "delta_recall_at_k_ci95": {
+        "case_count": 16,
+        "ci95_high": 0,
+        "ci95_low": 0,
+        "cluster_count": 7,
+        "mean": 0
+      },
+      "mrr": 0.5833333333333334,
+      "n": 16,
+      "recall_at_k": 0.6875,
+      "source_accuracy": null
+    }
+  },
+  "methods": {
+    "closes_expansion": "one-hop EXTRACTED closes edges from timeline/closing_ref; interleaved after each seed; no text citation assigned to expansion-only rows",
+    "lexical_rerank": "same FTS candidate pool; title/body/comment/review token overlap weights 5/2/1; stable FTS-rank ties",
+    "shipped_fts": "zaxbygraph.query.search, unmodified shipped ranking"
+  },
+  "no_match_controls": {
+    "closes_expansion": {
+      "correct": 0,
+      "total": 0
+    },
+    "lexical_rerank": {
+      "correct": 0,
+      "total": 0
+    },
+    "shipped_fts": {
+      "correct": 0,
+      "total": 0
+    }
+  },
+  "repeats": 7,
+  "schema": "search-heldout-benchmark-v1",
+  "stratified": {
+    "family": {
+      "causal": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": -0.16666666666666669,
+            "cluster_count": 2,
+            "mean": -0.08333333333333334
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0.5,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0.25
+          },
+          "mrr": 0.16666666666666666,
+          "n": 2,
+          "recall_at_k": 0.5,
+          "source_accuracy": null
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.75,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0.2,
+            "ci95_low": -0.5,
+            "cluster_count": 2,
+            "mean": -0.15
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0.5,
+            "ci95_low": -0.5,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.1,
+          "n": 2,
+          "recall_at_k": 0.25,
+          "source_accuracy": null
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.75,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.25,
+          "n": 2,
+          "recall_at_k": 0.25,
+          "source_accuracy": null
+        }
+      },
+      "citation-control": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 4,
+            "ci95_high": 0,
+            "ci95_low": -0.125,
+            "cluster_count": 4,
+            "mean": -0.04166666666666667
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 4,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "mrr": 0.8333333333333334,
+          "n": 4,
+          "recall_at_k": 1,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 4,
+            "ci95_high": 0,
+            "ci95_low": -0.675,
+            "cluster_count": 4,
+            "mean": -0.275
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 4,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "mrr": 0.6,
+          "n": 4,
+          "recall_at_k": 1,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 4,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 4,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "mrr": 0.875,
+          "n": 4,
+          "recall_at_k": 1,
+          "source_accuracy": 1
+        }
+      },
+      "exact": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 8,
+            "ci95_high": 0,
+            "ci95_low": -0.075,
+            "cluster_count": 7,
+            "mean": -0.03125
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 8,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 7,
+            "mean": 0
+          },
+          "mrr": 0.7604166666666666,
+          "n": 8,
+          "recall_at_k": 1,
+          "source_accuracy": null
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 8,
+            "ci95_high": 0.2708333333333333,
+            "ci95_low": 0.02380952380952381,
+            "cluster_count": 7,
+            "mean": 0.14583333333333334
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 8,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 7,
+            "mean": 0
+          },
+          "mrr": 0.9375,
+          "n": 8,
+          "recall_at_k": 1,
+          "source_accuracy": null
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 8,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 7,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 8,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 7,
+            "mean": 0
+          },
+          "mrr": 0.7916666666666666,
+          "n": 8,
+          "recall_at_k": 1,
+          "source_accuracy": null
+        }
+      },
+      "file": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": -0.25,
+            "cluster_count": 2,
+            "mean": -0.125
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.625,
+          "n": 2,
+          "recall_at_k": 1,
+          "source_accuracy": null
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0.5,
+            "ci95_low": -0.75,
+            "cluster_count": 2,
+            "mean": -0.125
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": -0.5,
+            "cluster_count": 2,
+            "mean": -0.25
+          },
+          "mrr": 0.625,
+          "n": 2,
+          "recall_at_k": 0.75,
+          "source_accuracy": null
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.75,
+          "n": 2,
+          "recall_at_k": 1,
+          "source_accuracy": null
+        }
+      },
+      "identifier": {
+        "closes_expansion": {
+          "candidate_recall": 0.5,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.5,
+          "n": 2,
+          "recall_at_k": 0.25,
+          "source_accuracy": null
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.5,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0.5,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0.25
+          },
+          "mrr": 0.5,
+          "n": 2,
+          "recall_at_k": 0.5,
+          "source_accuracy": null
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.5,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.5,
+          "n": 2,
+          "recall_at_k": 0.25,
+          "source_accuracy": null
+        }
+      },
+      "symptom": {
+        "closes_expansion": {
+          "candidate_recall": 0.5,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0,
+          "n": 2,
+          "recall_at_k": 0,
+          "source_accuracy": null
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.5,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0.5,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0.25
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 1,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0.5
+          },
+          "mrr": 0.25,
+          "n": 2,
+          "recall_at_k": 0.5,
+          "source_accuracy": null
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.5,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0,
+          "n": 2,
+          "recall_at_k": 0,
+          "source_accuracy": null
+        }
+      }
+    },
+    "group": {
+      "opencode-swarm:3021": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 3,
+            "ci95_high": -0.1388888888888889,
+            "ci95_low": -0.1388888888888889,
+            "cluster_count": 1,
+            "mean": -0.1388888888888889
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.5277777777777778,
+          "n": 3,
+          "recall_at_k": 1,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 3,
+            "ci95_high": 0.06666666666666667,
+            "ci95_low": 0.06666666666666667,
+            "cluster_count": 1,
+            "mean": 0.06666666666666667
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.7333333333333334,
+          "n": 3,
+          "recall_at_k": 1,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.6666666666666666,
+          "n": 3,
+          "recall_at_k": 1,
+          "source_accuracy": 1
+        }
+      },
+      "opencode-swarm:3053": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.5,
+          "n": 2,
+          "recall_at_k": 0.5,
+          "source_accuracy": null
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0.1,
+            "ci95_low": 0.1,
+            "cluster_count": 1,
+            "mean": 0.1
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0.25,
+            "ci95_low": 0.25,
+            "cluster_count": 1,
+            "mean": 0.25
+          },
+          "mrr": 0.6,
+          "n": 2,
+          "recall_at_k": 0.75,
+          "source_accuracy": null
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.5,
+          "n": 2,
+          "recall_at_k": 0.5,
+          "source_accuracy": null
+        }
+      },
+      "opencode-swarm:727": {
+        "closes_expansion": {
+          "candidate_recall": 0.6666666666666666,
+          "delta_mrr_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.6666666666666666,
+          "n": 3,
+          "recall_at_k": 0.6666666666666666,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.6666666666666666,
+          "delta_mrr_ci95": {
+            "case_count": 3,
+            "ci95_high": -0.26666666666666666,
+            "ci95_low": -0.26666666666666666,
+            "cluster_count": 1,
+            "mean": -0.26666666666666666
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.39999999999999997,
+          "n": 3,
+          "recall_at_k": 0.6666666666666666,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.6666666666666666,
+          "delta_mrr_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.6666666666666666,
+          "n": 3,
+          "recall_at_k": 0.6666666666666666,
+          "source_accuracy": 1
+        }
+      },
+      "opencode-swarm:747": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.6666666666666666,
+          "n": 2,
+          "recall_at_k": 1,
+          "source_accuracy": null
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": -0.29166666666666663,
+            "ci95_low": -0.29166666666666663,
+            "cluster_count": 1,
+            "mean": -0.29166666666666663
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": -0.25,
+            "ci95_low": -0.25,
+            "cluster_count": 1,
+            "mean": -0.25
+          },
+          "mrr": 0.375,
+          "n": 2,
+          "recall_at_k": 0.75,
+          "source_accuracy": null
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.6666666666666666,
+          "n": 2,
+          "recall_at_k": 1,
+          "source_accuracy": null
+        }
+      },
+      "zaxbygraph:20": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": -0.08333333333333334,
+            "ci95_low": -0.08333333333333334,
+            "cluster_count": 1,
+            "mean": -0.08333333333333334
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0.1,
+            "ci95_low": 0.1,
+            "cluster_count": 1,
+            "mean": 0.1
+          },
+          "mrr": 0.7166666666666667,
+          "n": 5,
+          "recall_at_k": 0.9,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.8,
+          "n": 5,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.8,
+          "n": 5,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        }
+      },
+      "zaxbygraph:54": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.6666666666666666,
+          "n": 3,
+          "recall_at_k": 0.6666666666666666,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 3,
+            "ci95_high": 0.16666666666666666,
+            "ci95_low": 0.16666666666666666,
+            "cluster_count": 1,
+            "mean": 0.16666666666666666
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 3,
+            "ci95_high": 0.3333333333333333,
+            "ci95_low": 0.3333333333333333,
+            "cluster_count": 1,
+            "mean": 0.3333333333333333
+          },
+          "mrr": 0.8333333333333334,
+          "n": 3,
+          "recall_at_k": 1,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 3,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.6666666666666666,
+          "n": 3,
+          "recall_at_k": 0.6666666666666666,
+          "source_accuracy": 1
+        }
+      },
+      "zaxbygraph:57": {
+        "closes_expansion": {
+          "candidate_recall": 0.5,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.25,
+          "n": 2,
+          "recall_at_k": 0.5,
+          "source_accuracy": null
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.5,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0.25,
+            "ci95_low": 0.25,
+            "cluster_count": 1,
+            "mean": 0.25
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.5,
+          "n": 2,
+          "recall_at_k": 0.5,
+          "source_accuracy": null
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.5,
+          "delta_mrr_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 2,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.25,
+          "n": 2,
+          "recall_at_k": 0.5,
+          "source_accuracy": null
+        }
+      }
+    },
+    "period": {
+      "early": {
+        "closes_expansion": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": -0.08333333333333333,
+            "cluster_count": 3,
+            "mean": -0.04166666666666667
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0.1,
+            "ci95_low": 0,
+            "cluster_count": 3,
+            "mean": 0.05
+          },
+          "mrr": 0.6916666666666667,
+          "n": 10,
+          "recall_at_k": 0.85,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.85,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": -0.2916666666666667,
+            "cluster_count": 3,
+            "mean": -0.13833333333333334
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": -0.25,
+            "cluster_count": 3,
+            "mean": -0.05
+          },
+          "mrr": 0.595,
+          "n": 10,
+          "recall_at_k": 0.75,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.85,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 3,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 3,
+            "mean": 0
+          },
+          "mrr": 0.7333333333333333,
+          "n": 10,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        }
+      },
+      "late": {
+        "closes_expansion": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": -0.11363636363636363,
+            "cluster_count": 4,
+            "mean": -0.04166666666666667
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "mrr": 0.5083333333333333,
+          "n": 10,
+          "recall_at_k": 0.7,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0.2125,
+            "ci95_low": 0.08,
+            "cluster_count": 4,
+            "mean": 0.13999999999999999
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0.3181818181818182,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0.15
+          },
+          "mrr": 0.6900000000000001,
+          "n": 10,
+          "recall_at_k": 0.85,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "mrr": 0.55,
+          "n": 10,
+          "recall_at_k": 0.7,
+          "source_accuracy": 1
+        }
+      }
+    },
+    "repo": {
+      "zaxbyhub/opencode-swarm": {
+        "closes_expansion": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": -0.11363636363636363,
+            "cluster_count": 4,
+            "mean": -0.04166666666666667
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "mrr": 0.5916666666666667,
+          "n": 10,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0.08,
+            "ci95_low": -0.27666666666666667,
+            "cluster_count": 4,
+            "mean": -0.09833333333333334
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0.16666666666666666,
+            "ci95_low": -0.16666666666666666,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "mrr": 0.5349999999999999,
+          "n": 10,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 4,
+            "mean": 0
+          },
+          "mrr": 0.6333333333333333,
+          "n": 10,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        }
+      },
+      "zaxbyhub/zaxbygraph": {
+        "closes_expansion": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": -0.08333333333333333,
+            "cluster_count": 3,
+            "mean": -0.04166666666666667
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0.1,
+            "ci95_low": 0,
+            "cluster_count": 3,
+            "mean": 0.05
+          },
+          "mrr": 0.6083333333333333,
+          "n": 10,
+          "recall_at_k": 0.75,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.85,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0.25,
+            "ci95_low": 0,
+            "cluster_count": 3,
+            "mean": 0.1
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0.3333333333333333,
+            "ci95_low": 0,
+            "cluster_count": 3,
+            "mean": 0.1
+          },
+          "mrr": 0.75,
+          "n": 10,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.85,
+          "delta_mrr_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 3,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 10,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 3,
+            "mean": 0
+          },
+          "mrr": 0.65,
+          "n": 10,
+          "recall_at_k": 0.7,
+          "source_accuracy": 1
+        }
+      }
+    },
+    "repo_period": {
+      "zaxbyhub/opencode-swarm|early": {
+        "closes_expansion": {
+          "candidate_recall": 0.8,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.6666666666666667,
+          "n": 5,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.8,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": -0.26666666666666666,
+            "ci95_low": -0.29166666666666663,
+            "cluster_count": 2,
+            "mean": -0.27666666666666667
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": -0.25,
+            "cluster_count": 2,
+            "mean": -0.1
+          },
+          "mrr": 0.39,
+          "n": 5,
+          "recall_at_k": 0.7,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.8,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.6666666666666667,
+          "n": 5,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        }
+      },
+      "zaxbyhub/opencode-swarm|late": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": -0.1388888888888889,
+            "cluster_count": 2,
+            "mean": -0.08333333333333334
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.5166666666666667,
+          "n": 5,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0.1,
+            "ci95_low": 0.06666666666666667,
+            "cluster_count": 2,
+            "mean": 0.08
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0.25,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0.1
+          },
+          "mrr": 0.6799999999999999,
+          "n": 5,
+          "recall_at_k": 0.9,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.6,
+          "n": 5,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        }
+      },
+      "zaxbyhub/zaxbygraph|early": {
+        "closes_expansion": {
+          "candidate_recall": 1,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": -0.08333333333333334,
+            "ci95_low": -0.08333333333333334,
+            "cluster_count": 1,
+            "mean": -0.08333333333333334
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0.1,
+            "ci95_low": 0.1,
+            "cluster_count": 1,
+            "mean": 0.1
+          },
+          "mrr": 0.7166666666666667,
+          "n": 5,
+          "recall_at_k": 0.9,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.8,
+          "n": 5,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.9,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 1,
+            "mean": 0
+          },
+          "mrr": 0.8,
+          "n": 5,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        }
+      },
+      "zaxbyhub/zaxbygraph|late": {
+        "closes_expansion": {
+          "candidate_recall": 0.8,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.5,
+          "n": 5,
+          "recall_at_k": 0.6,
+          "source_accuracy": 1
+        },
+        "lexical_rerank": {
+          "candidate_recall": 0.8,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0.25,
+            "ci95_low": 0.16666666666666666,
+            "cluster_count": 2,
+            "mean": 0.2
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0.3333333333333333,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0.2
+          },
+          "mrr": 0.7,
+          "n": 5,
+          "recall_at_k": 0.8,
+          "source_accuracy": 1
+        },
+        "shipped_fts": {
+          "candidate_recall": 0.8,
+          "delta_mrr_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "delta_recall_at_k_ci95": {
+            "case_count": 5,
+            "ci95_high": 0,
+            "ci95_low": 0,
+            "cluster_count": 2,
+            "mean": 0
+          },
+          "mrr": 0.5,
+          "n": 5,
+          "recall_at_k": 0.6,
+          "source_accuracy": 1
+        }
+      }
+    }
+  },
+  "top_k": 5
+}
