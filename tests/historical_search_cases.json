@@ -393,6 +393,122 @@
           "number": 3021
         }
       ]
+    },
+    {
+      "id": "absent-zaxbygraph-early",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "no-match",
+      "group": "absent-zaxbygraph-early",
+      "query": "zbgmissingf17c804929",
+      "relevant": []
+    },
+    {
+      "id": "absent-zaxbygraph-late",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "no-match",
+      "group": "absent-zaxbygraph-late",
+      "query": "zbgmissingf17c804930",
+      "relevant": []
+    },
+    {
+      "id": "absent-opencode-swarm-early",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "no-match",
+      "group": "absent-opencode-swarm-early",
+      "query": "zbgmissingf17c804931",
+      "relevant": []
+    },
+    {
+      "id": "absent-opencode-swarm-late",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "no-match",
+      "group": "absent-opencode-swarm-late",
+      "query": "zbgmissingf17c804932",
+      "relevant": []
+    },
+    {
+      "id": "citation-zaxbygraph-early",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "early",
+      "family": "citation-control",
+      "query": "Which PR #35 review comment warned that PRAGMA optimize could fail after sync committed and recommended treating transient lock errors as best-effort?",
+      "relevant": [
+        35
+      ],
+      "group": "zaxbyhub/zaxbygraph:35",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/35#discussion_r4372363286",
+      "sources": [
+        {
+          "kind": "review_comment",
+          "id": 4372363286,
+          "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/35#discussion_r4372363286",
+          "number": 35
+        }
+      ]
+    },
+    {
+      "id": "citation-zaxbygraph-late",
+      "repo": "zaxbyhub/zaxbygraph",
+      "period": "late",
+      "family": "citation-control",
+      "query": "Which PR #63 comment reported the embedded null byte ValueError and confirmed the regression failed when one alias-inspection handler was reverted?",
+      "relevant": [
+        63
+      ],
+      "group": "zaxbyhub/zaxbygraph:63",
+      "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/63#issuecomment-6731877828",
+      "sources": [
+        {
+          "kind": "issue_comment",
+          "id": 6731877828,
+          "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/63#issuecomment-6731877828",
+          "number": 63
+        }
+      ]
+    },
+    {
+      "id": "citation-opencode-swarm-early",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "early",
+      "family": "citation-control",
+      "query": "Which issue #755 comment reported Kimi inventing time pressure and skipping coder delegation despite the guardrails?",
+      "relevant": [
+        755
+      ],
+      "group": "zaxbyhub/opencode-swarm:755",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/755#issuecomment-4374631986",
+      "sources": [
+        {
+          "kind": "issue_comment",
+          "id": 4374631986,
+          "url": "https://github.com/ZaxbyHub/opencode-swarm/issues/755#issuecomment-4374631986",
+          "number": 755
+        }
+      ]
+    },
+    {
+      "id": "citation-opencode-swarm-late",
+      "repo": "zaxbyhub/opencode-swarm",
+      "period": "late",
+      "family": "citation-control",
+      "query": "Which PR #3017 comment is the drift-check report with two RULESET_DIVERGENCE notices about the intended-required drift context?",
+      "relevant": [
+        3017
+      ],
+      "group": "zaxbyhub/opencode-swarm:3017",
+      "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/pull/3017#issuecomment-5928002931",
+      "sources": [
+        {
+          "kind": "issue_comment",
+          "id": 5928002931,
+          "url": "https://github.com/ZaxbyHub/opencode-swarm/pull/3017#issuecomment-5928002931",
+          "number": 3017
+        }
+      ]
     }
   ]
 }

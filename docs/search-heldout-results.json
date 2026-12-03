@@ -16,10 +16,10 @@
         "cluster_count": 7,
         "mean": 0.025
       },
-      "median_latency_ms": 177.92200000258163,
+      "median_latency_ms": 92.73835000931285,
       "mrr": 0.6,
       "n": 20,
-      "p95_latency_ms": 1158.6432000040077,
+      "p95_latency_ms": 598.5765000223182,
       "recall_at_k": 0.775,
       "response_bytes_median": 2817,
       "source_accuracy": 1
@@ -28,24 +28,24 @@
       "candidate_recall": 0.875,
       "delta_mrr_ci95": {
         "case_count": 20,
-        "ci95_high": 0.12111111111111111,
-        "ci95_low": -0.15740740740740738,
+        "ci95_high": 0.125,
+        "ci95_low": -0.1272727272727273,
         "cluster_count": 7,
-        "mean": -0.009166666666666665
+        "mean": 0.0008333333333333332
       },
       "delta_recall_at_k_ci95": {
         "case_count": 20,
-        "ci95_high": 0.1590909090909091,
-        "ci95_low": -0.15789473684210525,
+        "ci95_high": 0.17647058823529413,
+        "ci95_low": -0.05555555555555555,
         "cluster_count": 7,
-        "mean": 0
+        "mean": 0.05
       },
-      "median_latency_ms": 337.0672999881208,
-      "mrr": 0.6325000000000001,
+      "median_latency_ms": 180.98380003357306,
+      "mrr": 0.6425,
       "n": 20,
-      "p95_latency_ms": 1398.1157999951392,
-      "recall_at_k": 0.75,
-      "response_bytes_median": 3710.5,
+      "p95_latency_ms": 649.7691000113264,
+      "recall_at_k": 0.8,
+      "response_bytes_median": 3631,
       "source_accuracy": 1
     },
     "shipped_fts": {
@@ -64,10 +64,10 @@
         "cluster_count": 7,
         "mean": 0
       },
-      "median_latency_ms": 67.30640001478605,
+      "median_latency_ms": 36.57075003138743,
       "mrr": 0.6416666666666667,
       "n": 20,
-      "p95_latency_ms": 717.751500022132,
+      "p95_latency_ms": 371.8374999589287,
       "recall_at_k": 0.75,
       "response_bytes_median": 3531,
       "source_accuracy": 1
@@ -87,20 +87,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/17",
       "family": "exact",
       "group": "zaxbygraph:20",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 46.917400031816214,
-          "p95_latency_ms": 59.97069994919002,
+          "median_latency_ms": 23.102099949028343,
+          "p95_latency_ms": 26.48220001719892,
           "response_bytes": 3573
         },
         "lexical_rerank": {
-          "median_latency_ms": 168.59580000163987,
-          "p95_latency_ms": 298.0886999866925,
+          "median_latency_ms": 87.91820000624284,
+          "p95_latency_ms": 89.64930003276095,
           "response_bytes": 3712
         },
         "shipped_fts": {
-          "median_latency_ms": 20.550799963530153,
-          "p95_latency_ms": 25.954000011552125,
+          "median_latency_ms": 9.391999978106469,
+          "p95_latency_ms": 12.104000023100525,
           "response_bytes": 3573
         }
       },
@@ -162,20 +163,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/17",
       "family": "identifier",
       "group": "zaxbygraph:20",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 219.32440000819042,
-          "p95_latency_ms": 224.5246999664232,
+          "median_latency_ms": 94.11920001730323,
+          "p95_latency_ms": 102.72650001570582,
           "response_bytes": 3364
         },
         "lexical_rerank": {
-          "median_latency_ms": 414.06320000533015,
-          "p95_latency_ms": 465.7303999993019,
-          "response_bytes": 4042
+          "median_latency_ms": 182.0397000410594,
+          "p95_latency_ms": 196.23539998428896,
+          "response_bytes": 4164
         },
         "shipped_fts": {
-          "median_latency_ms": 81.09459996921942,
-          "p95_latency_ms": 92.42610004730523,
+          "median_latency_ms": 38.2629000232555,
+          "p95_latency_ms": 42.23600000841543,
           "response_bytes": 4157
         }
       },
@@ -241,20 +243,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/19",
       "family": "exact",
       "group": "zaxbygraph:20",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 6.89100002637133,
-          "p95_latency_ms": 9.302299993578345,
+          "median_latency_ms": 4.156399983912706,
+          "p95_latency_ms": 5.2140000043436885,
           "response_bytes": 3090
         },
         "lexical_rerank": {
-          "median_latency_ms": 64.07800002489239,
-          "p95_latency_ms": 91.87349997228011,
-          "response_bytes": 3797
+          "median_latency_ms": 31.70049999607727,
+          "p95_latency_ms": 40.213000029325485,
+          "response_bytes": 3553
         },
         "shipped_fts": {
-          "median_latency_ms": 4.4772999826818705,
-          "p95_latency_ms": 5.244500003755093,
+          "median_latency_ms": 2.5449999957345426,
+          "p95_latency_ms": 3.6686999956145883,
           "response_bytes": 3797
         }
       },
@@ -316,20 +319,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/19",
       "family": "causal",
       "group": "zaxbygraph:20",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 284.8144000163302,
-          "p95_latency_ms": 327.74129998870194,
+          "median_latency_ms": 170.6040999852121,
+          "p95_latency_ms": 193.28120001591742,
           "response_bytes": 2676
         },
         "lexical_rerank": {
-          "median_latency_ms": 460.5752000352368,
-          "p95_latency_ms": 525.2007999806665,
+          "median_latency_ms": 234.44509995169938,
+          "p95_latency_ms": 267.3515999922529,
           "response_bytes": 4171
         },
         "shipped_fts": {
-          "median_latency_ms": 116.8887999956496,
-          "p95_latency_ms": 134.5079999882728,
+          "median_latency_ms": 66.14670000271872,
+          "p95_latency_ms": 77.2121999762021,
           "response_bytes": 4012
         }
       },
@@ -395,20 +399,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/52",
       "family": "exact",
       "group": "zaxbygraph:54",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 48.80409996258095,
-          "p95_latency_ms": 56.29410000983626,
+          "median_latency_ms": 25.33830003812909,
+          "p95_latency_ms": 28.82030000910163,
           "response_bytes": 2136
         },
         "lexical_rerank": {
-          "median_latency_ms": 217.62150002177805,
-          "p95_latency_ms": 256.9674999685958,
-          "response_bytes": 2440
+          "median_latency_ms": 109.35659997630864,
+          "p95_latency_ms": 116.30680004600435,
+          "response_bytes": 2915
         },
         "shipped_fts": {
-          "median_latency_ms": 12.71370000904426,
-          "p95_latency_ms": 14.536899980157614,
+          "median_latency_ms": 6.519299990031868,
+          "p95_latency_ms": 9.186399984173477,
           "response_bytes": 2261
         }
       },
@@ -470,20 +475,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/52",
       "family": "symptom",
       "group": "zaxbygraph:54",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 201.57630002358928,
-          "p95_latency_ms": 244.38200000440702,
+          "median_latency_ms": 107.2330999886617,
+          "p95_latency_ms": 132.81959999585524,
           "response_bytes": 3456
         },
         "lexical_rerank": {
-          "median_latency_ms": 339.94569996139035,
-          "p95_latency_ms": 390.47759998356923,
-          "response_bytes": 4057
+          "median_latency_ms": 189.4688000320457,
+          "p95_latency_ms": 212.9852999933064,
+          "response_bytes": 4048
         },
         "shipped_fts": {
-          "median_latency_ms": 73.56270001037046,
-          "p95_latency_ms": 100.65890004625544,
+          "median_latency_ms": 45.55049998452887,
+          "p95_latency_ms": 56.701499968767166,
           "response_bytes": 4217
         }
       },
@@ -545,20 +551,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/55",
       "family": "exact",
       "group": "zaxbygraph:57",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 9.261999977752566,
-          "p95_latency_ms": 10.410000046249479,
+          "median_latency_ms": 6.182299985084683,
+          "p95_latency_ms": 7.82880000770092,
           "response_bytes": 2691
         },
         "lexical_rerank": {
-          "median_latency_ms": 77.74779997998849,
-          "p95_latency_ms": 119.79189998237416,
+          "median_latency_ms": 50.982600019779056,
+          "p95_latency_ms": 52.69189999671653,
           "response_bytes": 3513
         },
         "shipped_fts": {
-          "median_latency_ms": 4.009100026451051,
-          "p95_latency_ms": 5.469599971547723,
+          "median_latency_ms": 3.037200018297881,
+          "p95_latency_ms": 3.589699976146221,
           "response_bytes": 3513
         }
       },
@@ -620,20 +627,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/issues/55",
       "family": "identifier",
       "group": "zaxbygraph:57",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 219.02700001373887,
-          "p95_latency_ms": 294.67630002181977,
+          "median_latency_ms": 162.33169997576624,
+          "p95_latency_ms": 179.03200001455843,
           "response_bytes": 3163
         },
         "lexical_rerank": {
-          "median_latency_ms": 334.18890001485124,
-          "p95_latency_ms": 456.74470002995804,
-          "response_bytes": 4430
+          "median_latency_ms": 244.236099999398,
+          "p95_latency_ms": 277.9146999819204,
+          "response_bytes": 4403
         },
         "shipped_fts": {
-          "median_latency_ms": 78.59460002509877,
-          "p95_latency_ms": 105.81390000879765,
+          "median_latency_ms": 57.66420002328232,
+          "p95_latency_ms": 67.24360003136098,
           "response_bytes": 4052
         }
       },
@@ -699,20 +707,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/726",
       "family": "exact",
       "group": "opencode-swarm:727",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 99.4829999981448,
-          "p95_latency_ms": 108.65210002521053,
+          "median_latency_ms": 49.247899965848774,
+          "p95_latency_ms": 60.86780002806336,
           "response_bytes": 2038
         },
         "lexical_rerank": {
-          "median_latency_ms": 138.54080002056435,
-          "p95_latency_ms": 163.4112999890931,
+          "median_latency_ms": 73.52249999530613,
+          "p95_latency_ms": 79.9923000158742,
           "response_bytes": 3087
         },
         "shipped_fts": {
-          "median_latency_ms": 61.050100019201636,
-          "p95_latency_ms": 70.8895000279881,
+          "median_latency_ms": 32.55509998416528,
+          "p95_latency_ms": 34.16989999823272,
           "response_bytes": 2323
         }
       },
@@ -774,20 +783,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/726",
       "family": "symptom",
       "group": "opencode-swarm:727",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 781.2472000368871,
-          "p95_latency_ms": 878.1235000351444,
+          "median_latency_ms": 511.4995000185445,
+          "p95_latency_ms": 570.3131000045687,
           "response_bytes": 2564
         },
         "lexical_rerank": {
-          "median_latency_ms": 891.6440000175498,
-          "p95_latency_ms": 1035.240099998191,
+          "median_latency_ms": 544.526300043799,
+          "p95_latency_ms": 617.7174999611452,
           "response_bytes": 4059
         },
         "shipped_fts": {
-          "median_latency_ms": 539.2007000045851,
-          "p95_latency_ms": 629.8213999834843,
+          "median_latency_ms": 323.8310000160709,
+          "p95_latency_ms": 371.8374999589287,
           "response_bytes": 3741
         }
       },
@@ -853,20 +863,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/745",
       "family": "exact",
       "group": "opencode-swarm:747",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 13.395900023169816,
-          "p95_latency_ms": 14.319400012027472,
+          "median_latency_ms": 8.165000006556511,
+          "p95_latency_ms": 9.578800003509969,
           "response_bytes": 2365
         },
         "lexical_rerank": {
-          "median_latency_ms": 41.53069999301806,
-          "p95_latency_ms": 49.26729999715462,
+          "median_latency_ms": 24.19159997953102,
+          "p95_latency_ms": 25.059200008399785,
           "response_bytes": 2062
         },
         "shipped_fts": {
-          "median_latency_ms": 7.778499973937869,
-          "p95_latency_ms": 8.922600012738258,
+          "median_latency_ms": 4.36190003529191,
+          "p95_latency_ms": 5.565500003285706,
           "response_bytes": 2365
         }
       },
@@ -928,20 +939,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/745",
       "family": "file",
       "group": "opencode-swarm:747",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 411.33129998343065,
-          "p95_latency_ms": 516.4779999759048,
+          "median_latency_ms": 234.74719998193905,
+          "p95_latency_ms": 262.61620002333075,
           "response_bytes": 2868
         },
         "lexical_rerank": {
-          "median_latency_ms": 496.483700000681,
-          "p95_latency_ms": 535.8263999805786,
+          "median_latency_ms": 257.15359998866916,
+          "p95_latency_ms": 297.09480004385114,
           "response_bytes": 3326
         },
         "shipped_fts": {
-          "median_latency_ms": 352.8245000052266,
-          "p95_latency_ms": 390.3460000292398,
+          "median_latency_ms": 196.3800000376068,
+          "p95_latency_ms": 203.78080004593357,
           "response_bytes": 2868
         }
       },
@@ -1007,20 +1019,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3020",
       "family": "exact",
       "group": "opencode-swarm:3021",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 7.482499990146607,
-          "p95_latency_ms": 8.520499977748841,
+          "median_latency_ms": 3.5912999883294106,
+          "p95_latency_ms": 3.9471000200137496,
           "response_bytes": 2766
         },
         "lexical_rerank": {
-          "median_latency_ms": 20.800500002224,
-          "p95_latency_ms": 21.31430001463741,
+          "median_latency_ms": 8.533599961083382,
+          "p95_latency_ms": 9.636100032366812,
           "response_bytes": 2437
         },
         "shipped_fts": {
-          "median_latency_ms": 6.9018000504001975,
-          "p95_latency_ms": 8.068000024650246,
+          "median_latency_ms": 3.0670000123791397,
+          "p95_latency_ms": 3.9899999974295497,
           "response_bytes": 2437
         }
       },
@@ -1082,20 +1095,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3020",
       "family": "file",
       "group": "opencode-swarm:3021",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 952.2706000134349,
-          "p95_latency_ms": 1301.748400030192,
+          "median_latency_ms": 559.7515000263229,
+          "p95_latency_ms": 598.5765000223182,
           "response_bytes": 2892
         },
         "lexical_rerank": {
-          "median_latency_ms": 1170.406199991703,
-          "p95_latency_ms": 1465.444000030402,
-          "response_bytes": 3713
+          "median_latency_ms": 627.7269999845885,
+          "p95_latency_ms": 657.1067999466322,
+          "response_bytes": 3951
         },
         "shipped_fts": {
-          "median_latency_ms": 634.7517999820411,
-          "p95_latency_ms": 836.1718999803998,
+          "median_latency_ms": 353.16519998013973,
+          "p95_latency_ms": 402.8042000136338,
           "response_bytes": 3916
         }
       },
@@ -1123,7 +1137,7 @@
           "recall_at_k": 1,
           "reciprocal_rank": 1,
           "relevant_ranks_at_k": {
-            "3020": 5,
+            "3020": 3,
             "3021": 1
           },
           "source_accuracy": null,
@@ -1161,20 +1175,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3040",
       "family": "exact",
       "group": "opencode-swarm:3053",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 7.290599984116852,
-          "p95_latency_ms": 9.81130002764985,
+          "median_latency_ms": 3.629300044849515,
+          "p95_latency_ms": 4.999099997803569,
           "response_bytes": 2245
         },
         "lexical_rerank": {
-          "median_latency_ms": 36.3569000037387,
-          "p95_latency_ms": 41.16780002368614,
-          "response_bytes": 2555
+          "median_latency_ms": 11.196699982974678,
+          "p95_latency_ms": 12.277100002393126,
+          "response_bytes": 2595
         },
         "shipped_fts": {
-          "median_latency_ms": 4.821199981961399,
-          "p95_latency_ms": 6.930499977897853,
+          "median_latency_ms": 2.273100020829588,
+          "p95_latency_ms": 4.031200020108372,
           "response_bytes": 2555
         }
       },
@@ -1236,20 +1251,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/issues/3040",
       "family": "causal",
       "group": "opencode-swarm:3053",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 881.9847999839112,
-          "p95_latency_ms": 1158.6432000040077,
+          "median_latency_ms": 495.64860004466027,
+          "p95_latency_ms": 612.0066000148654,
           "response_bytes": 3549
         },
         "lexical_rerank": {
-          "median_latency_ms": 1197.3085000063293,
-          "p95_latency_ms": 1398.1157999951392,
+          "median_latency_ms": 593.6565000447445,
+          "p95_latency_ms": 649.7691000113264,
           "response_bytes": 3971
         },
         "shipped_fts": {
-          "median_latency_ms": 570.8583000232466,
-          "p95_latency_ms": 717.751500022132,
+          "median_latency_ms": 304.0143999969587,
+          "p95_latency_ms": 336.39579999726266,
           "response_bytes": 3549
         }
       },
@@ -1315,20 +1331,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/20#discussion_r4363993995",
       "family": "citation-control",
       "group": "zaxbygraph:20",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 154.26769998157397,
-          "p95_latency_ms": 219.2036000196822,
+          "median_latency_ms": 91.35750000132248,
+          "p95_latency_ms": 106.27330001443624,
           "response_bytes": 3423
         },
         "lexical_rerank": {
-          "median_latency_ms": 340.57490003760904,
-          "p95_latency_ms": 403.30020000692457,
-          "response_bytes": 4248
+          "median_latency_ms": 179.92790002608672,
+          "p95_latency_ms": 190.48829999519512,
+          "response_bytes": 4203
         },
         "shipped_fts": {
-          "median_latency_ms": 56.008199986536056,
-          "p95_latency_ms": 89.03150004334748,
+          "median_latency_ms": 34.87860003951937,
+          "p95_latency_ms": 39.66700000455603,
           "response_bytes": 4218
         }
       },
@@ -1390,20 +1407,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/zaxbygraph/pull/54#discussion_r4459944611",
       "family": "citation-control",
       "group": "zaxbygraph:54",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 67.58080003783107,
-          "p95_latency_ms": 75.03279997035861,
+          "median_latency_ms": 35.47950001666322,
+          "p95_latency_ms": 38.45950000686571,
           "response_bytes": 3111
         },
         "lexical_rerank": {
-          "median_latency_ms": 279.9563000444323,
-          "p95_latency_ms": 310.296899988316,
+          "median_latency_ms": 139.41110001178458,
+          "p95_latency_ms": 148.33500003442168,
           "response_bytes": 3709
         },
         "shipped_fts": {
-          "median_latency_ms": 31.42330003902316,
-          "p95_latency_ms": 45.34140002215281,
+          "median_latency_ms": 17.8396999835968,
+          "p95_latency_ms": 22.18420000281185,
           "response_bytes": 3463
         }
       },
@@ -1465,20 +1483,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/pull/727#issuecomment-4359235713",
       "family": "citation-control",
       "group": "opencode-swarm:727",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 540.7856000238098,
-          "p95_latency_ms": 614.358099992387,
+          "median_latency_ms": 276.06320002814755,
+          "p95_latency_ms": 348.3026000321843,
           "response_bytes": 2701
         },
         "lexical_rerank": {
-          "median_latency_ms": 576.1037000338547,
-          "p95_latency_ms": 686.5268999827094,
-          "response_bytes": 3226
+          "median_latency_ms": 309.9642999586649,
+          "p95_latency_ms": 355.7101000333205,
+          "response_bytes": 3396
         },
         "shipped_fts": {
-          "median_latency_ms": 434.24719996983185,
-          "p95_latency_ms": 487.6739000319503,
+          "median_latency_ms": 251.90989999100566,
+          "p95_latency_ms": 304.6707999892533,
           "response_bytes": 3318
         }
       },
@@ -1501,15 +1520,15 @@
           "candidate_recall": 1,
           "candidate_relevant": 1,
           "candidate_total": 20,
-          "rank": null,
-          "recall_at_k": 0,
-          "reciprocal_rank": 0,
+          "rank": 5,
+          "recall_at_k": 1,
+          "reciprocal_rank": 0.2,
           "relevant_ranks_at_k": {
-            "727": null
+            "727": 5
           },
-          "source_accuracy": null,
-          "source_correct": 0,
-          "source_judged": 0
+          "source_accuracy": 1,
+          "source_correct": 1,
+          "source_judged": 1
         },
         "shipped_fts": {
           "candidate_recall": 1,
@@ -1540,20 +1559,21 @@
       "evidence_url": "https://github.com/ZaxbyHub/opencode-swarm/pull/3021#issuecomment-5936077487",
       "family": "citation-control",
       "group": "opencode-swarm:3021",
+      "manifest_id": null,
       "measurements": {
         "closes_expansion": {
-          "median_latency_ms": 398.8575999974273,
-          "p95_latency_ms": 476.1564999935217,
+          "median_latency_ms": 222.26000000955537,
+          "p95_latency_ms": 480.38199997972697,
           "response_bytes": 2267
         },
         "lexical_rerank": {
-          "median_latency_ms": 417.07289998885244,
-          "p95_latency_ms": 557.2150000371039,
+          "median_latency_ms": 240.99819996627048,
+          "p95_latency_ms": 324.9229000066407,
           "response_bytes": 3312
         },
         "shipped_fts": {
-          "median_latency_ms": 311.88379996456206,
-          "p95_latency_ms": 389.41020000493154,
+          "median_latency_ms": 170.86359998211265,
+          "p95_latency_ms": 188.06209997273982,
           "response_bytes": 3122
         }
       },
@@ -1610,10 +1630,89 @@
       "repo_period": "zaxbyhub/opencode-swarm|late"
     }
   ],
+  "main_evaluation": {
+    "closes_expansion": {
+      "candidate_recall": 0.875,
+      "delta_mrr_ci95": {
+        "case_count": 16,
+        "ci95_high": 0,
+        "ci95_low": -0.07575757575757576,
+        "cluster_count": 7,
+        "mean": -0.04166666666666667
+      },
+      "delta_recall_at_k_ci95": {
+        "case_count": 16,
+        "ci95_high": 0.075,
+        "ci95_low": 0,
+        "cluster_count": 7,
+        "mean": 0.03125
+      },
+      "mrr": 0.5416666666666666,
+      "n": 16,
+      "recall_at_k": 0.71875,
+      "source_accuracy": null
+    },
+    "lexical_rerank": {
+      "candidate_recall": 0.84375,
+      "delta_mrr_ci95": {
+        "case_count": 16,
+        "ci95_high": 0.19285714285714287,
+        "ci95_low": -0.05357142857142857,
+        "cluster_count": 7,
+        "mean": 0.06979166666666667
+      },
+      "delta_recall_at_k_ci95": {
+        "case_count": 16,
+        "ci95_high": 0.21875,
+        "ci95_low": -0.0625,
+        "cluster_count": 7,
+        "mean": 0.0625
+      },
+      "mrr": 0.653125,
+      "n": 16,
+      "recall_at_k": 0.75,
+      "source_accuracy": null
+    },
+    "shipped_fts": {
+      "candidate_recall": 0.84375,
+      "delta_mrr_ci95": {
+        "case_count": 16,
+        "ci95_high": 0,
+        "ci95_low": 0,
+        "cluster_count": 7,
+        "mean": 0
+      },
+      "delta_recall_at_k_ci95": {
+        "case_count": 16,
+        "ci95_high": 0,
+        "ci95_low": 0,
+        "cluster_count": 7,
+        "mean": 0
+      },
+      "mrr": 0.5833333333333334,
+      "n": 16,
+      "recall_at_k": 0.6875,
+      "source_accuracy": null
+    }
+  },
   "methods": {
     "closes_expansion": "one-hop EXTRACTED closes edges from timeline/closing_ref; interleaved after each seed; no text citation assigned to expansion-only rows",
     "lexical_rerank": "same FTS candidate pool; title/body/comment/review token overlap weights 5/2/1; stable FTS-rank ties",
     "shipped_fts": "zaxbygraph.query.search, unmodified shipped ranking"
+  },
+  "no_match_controls": {
+    "closes_expansion": {
+      "correct": 0,
+      "total": 0
+    },
+    "lexical_rerank": {
+      "correct": 0,
+      "total": 0
+    },
+    "shipped_fts": {
+      "correct": 0,
+      "total": 0
+    }
   },
   "repeats": 7,
   "schema": "search-heldout-benchmark-v1",
@@ -1711,20 +1810,20 @@
           "delta_mrr_ci95": {
             "case_count": 4,
             "ci95_high": 0,
-            "ci95_low": -0.825,
+            "ci95_low": -0.675,
             "cluster_count": 4,
-            "mean": -0.325
+            "mean": -0.275
           },
           "delta_recall_at_k_ci95": {
             "case_count": 4,
             "ci95_high": 0,
-            "ci95_low": -0.75,
+            "ci95_low": 0,
             "cluster_count": 4,
-            "mean": -0.25
+            "mean": 0
           },
-          "mrr": 0.55,
+          "mrr": 0.6,
           "n": 4,
-          "recall_at_k": 0.75,
+          "recall_at_k": 1,
           "source_accuracy": 1
         },
         "shipped_fts": {
@@ -2167,22 +2266,22 @@
           "candidate_recall": 0.6666666666666666,
           "delta_mrr_ci95": {
             "case_count": 3,
-            "ci95_high": -0.3333333333333333,
-            "ci95_low": -0.3333333333333333,
+            "ci95_high": -0.26666666666666666,
+            "ci95_low": -0.26666666666666666,
             "cluster_count": 1,
-            "mean": -0.3333333333333333
+            "mean": -0.26666666666666666
           },
           "delta_recall_at_k_ci95": {
             "case_count": 3,
-            "ci95_high": -0.3333333333333333,
-            "ci95_low": -0.3333333333333333,
+            "ci95_high": 0,
+            "ci95_low": 0,
             "cluster_count": 1,
-            "mean": -0.3333333333333333
+            "mean": 0
           },
-          "mrr": 0.3333333333333333,
+          "mrr": 0.39999999999999997,
           "n": 3,
-          "recall_at_k": 0.3333333333333333,
-          "source_accuracy": null
+          "recall_at_k": 0.6666666666666666,
+          "source_accuracy": 1
         },
         "shipped_fts": {
           "candidate_recall": 0.6666666666666666,
@@ -2495,20 +2594,20 @@
           "delta_mrr_ci95": {
             "case_count": 10,
             "ci95_high": 0,
-            "ci95_low": -0.3333333333333333,
+            "ci95_low": -0.2916666666666667,
             "cluster_count": 3,
-            "mean": -0.15833333333333333
+            "mean": -0.13833333333333334
           },
           "delta_recall_at_k_ci95": {
             "case_count": 10,
             "ci95_high": 0,
-            "ci95_low": -0.3333333333333333,
+            "ci95_low": -0.25,
             "cluster_count": 3,
-            "mean": -0.15
+            "mean": -0.05
           },
-          "mrr": 0.575,
+          "mrr": 0.595,
           "n": 10,
-          "recall_at_k": 0.65,
+          "recall_at_k": 0.75,
           "source_accuracy": 1
         },
         "shipped_fts": {
@@ -2627,20 +2726,20 @@
           "delta_mrr_ci95": {
             "case_count": 10,
             "ci95_high": 0.08,
-            "ci95_low": -0.31666666666666665,
+            "ci95_low": -0.27666666666666667,
             "cluster_count": 4,
-            "mean": -0.11833333333333333
+            "mean": -0.09833333333333334
           },
           "delta_recall_at_k_ci95": {
             "case_count": 10,
-            "ci95_high": 0.125,
-            "ci95_low": -0.3181818181818182,
+            "ci95_high": 0.16666666666666666,
+            "ci95_low": -0.16666666666666666,
             "cluster_count": 4,
-            "mean": -0.1
+            "mean": 0
           },
-          "mrr": 0.515,
+          "mrr": 0.5349999999999999,
           "n": 10,
-          "recall_at_k": 0.7,
+          "recall_at_k": 0.8,
           "source_accuracy": 1
         },
         "shipped_fts": {
@@ -2758,22 +2857,22 @@
           "candidate_recall": 0.8,
           "delta_mrr_ci95": {
             "case_count": 5,
-            "ci95_high": -0.29166666666666663,
-            "ci95_low": -0.3333333333333333,
+            "ci95_high": -0.26666666666666666,
+            "ci95_low": -0.29166666666666663,
             "cluster_count": 2,
-            "mean": -0.31666666666666665
+            "mean": -0.27666666666666667
           },
           "delta_recall_at_k_ci95": {
             "case_count": 5,
-            "ci95_high": -0.25,
-            "ci95_low": -0.3333333333333333,
+            "ci95_high": 0,
+            "ci95_low": -0.25,
             "cluster_count": 2,
-            "mean": -0.3
+            "mean": -0.1
           },
-          "mrr": 0.35,
+          "mrr": 0.39,
           "n": 5,
-          "recall_at_k": 0.5,
-          "source_accuracy": null
+          "recall_at_k": 0.7,
+          "source_accuracy": 1
         },
         "shipped_fts": {
           "candidate_recall": 0.8,

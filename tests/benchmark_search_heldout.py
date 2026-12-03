@@ -42,6 +42,10 @@ METHODS = ("shipped_fts", "lexical_rerank", "closes_expansion")
 MAX_CASES = 500
 MAX_CANDIDATES = 200
 MAX_REPEATS = 25
+MAX_TEXT_CHARS = 8192
+MAX_CHILDREN_PER_KIND = 40
+MAX_CLOSURE_EDGES = 200
+_REPO = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 MAX_INPUT_BYTES = 10 * 1024 * 1024
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 
@@ -66,11 +70,12 @@ def _validate_cases(path: Path) -> list[dict[str, Any]]:
                 raise ValueError(f"case {index} requires non-empty string {key}")
         if "group" in case and (not isinstance(case["group"], str) or not case["group"].strip()):
             raise ValueError(f"case {index} group must be a non-empty string")
-        if case["repo"].count("/") != 1:
+        if _REPO.fullmatch(case["repo"]) is None:
             raise ValueError(f"case {index} repo must be owner/repo")
+        case["repo"] = case["repo"].lower()
         relevant = case.get("relevant")
-        if not isinstance(relevant, list) or not relevant:
-            raise ValueError(f"case {index} requires non-empty relevant item numbers")
+        if not isinstance(relevant, list) or bool(relevant) == (case["family"] == "no-match"):
+            raise ValueError(f"case {index} requires positive qrels or an explicit no-match case")
         if any(type(number) is not int or number <= 0 for number in relevant):
             raise ValueError(f"case {index} relevant entries must be positive integers")
         case["relevant"] = sorted(set(relevant))
@@ -95,7 +100,9 @@ def _validate_cases(path: Path) -> list[dict[str, Any]]:
 
 def _database_path(root: Path, repo: str) -> Path:
     owner, name = (part.casefold() for part in repo.split("/", 1))
-    path = root / owner / name / "history.db"
+    path = (root / owner / name / "history.db").resolve()
+    if not path.is_relative_to(root.resolve()):
+        raise ValueError(f"snapshot path escapes cache root for {repo}")
     if not path.is_file():
         raise FileNotFoundError(f"no existing cache for {repo}: {path}")
     return path
@@ -106,6 +113,8 @@ def _open_readonly(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
+    conn.execute("BEGIN")
+    conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
     return conn
 
 
@@ -114,24 +123,23 @@ def _candidate_rows(conn: sqlite3.Connection, repo: str, numbers: list[int]) -> 
         return []
     marks = ",".join("?" for _ in numbers)
     items = conn.execute(
-        f"SELECT repo, number, kind, title, body, state, updated_at, html_url "
+        f"SELECT repo, number, kind, substr(title,1,{MAX_TEXT_CHARS}) AS title, "
+        f"substr(body,1,{MAX_TEXT_CHARS}) AS body, state, updated_at, html_url "
         f"FROM items WHERE repo = ? AND number IN ({marks})",
         [repo, *numbers],
     ).fetchall()
     by_number = {int(row["number"]): dict(row) for row in items}
     if not by_number:
         return []
-    present = sorted(by_number)
-    marks = ",".join("?" for _ in present)
-    for table in ("comments", "reviews"):
-        rows = conn.execute(
-            f"SELECT number, body FROM {table} WHERE repo = ? AND number IN ({marks})",
-            [repo, *present],
-        ).fetchall()
-        for row in rows:
-            by_number[int(row["number"])].setdefault("_child_text", []).append(row["body"] or "")
-    for row in by_number.values():
-        row.setdefault("_child_text", [])
+    for number, item in by_number.items():
+        text = item["_child_text"] = []
+        for table, key in (("comments", "pk"), ("reviews", "id")):
+            rows = conn.execute(
+                f"SELECT substr(body,1,?) FROM {table} WHERE repo = ? AND number = ? "
+                f"ORDER BY {key} LIMIT ?",
+                (MAX_TEXT_CHARS, repo, number, MAX_CHILDREN_PER_KIND),
+            )
+            text.extend(row[0] or "" for row in rows)
     return list(by_number.values())
 
 
@@ -164,8 +172,9 @@ def _closing_neighbors(conn: sqlite3.Connection, repo: str, numbers: list[int]) 
         "SELECT src_id, dst_id FROM edges WHERE repo = ? AND rel = 'closes' "
         "AND confidence = 'EXTRACTED' AND source IN ('timeline', 'closing_ref') "
         "AND src_type = 'item' AND dst_type = 'item' "
-        f"AND (src_id IN ({marks}) OR dst_id IN ({marks}))",
-        [repo, *[str(n) for n in numbers], *[str(n) for n in numbers]],
+        f"AND (src_id IN ({marks}) OR dst_id IN ({marks})) "
+        "ORDER BY src_id, dst_id, source LIMIT ?",
+        [repo, *[str(n) for n in numbers], *[str(n) for n in numbers], MAX_CLOSURE_EDGES],
     ).fetchall()
     wanted = set(numbers)
     neighbors: dict[int, set[int]] = defaultdict(set)
@@ -237,6 +246,8 @@ def _rank_metrics(
 ) -> dict[str, Any]:
     relevant = set(case["relevant"])
     numbers = [int(row["number"]) for row in rows]
+    if not relevant:
+        return {"no_match_correct": not numbers, "returned": len(numbers[:top_k])}
     relevant_ranks = {
         str(number): next((i for i, found in enumerate(numbers[:top_k], 1) if found == number), None)
         for number in sorted(relevant)
@@ -437,6 +448,7 @@ def run(
             }
             record = {
                 "case_id": index,
+                "manifest_id": case.get("id"),
                 "repo": case["repo"],
                 "repo_period": f"{case['repo']}|{case['period']}",
                 "period": case["period"],
@@ -466,13 +478,16 @@ def run(
         "repo_period": defaultdict(list),
         "family": defaultdict(list), "group": defaultdict(list),
     }
-    for record in records:
+    positive_records = [record for record in records if record["relevant"]]
+    negative_records = [record for record in records if not record["relevant"]]
+    for record in positive_records:
         for dimension in groups:
             groups[dimension][record[dimension]].append(record)
     summaries: dict[str, Any] = {}
     baseline = "shipped_fts"
     for method in METHODS:
-        aggregate = _summarize_group(records, method, baseline, bootstrap_samples)
+        aggregate = (_summarize_group(positive_records, method, baseline, bootstrap_samples)
+                     if positive_records else {"n": 0})
         aggregate["median_latency_ms"] = statistics.median(r["measurements"][method]["median_latency_ms"] for r in records)
         aggregate["p95_latency_ms"] = _percentile([r["measurements"][method]["p95_latency_ms"] for r in records], 0.95)
         aggregate["response_bytes_median"] = statistics.median(r["measurements"][method]["response_bytes"] for r in records)
@@ -525,12 +540,17 @@ def run(
         "stratified": stratified,
         "cache_bytes_by_repo": cache_bytes,
         "cases": records,
+        "no_match_controls": {
+            method: {"total": len(negative_records),
+                     "correct": sum(r["methods"][method]["no_match_correct"] for r in negative_records)}
+            for method in METHODS
+        },
         "main_evaluation": {
             method: _summarize_group(
-                [record for record in records if record["family"] != "citation-control"],
+                [record for record in positive_records if record["family"] != "citation-control"],
                 method, "shipped_fts", bootstrap_samples,
             ) for method in METHODS
-        } if any(record["family"] != "citation-control" for record in records) else {},
+        } if any(record["family"] != "citation-control" for record in positive_records) else {},
     }
 
 
@@ -562,7 +582,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 2
-    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
 
