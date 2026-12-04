@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.7.0 hash=42ab73e64d0299a9b6191bd3076c9821de247e8de985c6dc63fddb883e74d4ce -->
+<!-- zaxbygraph skill-version: 0.7.0 hash=fcc4452ecbe05aec5f7096bce61539a11d6207f9416dcc38cce9d4b8d70ad702 -->
 
 # ZaxbyGraph
 
@@ -192,6 +192,7 @@ URL only after confirming that this row contains the evidence you need.
 | Small independent work packets for parallel agents | `bundle` — greedy bundles over the triage pool (partner choice by mean pair affinity, per-pair floor + anchor admission, cohesion stop, hub files exempt from cross-bundle disjointness): members, per-pair `anchors` (strongest-first), file sets, co-changed tests, open-PR collisions, dependency order; pool members no bundle absorbs are explained in `unbundled: [{number, reason}]` |
 | The same answers at a past instant | `triage --as-of T` / `bundle --as-of T` — answer from a temp-table as-of snapshot view (items created at/before T, text at its revision-current state, undated label/assignee/field rows suppressed); the store file is never written |
 | One issue's complete work packet | `brief N` — triage features, budget-truncated body, top comments, implicated files, closest PR analog, linked PRs |
+| Several work packets in one read | `brief N --also M [--also K ...]` (or MCP `brief` with `also: [M, K, ...]`) — up to 10 ordered packets, duplicates preserved, one snapshot, per-packet budget; unavailable when using live data |
 | One issue's compact decision view | `brief N --view decision` or MCP `brief` with `view="decision"` — gates, fixing PRs, files, listing coverage, and explicit omissions. Use the full brief for source text and live review details. |
 | Anything the above don't shape | `sql "SELECT …"` |
 | Feed a graph viewer or join to a code graph | `export-graph` |
@@ -242,7 +243,7 @@ For "what should we fix next, and in what order" over a synced store:
    `claims` evidence instead).
 6. **brief N** — pull the work packet for each member before starting:
    features, truncated body, top comments, implicated files, closest PR
-   analog, linked PRs.
+   analog, linked PRs. Use repeated `--also N` (or MCP `also: [N, ...]`) to fetch up to ten ordered packets in one snapshot; each packet gets its own budget, and a missing item fails the complete batch.
 7. **verify** — after the change, run the tests named in the bundle's
    `cochanged_tests` (paths that historically changed with the bundle's
    files and match the test globs). Before `gh pr create`, running

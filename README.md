@@ -337,7 +337,7 @@ doing, group it, and hand one item's context to an agent.
 ```bash
 zaxbygraph triage [--limit 20] [--cursor T:N] [--top-k K] [--include-gated] [--as-of T] [--config TRIAGE.toml]
 zaxbygraph bundle [--size 2-3] [--count 5] [--pool N,M] [--exclude N,M] [--allow-shared-files] [--max-files N] [--budget-tokens B] [--as-of T] [--config TRIAGE.toml]
-zaxbygraph brief N [--view full|decision] [--budget-tokens 4000] [--live] [--config TRIAGE.toml]
+zaxbygraph brief N [--also N ...] [--view full|decision] [--budget-tokens 4000] [--live] [--config TRIAGE.toml]
 ```
 
 `triage` scores every open issue in two stages. Pre-v7 stores (reads never
@@ -445,6 +445,18 @@ from the same temp-table snapshot view `triage --as-of` uses.
 first, then the tails of `merge_candidates`/`related_not_bundleable`,
 then the `pool` echo and the `unbundled`/`gated` audit tails, with
 `truncated: true` marking any payload that needed it.
+
+`brief N --also M [--also K ...]` returns several work packets in one read.
+The first positional number and repeated `--also` values keep the requested
+order, including duplicates; at most 10 numbers are accepted in total. Each
+packet receives its own `--budget-tokens` allowance, and the batch reports
+`truncated: true` when any packet is truncated. The complete batch is computed
+from one read snapshot and fails as a whole if any requested item is missing.
+Batch mode cannot be combined with `--live`. MCP `brief` accepts the equivalent
+`also: [M, K, ...]` array and returns `data: {"briefs": [...], "truncated":
+false}`; without `also`, the existing single-packet response shape is
+unchanged. The MCP array is capped at nine entries because `number` is the
+first packet.
 
 `brief N` is the work packet: the triage row for N, the body truncated
 under `--budget-tokens` (chars/4, a positive integer — `0`/negative values

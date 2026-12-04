@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- **#111** `brief N --also M` (and MCP `brief` with `also: [M, ...]`)
+  returns up to ten ordered packets, preserving duplicates, from one read
+  snapshot. Each packet has its own budget; batch output reports whether any
+  packet was truncated, fails atomically when an item is missing, and cannot
+  use live GitHub data. Calls without `--also`/`also` keep the single-brief
+  response shape.
 - **#125** Live claim listings can request the complete configured claim window
   with `claims --live --window-only` on repositories whose full comment feed
   exceeds the safety page cap. The windowed feed is bounded to 200 pages and
