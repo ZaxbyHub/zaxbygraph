@@ -1754,6 +1754,8 @@ def _triage_features(
     repo: str,
     cfg: dict,
     claims_explicit: str | None = None,
+    *,
+    _claims_config: dict | None = None,
 ) -> dict:
     """Stage-1 raw features and gates for EVERY open issue: demand
     (reactions/participants/comments/duplicates/mentions), leverage
@@ -2090,8 +2092,9 @@ def _triage_features(
     # map is DERIVED from the canonical claim list in claims.py, and the
     # effective table rides the payload as the separate claims_config echo
     # (the top-level config_source stays the [triage] chain, untouched).
-    claims_cfg = _claims.load_claims_config(
-        *_triage_config_chain(conn, claims_explicit)
+    claims_cfg = (
+        _claims_config if _claims_config is not None
+        else _claims.load_claims_config(*_triage_config_chain(conn, claims_explicit))
     )
     claims_gate: dict[int, dict] = _claims.claims_gate_by_number(
         conn, repo, claims_cfg
@@ -2440,6 +2443,7 @@ def _triage_compute(
     weights: dict | None = None,
     claims_explicit: str | None = None,
     only: int | None = None,
+    _prepared: dict | None = None,
 ) -> dict:
     """The full two-stage triage computation shared by triage/bundle/brief:
     stage-1 features + gates for every open issue, stage-2 (hotspot,
@@ -2462,13 +2466,24 @@ def _triage_compute(
     rank puts it inside top_k, so a brief for an outside-top-K issue
     reports the same ``not_computed (outside top_k)`` row the full
     ranking would. The returned ``rows`` carry just that row."""
-    caps = _Capabilities(conn)
-    ctx = build_context(conn, repo, caps)
-    index, file_support, population = _coupling_index(conn, repo, caps)
-    ctx["coupling_support"] = index
-    ctx["coupling_filesupport"] = file_support
-    ctx["coupling_population"] = population
-    analog_weights = weights or load_weights()
+    if _prepared and "ctx" in _prepared:
+        caps = _prepared["caps"]
+        ctx = _prepared["ctx"]
+    else:
+        caps = _Capabilities(conn)
+        ctx = build_context(conn, repo, caps)
+        index, file_support, population = _coupling_index(conn, repo, caps)
+        ctx["coupling_support"] = index
+        ctx["coupling_filesupport"] = file_support
+        ctx["coupling_population"] = population
+        if _prepared is not None:
+            _prepared.update(caps=caps, ctx=ctx)
+    if _prepared is not None and "analog_weights" in _prepared:
+        analog_weights = _prepared["analog_weights"]
+    else:
+        analog_weights = weights or load_weights()
+        if _prepared is not None:
+            _prepared["analog_weights"] = analog_weights
     asof = _synced_at(conn, repo)
     asof_dt = _parse_instant(asof)
 
@@ -2494,7 +2509,13 @@ def _triage_compute(
     ):
         merged_at[row["number"]] = row["merged_at"]
 
-    base = _triage_features(conn, repo, cfg, claims_explicit=claims_explicit)
+    base = _triage_features(
+        conn, repo, cfg, claims_explicit=claims_explicit,
+        **({"_claims_config": _prepared["claims_config"]}
+           if _prepared is not None and "claims_config" in _prepared else {}),
+    )
+    if _prepared is not None:
+        _prepared["claims_config"] = base["claims_config"]
     features = base["features"]
     items = ctx["items"]
 
@@ -4101,7 +4122,7 @@ def _decision_references(conn, repo, number, exclude_bots):
     )
 
 
-def brief(
+def _brief(
     conn: sqlite3.Connection,
     repo: str,
     number: int,
@@ -4112,6 +4133,8 @@ def brief(
     weights: dict | None = None,
     exclude_bots: bool = False,
     view: str = "full",
+    *,
+    _prepared: dict | None = None,
 ) -> dict:
     """The work packet for one issue (issue #30, 04-root-cause.md section
     4): the triage feature row, the body truncated at paragraph boundaries,
@@ -4162,13 +4185,19 @@ def brief(
         raise ValueError("budget-tokens must be a positive integer")
     if view == "decision" and live:
         raise ValueError("the decision view uses stored evidence; use the full view for live reads")
-    cfg = load_triage_config(*_triage_config_chain(conn, config))
+    if _prepared is not None and "triage_config" in _prepared:
+        cfg = _prepared["triage_config"]
+    else:
+        cfg = load_triage_config(*_triage_config_chain(conn, config))
+        if _prepared is not None:
+            _prepared["triage_config"] = cfg
     # Single-row compute (issue #70 AC1): the packet needs THIS
     # issue's row, not the whole ranking - the hotspot normalisation
     # still runs over the population inside _triage_compute.
     compute = _triage_compute(
         conn, repo, cfg, cfg["top_k"], weights=weights,
         claims_explicit=config, only=number,
+        **({"_prepared": _prepared} if _prepared is not None else {}),
     )
     all_rows = {r["number"]: r for r in compute["rows"]}
     row = all_rows.get(number)
@@ -4415,7 +4444,8 @@ def brief(
         "analog": analog_block,
         "linked_prs": linked,
         "weights": {
-            **{k: v for k, v in cfg.items() if k != "_config_source"},
+            **{k: v.copy() if isinstance(v, (dict, list)) else v
+               for k, v in cfg.items() if k != "_config_source"},
             "affinity": dict(compute["analog_weights"]),
         },
         "config_source": _triage_config_source(cfg),
@@ -4603,3 +4633,69 @@ def brief(
 
     packet["derived"] = True
     return packet
+
+
+def brief(
+    conn: sqlite3.Connection,
+    repo: str,
+    number: int,
+    budget_tokens: int = 4000,
+    config: str | None = None,
+    live: bool = False,
+    gh_path: str = "gh",
+    weights: dict | None = None,
+    exclude_bots: bool = False,
+    view: str = "full",
+) -> dict:
+    """Build the work packet for one open issue."""
+    return _brief(
+        conn, repo, number, budget_tokens, config, live, gh_path, weights,
+        exclude_bots, view,
+    )
+
+
+brief.__doc__ = _brief.__doc__
+
+
+BRIEF_BATCH_MAX = 10
+
+
+def brief_many(
+    conn: sqlite3.Connection,
+    repo: str,
+    numbers: list[int],
+    *,
+    budget_tokens: int = 4000,
+    config: str | None = None,
+    weights: dict | None = None,
+    exclude_bots: bool = False,
+    view: str = "full",
+) -> list[dict]:
+    """Build ordered brief packets using one transaction-scoped context.
+
+    A batch owns its read transaction only if the caller did not already
+    start one. Context and coupling data never escape this invocation.
+    Live enrichment is excluded because it can hold a snapshot over network I/O.
+    """
+    if not isinstance(numbers, (list, tuple)) or not 1 <= len(numbers) <= BRIEF_BATCH_MAX:
+        raise ValueError(f"brief batch must contain 1 to {BRIEF_BATCH_MAX} item numbers")
+    if any(type(n) is not int or n < 1 or n > 2**63 - 1 for n in numbers):
+        raise ValueError("brief batch item numbers must be positive signed 64-bit integers")
+    if budget_tokens is None or budget_tokens <= 0:
+        raise ValueError("budget-tokens must be a positive integer")
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN")
+    try:
+        prepared = {}
+        return [
+            _brief(
+                conn, repo, number, budget_tokens=budget_tokens, config=config,
+                weights=weights, exclude_bots=exclude_bots, view=view,
+                _prepared=prepared,
+            )
+            for number in numbers
+        ]
+    finally:
+        if owned:
+            conn.rollback()

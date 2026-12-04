@@ -1792,7 +1792,8 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
         conn.close()
     emit_result(
         args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line,
-        truncated=getattr(args, "view", None) == "decision" and bool(data.get("truncated")),
+        truncated=(query_fn is _brief_batch_query or getattr(args, "view", None) == "decision")
+        and bool(data.get("truncated")),
     )
     return 0
 
@@ -2204,7 +2205,38 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     )
 
 
+def _brief_batch_query(
+    conn: sqlite3.Connection,
+    numbers: list[int],
+    budget_tokens: int,
+    exclude_bots: bool,
+    config: str | None,
+    view: str,
+    repo: str,
+    db_path: Path | None = None,
+) -> dict:
+    weights = derive.load_weights(*_resolve_weight_config(db_path, config))
+    # The public reader closes its connection after reading envelope metadata.
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+    packets = derive.brief_many(
+        conn, repo, numbers, budget_tokens=budget_tokens, config=config,
+        weights=weights, exclude_bots=exclude_bots, view=view,
+    )
+    return {"briefs": packets, "truncated": any(p.get("truncated") for p in packets)}
+
+
 def cmd_brief(args: argparse.Namespace) -> int:
+    also = getattr(args, "also", None)
+    if also:
+        if getattr(args, "live", False):
+            return emit_failure(args, 2, "--also cannot be combined with --live")
+        if len(also) >= derive.BRIEF_BATCH_MAX:
+            return emit_failure(args, 2, f"brief supports at most {derive.BRIEF_BATCH_MAX} issue numbers")
+        return _run_derived_read(
+            args, _brief_batch_query, [args.number, *also], args.budget_tokens,
+            bool(getattr(args, "no_bots", False)), args.config, getattr(args, "view", "full"),
+        )
     return _run_derived_read(
         args,
         _brief_query,
@@ -3759,7 +3791,7 @@ def _schema_output_shape(args: argparse.Namespace, command: str) -> int:
     land with #70's registry extension)."""
     # Lazy import: mcp_server imports this module at scope, so the CLI only
     # pulls the registry (and its heavier imports) when --output runs.
-    from zaxbygraph.mcp_server import CLI_OUTPUT_SHAPES, _DECISION_BRIEF_DATA
+    from zaxbygraph.mcp_server import CLI_OUTPUT_SHAPES, _brief_envelope_data_schema
 
     entry = CLI_OUTPUT_SHAPES.get(command)
     if entry is None:
@@ -3776,9 +3808,9 @@ def _schema_output_shape(args: argparse.Namespace, command: str) -> int:
         )
     schema = _full_envelope_schema(command)
     if command == "brief":
-        schema["properties"]["data"] = {
-            "anyOf": [schema["properties"]["data"], _DECISION_BRIEF_DATA],
-        }
+        schema["properties"]["data"] = _brief_envelope_data_schema(
+            schema["properties"]["data"]
+        )
     emit_result(
         args,
         {
@@ -4291,6 +4323,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--view", choices=("full", "decision"), default="full",
         help="Return the full work packet or a compact decision view",
+    )
+    sp.add_argument(
+        "--also", type=_positional_number, action="append", metavar="N",
+        help=f"Add an issue to the offline batch (up to {derive.BRIEF_BATCH_MAX} total)",
     )
     sp.set_defaults(func=cmd_brief)
 

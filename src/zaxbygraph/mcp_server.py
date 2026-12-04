@@ -50,6 +50,7 @@ from pathlib import Path
 from zaxbygraph import __version__
 from zaxbygraph import changes
 from zaxbygraph.cli import (
+    _brief_batch_query,
     _brief_query,
     _bundle_query,
     _claims_query,
@@ -64,7 +65,7 @@ from zaxbygraph.cli import (
     corpus_state,
 )
 from zaxbygraph.db import connect, connect_readonly_query, init_schema, open_existing
-from zaxbygraph.derive import ConfigError as DeriveConfigError
+from zaxbygraph.derive import BRIEF_BATCH_MAX, ConfigError as DeriveConfigError
 from zaxbygraph.claims import ConfigError as ClaimsConfigError
 from zaxbygraph.github import GhApiSource as GhRestSource
 from zaxbygraph.graphql import GraphQLSource as GhApiSource
@@ -1723,6 +1724,12 @@ def _tool_brief(arguments: dict, ctx) -> dict:
     number = _item_number(arguments, "brief")
     budget_tokens = _int_arg(arguments, "budget_tokens", 4000)
     live = _bool_arg(arguments, "live")
+    extra = arguments.get("also", [])
+    if not isinstance(extra, list) or len(extra) >= BRIEF_BATCH_MAX:
+        raise ToolError("bad_request", f"also must be an array of at most {BRIEF_BATCH_MAX - 1} issue numbers")
+    also = [_item_number({"number": value}, "brief") for value in extra]
+    if live and also:
+        raise ToolError("bad_request", "also cannot be combined with live=true")
     exclude_bots = _bool_arg(arguments, "exclude_bots")
     view = arguments.get("view", "full")
     if view not in ("full", "decision"):
@@ -1730,13 +1737,19 @@ def _tool_brief(arguments: dict, ctx) -> dict:
     slug, db_path = _resolve_target(arguments, ctx)
     conn = _open_corpus(slug, db_path)
     try:
-        data = _translated_derive(
-            _brief_query, conn, slug, db_path, number, budget_tokens, live,
-            exclude_bots, None, view,
-        )
+        if also:
+            data = _translated_derive(
+                _brief_batch_query, conn, slug, db_path, [number, *also],
+                budget_tokens, exclude_bots, None, view,
+            )
+        else:
+            data = _translated_derive(
+                _brief_query, conn, slug, db_path, number, budget_tokens, live,
+                exclude_bots, None, view,
+            )
         return _read_envelope(
             conn, slug, db_path, data,
-            view == "decision" and bool(data.get("truncated")), ctx,
+            (bool(also) or view == "decision") and bool(data.get("truncated")), ctx,
         )
     finally:
         conn.close()
@@ -3112,6 +3125,36 @@ _DECISION_BRIEF_DATA = _props(
 )
 
 
+def _brief_envelope_data_schema(data: dict) -> dict:
+    """Data schema accepted by both CLI and MCP brief envelopes.
+
+    A brief result may be one full packet, one decision packet, or an
+    ordered batch. Keep the batch arm shared so the public schemas cannot
+    drift; every array row is explicitly an object for schema consumers.
+    """
+    batch_packet = {
+        "type": "object",
+        "anyOf": [dict(data, type="object"), _DECISION_BRIEF_DATA],
+    }
+    batch = {
+        "type": "object",
+        "properties": {
+            "briefs": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": BRIEF_BATCH_MAX,
+                "items": batch_packet,
+            },
+            "truncated": {"type": "boolean"},
+        },
+        "required": ["briefs", "truncated"],
+    }
+    return {
+        "properties": {"body": data["properties"]["body"]},
+        "anyOf": [data, _DECISION_BRIEF_DATA, batch],
+    }
+
+
 def _output_schema_for(tool_name: str) -> dict:
     """The tool's outputSchema, derived from the shape registry (issue #72
     C17): the shared envelope object plus the tool's own data member.
@@ -3128,10 +3171,7 @@ def _output_schema_for(tool_name: str) -> dict:
     elif isinstance(declared, list) and "null" not in declared:
         data["type"] = [*declared, "null"]
     if tool_name == "brief":
-        data = {
-            "properties": {"body": data["properties"]["body"]},
-            "anyOf": [data, _DECISION_BRIEF_DATA],
-        }
+        data = _brief_envelope_data_schema(data)
     return {
         "type": "object",
         "properties": {
@@ -3391,6 +3431,12 @@ _TOOLS: list[dict] = [
         "inputSchema": _schema(
             {
                 "number": {"type": "integer"},
+                "also": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "maxItems": BRIEF_BATCH_MAX - 1,
+                    "description": "Additional issue numbers for an offline batch; incompatible with live=true",
+                },
                 "budget_tokens": {"type": "integer", "minimum": 1},
                 "view": {"type": "string", "enum": ["full", "decision"], "default": "full"},
                 "live": {"type": "boolean", "description": "Query live CI/review state via gh"},

@@ -149,7 +149,24 @@ class _SweepCase(unittest.TestCase):
         structural_schema = schema
         if command == "brief":
             variants = schema["properties"]["data"]["anyOf"]
-            self.assertEqual(len(variants), 2)
+            self.assertEqual(
+                len(variants), 3,
+                f"{tag}: brief schema must declare full, decision and batch arms",
+            )
+            batch = next(
+                arm for arm in variants
+                if "briefs" in arm.get("properties", {})
+            )
+            batch_props = batch["properties"]
+            briefs = batch_props["briefs"]
+            self.assertEqual(batch.get("type"), "object")
+            self.assertEqual(batch.get("required"), ["briefs", "truncated"])
+            self.assertEqual(briefs.get("type"), "array")
+            self.assertEqual(briefs.get("minItems"), 2)
+            self.assertEqual(briefs.get("maxItems"), 10)
+            self.assertEqual(briefs.get("items", {}).get("type"), "object")
+            self.assertEqual(len(briefs["items"].get("anyOf", [])), 2)
+            self.assertEqual(batch_props["truncated"].get("type"), "boolean")
             structural_schema = {
                 **schema, "properties": {**schema["properties"], "data": variants[0]},
             }
@@ -306,6 +323,31 @@ class TestAc10SuccessSchemaSweep(_SweepCase):
             f" equal the same always-present set; got {sorted(data_required)}"
             f" vs real {sorted(real.keys())}",
         )
+        batch_arm = next(
+            arm for arm in schema["properties"]["data"]["anyOf"]
+            if "briefs" in arm.get("properties", {})
+        )
+        packet_schema = batch_arm["properties"]["briefs"]["items"]
+        self.assertEqual(
+            sorted(packet_schema["anyOf"][0]["required"]), sorted(real.keys()),
+            "OC-AC10: batch full-packet items must require the real packet keys",
+        )
+        self.assertEqual(
+            packet_schema["anyOf"][1]["properties"]["view"].get("const"),
+            "decision",
+            "OC-AC10: batch decision-packet items must identify decision view",
+        )
+        code, batch_out, batch_err = run_cli(["brief", "1", "--also", "1", *self.base])
+        self.assertEqual(code, 0, f"OC-AC10: real brief batch must succeed: {batch_err[:160]}")
+        batch_env = parse_envelope(self, batch_out, "OC-AC10")
+        batch_errors = []
+        validate(schema, batch_env, "brief batch", batch_errors)
+        self.assertFalse(
+            batch_errors,
+            "OC-AC10: real brief batch must validate against emitted schema: "
+            + "; ".join(batch_errors[:12]),
+        )
+
         # `schema --output item` reports data_kind "object" for the
         # single-number answer (data_kind_multi is NOT part of the
         # contract; the plan dropped that key).
