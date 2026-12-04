@@ -453,10 +453,10 @@ packet receives its own `--budget-tokens` allowance, and the batch reports
 `truncated: true` when any packet is truncated. The complete batch is computed
 from one read snapshot and fails as a whole if any requested item is missing.
 Batch mode cannot be combined with `--live`. MCP `brief` accepts the equivalent
-`also: [M, K, ...]` array and returns `data: {"briefs": [...], "truncated":
-false}`; without `also`, the existing single-packet response shape is
-unchanged. The MCP array is capped at nine entries because `number` is the
-first packet.
+`also: [M, K, ...]` array. Its `data` contains the `briefs` array and a
+boolean `truncated` field that is true if any packet was truncated. Calls
+without `also` return a single packet. The MCP array is capped at nine
+entries because `number` is the first packet.
 
 `brief N` is the work packet: the triage row for N, the body truncated
 under `--budget-tokens` (chars/4, a positive integer — `0`/negative values

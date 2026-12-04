@@ -9,6 +9,7 @@ from pathlib import Path
 from fixtures import REPO
 from test_mcp import McpSession, pin_env_for, tool_envelope
 import test_triage_bundle
+from zaxbygraph import mcp_server
 from zaxbygraph.cli import main
 from zaxbygraph.db import connect, init_schema
 
@@ -140,6 +141,35 @@ class BriefBatchSurfaceTests(unittest.TestCase):
         self.assertTrue(result.get("isError"))
         self.assertFalse(env["ok"])
         self.assertIsNone(env["data"])
+
+    def test_cli_and_mcp_brief_schemas_declare_batch_packets(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main(["schema", "--output", "brief", "--repo", REPO,
+                        "--db", str(self.db), "--format", "json"])
+        self.assertEqual(code, 0, stderr.getvalue())
+        envelope = json.loads(stdout.getvalue())
+        data_schema = envelope["data"]["schema"]["properties"]["data"]
+        cli_batch = next(
+            arm for arm in data_schema["anyOf"]
+            if "briefs" in arm.get("properties", {})
+        )
+        cli_items = cli_batch["properties"]["briefs"]["items"]
+        self.assertEqual(cli_items["type"], "object")
+        self.assertEqual(cli_batch["properties"]["briefs"]["maxItems"], 10)
+
+        mcp_schema = mcp_server._output_schema_for("brief")["properties"]["data"]
+        mcp_batch = next(
+            arm for arm in mcp_schema["anyOf"]
+            if "briefs" in arm.get("properties", {})
+        )
+        self.assertEqual(
+            mcp_batch["properties"]["briefs"]["items"]["type"], "object"
+        )
+        self.assertEqual(mcp_batch["properties"]["briefs"]["maxItems"], 10)
 
 
 if __name__ == "__main__":

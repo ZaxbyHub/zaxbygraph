@@ -3125,6 +3125,36 @@ _DECISION_BRIEF_DATA = _props(
 )
 
 
+def _brief_envelope_data_schema(data: dict) -> dict:
+    """Data schema accepted by both CLI and MCP brief envelopes.
+
+    A brief result may be one full packet, one decision packet, or an
+    ordered batch. Keep the batch arm shared so the public schemas cannot
+    drift; every array row is explicitly an object for schema consumers.
+    """
+    batch_packet = {
+        "type": "object",
+        "anyOf": [dict(data, type="object"), _DECISION_BRIEF_DATA],
+    }
+    batch = {
+        "type": "object",
+        "properties": {
+            "briefs": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": BRIEF_BATCH_MAX,
+                "items": batch_packet,
+            },
+            "truncated": {"type": "boolean"},
+        },
+        "required": ["briefs", "truncated"],
+    }
+    return {
+        "properties": {"body": data["properties"]["body"]},
+        "anyOf": [data, _DECISION_BRIEF_DATA, batch],
+    }
+
+
 def _output_schema_for(tool_name: str) -> dict:
     """The tool's outputSchema, derived from the shape registry (issue #72
     C17): the shared envelope object plus the tool's own data member.
@@ -3141,26 +3171,7 @@ def _output_schema_for(tool_name: str) -> dict:
     elif isinstance(declared, list) and "null" not in declared:
         data["type"] = [*declared, "null"]
     if tool_name == "brief":
-        data = {
-            "properties": {"body": data["properties"]["body"]},
-            "anyOf": [
-                data,
-                _DECISION_BRIEF_DATA,
-                {
-                    "type": "object",
-                    "properties": {
-                        "briefs": {
-                            "type": "array",
-                            "minItems": 2,
-                            "maxItems": BRIEF_BATCH_MAX,
-                            "items": {"anyOf": [dict(data, type="object"), _DECISION_BRIEF_DATA]},
-                        },
-                        "truncated": {"type": "boolean"},
-                    },
-                    "required": ["briefs", "truncated"],
-                },
-            ],
-        }
+        data = _brief_envelope_data_schema(data)
     return {
         "type": "object",
         "properties": {

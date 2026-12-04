@@ -4444,7 +4444,7 @@ def _brief(
         "analog": analog_block,
         "linked_prs": linked,
         "weights": {
-            **{k: dict(v) if isinstance(v, dict) else v
+            **{k: v.copy() if isinstance(v, (dict, list)) else v
                for k, v in cfg.items() if k != "_config_source"},
             "affinity": dict(compute["analog_weights"]),
         },

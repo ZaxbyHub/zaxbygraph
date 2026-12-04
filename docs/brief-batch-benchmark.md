@@ -1,6 +1,6 @@
 # Snapshot-scoped brief reuse
 
-An opt-in offline batch requests two to ten briefs for one repository and one set of options. It builds the context used by triage and similarity and the coupling index once, then assembles each packet in the same SQLite read transaction. It preserves order and duplicates. Prepared data expires when the request finishes, so the next batch reads the new committed snapshot.
+An opt-in offline batch requests two to ten briefs for one repository and one set of options. It builds the context used by triage and similarity and the coupling index once, then assembles each packet in the same SQLite read transaction. It preserves order and duplicates. Prepared data expires when the request finishes. Each CLI or MCP request opens a new snapshot. Library callers that supply an open transaction keep its snapshot and must start a new read transaction to observe newer commits.
 
 ## Reproduce
 

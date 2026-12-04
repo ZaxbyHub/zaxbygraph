@@ -38,7 +38,8 @@ class FilterAnnotationGuardrailTests(unittest.TestCase):
         "build_context",      # hub-share denominator + vocabulary
         "_bundle",            # greedy selection + pool classification
         "_bundle_payload",    # per-bundle echo
-        "brief",              # work packet (bot-excluded comment ranking)
+        "brief",              # public work packet entry point
+        "_brief",             # work packet implementation and aggregates
     })
 
     #: Substring markers naming the defect class's semantic filters. An
@@ -175,6 +176,11 @@ class FilterAnnotationGuardrailTests(unittest.TestCase):
             f"expected at least {self.MIN_KNOWN_AGGREGATES} guarded"
             f" aggregates (a parser regression must not pass vacuously);"
             f" found {found}",
+        )
+        self.assertIn(
+            "_brief",
+            {func for func, _, _ in found},
+            "the work-packet implementation must remain covered by the aggregate scan",
         )
         unfiltered = []
         markers_seen = set()

@@ -3791,7 +3791,7 @@ def _schema_output_shape(args: argparse.Namespace, command: str) -> int:
     land with #70's registry extension)."""
     # Lazy import: mcp_server imports this module at scope, so the CLI only
     # pulls the registry (and its heavier imports) when --output runs.
-    from zaxbygraph.mcp_server import CLI_OUTPUT_SHAPES, _DECISION_BRIEF_DATA
+    from zaxbygraph.mcp_server import CLI_OUTPUT_SHAPES, _brief_envelope_data_schema
 
     entry = CLI_OUTPUT_SHAPES.get(command)
     if entry is None:
@@ -3808,9 +3808,9 @@ def _schema_output_shape(args: argparse.Namespace, command: str) -> int:
         )
     schema = _full_envelope_schema(command)
     if command == "brief":
-        schema["properties"]["data"] = {
-            "anyOf": [schema["properties"]["data"], _DECISION_BRIEF_DATA],
-        }
+        schema["properties"]["data"] = _brief_envelope_data_schema(
+            schema["properties"]["data"]
+        )
     emit_result(
         args,
         {

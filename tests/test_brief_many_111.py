@@ -1,5 +1,6 @@
 """Snapshot-scoped brief reuse regression coverage for issue #111."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,9 @@ class BriefManySnapshotTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        original_cwd = os.getcwd()
+        os.chdir(self.temp.name)
+        self.addCleanup(os.chdir, original_cwd)
         self.path = Path(self.temp.name) / "batch.db"
         self.conn = connect(self.path)
         self.addCleanup(self.conn.close)
@@ -106,6 +110,12 @@ class BriefManySnapshotTests(unittest.TestCase):
         self.assertIsNot(first["weights"]["labels"], second["weights"]["labels"])
         first["weights"]["labels"]["changed"] = 1.0
         self.assertNotIn("changed", second["weights"]["labels"])
+        for key in ("test_globs", "tracking_labels"):
+            with self.subTest(key=key):
+                self.assertIsNot(first["weights"][key], second["weights"][key])
+                before = list(second["weights"][key])
+                first["weights"][key].append("changed")
+                self.assertEqual(second["weights"][key], before)
 
     def test_empty_and_oversize_requests_are_rejected(self):
         for numbers in ([], list(range(1, 12))):

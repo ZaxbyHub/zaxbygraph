@@ -29,7 +29,9 @@ def percentile(values, p):
 
 @contextmanager
 def readonly_snapshot(path):
-    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    from zaxbygraph.db import _readonly_uri
+
+    uri = _readonly_uri(Path(path))
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     try:
