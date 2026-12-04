@@ -350,7 +350,7 @@ def main():
     parser.add_argument("--view", choices=("full", "decision"), default="full")
     parser.add_argument("--holdout", type=int, required=True, help="open issue excluded from packet-cache build")
     parser.add_argument("--repeat", type=int, choices=range(3, 21), default=3)
-    parser.add_argument("--snapshot-sha256", required=True)
+    parser.add_argument("--snapshot-sha256", type=str.lower, required=True)
     parser.add_argument("--worker", choices=("stock", "cached", "context_build", "context_cached"))
     parser.add_argument("--result", type=Path)
     parser.add_argument("numbers", type=int, nargs="+")

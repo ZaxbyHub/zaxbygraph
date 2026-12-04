@@ -58,7 +58,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--snapshot-sha256", required=True)
+    parser.add_argument("--snapshot-sha256", type=str.lower, required=True)
     parser.add_argument("--repeat", type=int, choices=range(3, 101), default=5)
     parser.add_argument("--full-similar", action="store_true",
                         help="also benchmark the actual similar entry point")

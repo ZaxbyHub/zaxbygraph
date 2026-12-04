@@ -159,11 +159,11 @@ def run_mcp(handler_name: str, arguments: dict, ctx) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--small-db", type=Path, required=True)
-    parser.add_argument("--small-sha256", required=True)
+    parser.add_argument("--small-sha256", type=str.lower, required=True)
     parser.add_argument("--small-repo", required=True)
     parser.add_argument("--small-numbers", required=True, help="comma-separated available item numbers")
     parser.add_argument("--large-db", type=Path, required=True)
-    parser.add_argument("--large-sha256", required=True)
+    parser.add_argument("--large-sha256", type=str.lower, required=True)
     parser.add_argument("--large-repo", required=True)
     parser.add_argument("--large-numbers", required=True, help="comma-separated available item numbers")
     parser.add_argument("--repeat", type=int, choices=range(3, 6), default=3)
