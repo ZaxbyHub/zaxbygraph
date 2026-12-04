@@ -28,6 +28,16 @@
   columns as `no_such_table` and `no_such_column` instead of `runtime`; clients
   matching `runtime` for those errors should also handle the new codes.
 
+## [0.8.0] - 2026-12-01
+
+Resolve stored repo-qualified foreign references on schema v13 (no schema change;
+22-tool MCP registry digest `eaea70c3f7908cb56ae4b527fdf5f41b26bb10fd2c5d902b2701a46e245c787b`).
+
+- **#113** Add read-only `resolve-ref` / `resolve_ref` one-hop resolution and
+  bounded listing of foreign cross-references, with destination cache state,
+  provenance, and per-store freshness. Missing caches remain typed; no network
+  calls or refreshes are triggered.
+
 ## [0.7.0] - 2026-11-30
 
 Cursor-based evidence change feeds and schema v13. The feed versions material

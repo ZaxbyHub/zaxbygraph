@@ -91,6 +91,8 @@ def _guardrail_commands() -> list[list[str]]:
         ["search", "needle"],
         ["item", "1"],
         ["related", "1"],
+        # issue #113 typed success for an uncached, repo-qualified endpoint.
+        ["resolve-ref", "owner/unavailable#5"],
         ["churn"],
         ["open"],
         ["path", "1", "2"],

@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.7.0 hash=fcc4452ecbe05aec5f7096bce61539a11d6207f9416dcc38cce9d4b8d70ad702 -->
+<!-- zaxbygraph skill-version: 0.8.0 hash=091097ccc490a9758e068e9116e43ce06895412f605666447283d6fd6e89e487 -->
 
 # ZaxbyGraph
 
@@ -106,8 +106,8 @@ registers it.
 
 - Tools (sorted): `brief`, `bundle`, `changes`, `churn`, `claim`, `claims`, `file_history`,
   `get_item`, `graph_status`, `open_items`, `path`, `pr_guard`, `pr_overlap`,
-  `related`, `release`, `search`, `similar_items`, `sql`, `sync`, `triage`,
-  `what_closed` (21 tools). Every tool declares an `outputSchema`
+  `related`, `release`, `resolve_ref`, `search`, `similar_items`, `sql`, `sync`,
+  `triage`, `what_closed` (22 tools). Every tool declares an `outputSchema`
   and `annotations` — `readOnlyHint` true everywhere except the writing tools
   (`sync` mutates the store; `claim` and `release` write GitHub comments
   through gh, never the store) — and every COMPLETE result also
@@ -143,7 +143,9 @@ registers it.
   resolve through the server pin or the server cwd's git origin, else answer
   a structured error naming `repo`.)
 - Stale reads (default threshold 15 minutes) answer immediately and start one
-  background sync; `freshness.refreshing: true` tells you new data is landing.
+  background sync (except `resolve_ref`, which never starts one even when its
+  source is stale: run `sync` explicitly to refresh it);
+  `freshness.refreshing: true` tells you new data is landing.
   While it is true, `freshness.complete: false` is expected for that ordinary
   refresh in progress, not a stopped-early signal; use `graph_status` for sync
   progress instead of starting another sync. When a background refresh FAILS, the
@@ -181,6 +183,7 @@ URL only after confirming that this row contains the evidence you need.
 | Everything about one issue/PR | `item N` |
 | What did this issue/PR (or its comments/reviews) say at time T / what changed | `item N --history` / `item N --as-of "T"` (schema v8 stores revision pre-images; windows use aware GitHub timestamps, retaining a payload end at or after `valid_from`; a lagging payload falls back to the ingest observation time when at or after the start, otherwise collapses to `valid_from`; malformed or naive payload bounds skip the revision; `--as-of` output omits `edges`/`index_stale`, and pre-v8 stores return no recorded history — check `history_note`) |
 | What connects to this issue/PR | `related N [--depth 1]` |
+| Resolve a repo-qualified foreign reference, or list the foreign refs on an item | `resolve-ref [host/]OWNER/REPO#N [--limit K]` / `resolve-ref --number N --list [--limit K]` (both modes cap at 200 and disclose truncation; no cursor) |
 | Which files change most / are riskiest | `churn [--limit 30]` |
 | What's currently open | `open` |
 | Whether two items or files are connected at all | `path A B` |
@@ -479,6 +482,7 @@ always-present keys are.
 | pr-guard | claims_config, collisions, config_source, outcome |
 | related | edges, index_stale, nodes, number, repo |
 | release | claims_config, config_source, outcome |
+| resolve-ref | found, freshness, host, item, mode, number, refs, repo, store, store_error, total_distinct, truncated |
 | search | broadened_matches, corpus_items, index_stale, items, matched_mode, offset, strict_matches, total_matches |
 | similar | candidates, capabilities, derived, ls_files_applied, ls_files_head, repo, resolved_path_count, target, weights |
 | sql | columns, rows |

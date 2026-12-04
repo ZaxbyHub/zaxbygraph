@@ -243,6 +243,17 @@ keeps two-rows-are-two-facts.
 `src_id` and `dst_id` are `TEXT` even for item numbers, so compare with
 `dst_id = '10'` or `CAST(dst_id AS INTEGER) = 10` — not `dst_id = 10`.
 
+Foreign timeline endpoints remain repo-qualified `owner/repo#N` identifiers;
+they are not localized to same-numbered items in the source repo. The
+`resolve-ref` CLI / `resolve_ref` MCP resolver parses that identity, consults
+only its canonical host/owner/repo store (and a guarded checkout-local legacy
+store), and reports destination cache state and per-store freshness. It is a
+read-only, no-network, one-hop lookup; `--list` enumerates bounded foreign
+references without resolving them. Both modes cap provenance/reference rows at
+200 (default 50) and disclose `truncated` plus the real `total_distinct`; the
+cap is the pagination boundary (no offset/cursor). Destination state is a
+bounded column projection, not the full item row.
+
 ### Relationships
 
 | `rel` | From → To | Meaning |

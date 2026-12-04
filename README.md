@@ -881,7 +881,30 @@ zaxbygraph related N [--depth 1]
 Returns `{number, repo, nodes, edges}`. `nodes` are the items reachable within
 `--depth` hops; `edges` carry `src_type`/`src_id`/`rel`/`dst_type`/`dst_id`
 plus `confidence`, `evidence`, and `source` (the provenance stream). Raising
-`--depth` grows results quickly.
+`--depth` grows results quickly. A foreign `owner/repo#N` endpoint remains a
+placeholder in this single-store view; use `resolve-ref` to inspect the
+canonical destination cache without traversing beyond one hop.
+
+### `resolve-ref` — foreign cross-references (issue #113)
+
+```bash
+zaxbygraph resolve-ref [host/]OWNER/REPO#N [--limit K]
+zaxbygraph resolve-ref --number N --list [--limit K]
+```
+
+Resolve mode returns destination item state (if cached), the source edge
+provenance, and source/destination freshness observations. A missing cache is a
+typed `store: "no_store"` result; a cached store without the requested number
+returns `found: false`. Both modes apply `--limit` (default 50, hard cap 200) to
+provenance/reference rows and report the real `total_distinct` plus `truncated`;
+list mode returns distinct repo-qualified references naming the local item,
+ordered deterministically. The cap is the pagination boundary: there is no
+offset/cursor, so rows beyond the cap are disclosed but not addressable in one
+call. Resolve mode can inspect a reference the source store never reported; that
+is visible as an empty `refs` list. It is one hop, read-only, and never refreshes
+or contacts GitHub. Foreign identity is the canonical `owner/repo#N`; host and
+case variants resolve to the same canonical store key only when their parsed
+host identity matches.
 
 ### `churn` — files ranked by PR touches
 
@@ -1088,9 +1111,9 @@ envelope inside the tool result text, structured errors included.
 zaxbygraph mcp [--stale-seconds N]
 ```
 
-- **Tools** (21, sorted): `brief`, `bundle`, `changes`, `churn`, `claim`, `claims`,
+- **Tools** (22, sorted): `brief`, `bundle`, `changes`, `churn`, `claim`, `claims`,
   `file_history`, `get_item`, `graph_status`, `open_items`, `path`,
-  `pr_guard`, `pr_overlap`, `related`, `release`, `search`,
+  `pr_guard`, `pr_overlap`, `related`, `release`, `resolve_ref`, `search`,
   `similar_items`, `sql`, `sync`, `triage`, `what_closed`.
   Every tool declares a permissive `outputSchema` and `annotations`
   (`readOnlyHint: true` everywhere except the writing tools — `sync`

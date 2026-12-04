@@ -380,6 +380,7 @@ SUCCESS_CALLS: dict[str, tuple[list[str], bool, str]] = {
     "search": (["needle"], False, "fts hit"),
     "item": (["1"], False, "single-number item object"),
     "related": (["3"], False, "1-hop neighborhood"),
+    "resolve-ref": (["owner/remote#5"], False, "typed missing foreign destination"),
     "path": (["3", "2"], False, "connected pair"),
     "overlap": (["3", "4"], False, "shared-file PRs"),
     "file-history": (["src/store.py"], False, "stored path"),
@@ -413,6 +414,7 @@ ITEM_MULTI_TAIL = ["1", "99999"]
 FAILURE_CALLS: dict[str, list[tuple[list[str], bool, str, str]]] = {
     "item": [(["99999"], False, "ghost number -> not_found", "null")],
     "related": [(["99999"], False, "ghost number -> not_found", "null")],
+    "resolve-ref": [(["bad-ref"], False, "malformed reference -> bad_request", "null")],
     "path": [(["99999", "1"], False, "ghost number -> not_found", "null")],
     "overlap": [(["99999", "3"], False, "ghost number -> not_found", "null")],
     "what-closed": [(["99999"], False, "ghost number -> not_found", "null")],
@@ -468,6 +470,7 @@ REAL_MINUS_DECLARED_ALLOWLIST: dict[str, frozenset] = {
     "path": frozenset(),
     "pr-guard": frozenset({"named", "open_prs_checked"}),
     "related": frozenset(),
+    "resolve-ref": frozenset(),
     "release": frozenset({"released"}),
     "search": frozenset(),
     "similar": frozenset(),
