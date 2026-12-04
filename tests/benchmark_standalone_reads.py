@@ -19,6 +19,8 @@ from threading import Event, Thread
 import time
 from types import SimpleNamespace
 
+from benchmark_brief_disk_cache import file_sha256
+
 _MAX_CAPTURE_BYTES = 2 * 1024 * 1024
 _DEFAULT_TIMEOUT_S = 20
 
@@ -157,9 +159,11 @@ def run_mcp(handler_name: str, arguments: dict, ctx) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--small-db", type=Path, required=True)
+    parser.add_argument("--small-sha256", required=True)
     parser.add_argument("--small-repo", required=True)
     parser.add_argument("--small-numbers", required=True, help="comma-separated available item numbers")
     parser.add_argument("--large-db", type=Path, required=True)
+    parser.add_argument("--large-sha256", required=True)
     parser.add_argument("--large-repo", required=True)
     parser.add_argument("--large-numbers", required=True, help="comma-separated available item numbers")
     parser.add_argument("--repeat", type=int, choices=range(3, 6), default=3)
@@ -168,9 +172,9 @@ def main() -> None:
 
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root / "src"))
-    for path in (args.small_db, args.large_db):
-        if not path.is_file():
-            parser.error(f"database does not exist: {path}")
+    args.small_db = args.small_db.resolve()
+    args.large_db = args.large_db.resolve()
+    fixture_digests = {"small": args.small_sha256, "large": args.large_sha256}
     cases = []
     snapshots = {}
     for label, db, repo, raw_numbers in (
@@ -184,7 +188,12 @@ def main() -> None:
         if not numbers or any(n < 1 for n in numbers):
             parser.error(f"{label}-numbers must contain positive item numbers")
         definitions, common = make_cases(repo, db, numbers)
-        snapshots[label] = readonly_inventory(db, repo, numbers)
+        if not db.is_file() or file_sha256(db) != fixture_digests[label]:
+            parser.error(f"{label} snapshot missing or SHA-256 mismatch")
+        snapshots[label] = {
+            **readonly_inventory(db, repo, numbers),
+            "snapshot_sha256": fixture_digests[label],
+        }
         cases.append((label, db, repo, definitions, common))
 
     startup_ms = []
@@ -199,7 +208,7 @@ def main() -> None:
     freshness_noop = {}
     for label, db, repo, definitions, common in cases:
         ctx = SimpleNamespace(
-            default_repo=repo, default_db=str(db.resolve()), root=str(root),
+            default_repo=repo, default_db=str(db.resolve()), root=root,
             modern=True, roots_declared=False, stale_after_s=2**63 - 1,
             sync_runner=lambda *_a, **_k: (_ for _ in ()).throw(
                 AssertionError("fresh-threshold read must not start a sync")
@@ -273,6 +282,9 @@ def main() -> None:
         "output_bytes": output_sizes,
         "arms": arms,
     }
+    for label, db in (("small", args.small_db), ("large", args.large_db)):
+        if file_sha256(db) != fixture_digests[label]:
+            parser.error(f"{label} snapshot SHA-256 changed during benchmark")
     print(json.dumps(report, indent=2, sort_keys=True))
 
 

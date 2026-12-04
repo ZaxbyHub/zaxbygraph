@@ -1,8 +1,8 @@
 """Benchmark exact lexical overlap against precomputed item term masses.
 
 Runs offline against one read-only SQLite snapshot. This measures the lexical
-arithmetic only, not full similar or brief latency. Separate candidate build
-costs are included so the break-even point remains visible.
+arithmetic with an optional full similar comparison. Lexical trials use a
+primed IDF memo. Priming and candidate mass construction are reported separately.
 """
 import argparse
 import inspect
@@ -17,6 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from zaxbygraph import derive
 from benchmark_snapshot_reuse import readonly_snapshot
+from benchmark_brief_disk_cache import file_sha256
 
 
 def elapsed(fn):
@@ -57,12 +58,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--repo", required=True)
+    parser.add_argument("--snapshot-sha256", required=True)
     parser.add_argument("--repeat", type=int, choices=range(3, 101), default=5)
     parser.add_argument("--full-similar", action="store_true",
                         help="also benchmark the actual similar entry point")
     parser.add_argument("numbers", type=int, nargs="+",
                         help="target items compared with every other item")
     args = parser.parse_args()
+    args.db = args.db.resolve()
+    if file_sha256(args.db) != args.snapshot_sha256:
+        parser.error("snapshot SHA-256 mismatch")
     with readonly_snapshot(args.db) as conn:
         caps = derive._Capabilities(conn)
         context_ms, ctx = elapsed(lambda: derive.build_context(conn, args.repo, caps))
@@ -77,9 +82,12 @@ def main():
 
         # Prime the shipped IDF memo once, simulating repeated scoring on a
         # shared context. Candidate build includes its own per-item mass sum.
-        for item in items.values():
-            for term in item.tokens:
-                derive._term_idf(term, ctx)
+        def prime_idf():
+            for item in items.values():
+                for term in item.tokens:
+                    derive._term_idf(term, ctx)
+
+        idf_prime_ms, _ = elapsed(prime_idf)
         build_samples = []
         base_samples = []
         candidate_samples = []
@@ -164,12 +172,14 @@ def main():
 
         output = {
             "repo": args.repo,
-            "db": str(args.db.resolve()),
+            "db": str(args.db),
+            "snapshot_sha256": args.snapshot_sha256,
             "targets": args.numbers,
             "items": len(items),
             "pairs_per_repeat": len(pairs),
             "repeat": args.repeat,
             "context_build_ms": context_ms,
+            "idf_prime_ms": idf_prime_ms,
             "mass_build": summarise(build_samples),
             "stock_lexical": summarise(base_samples),
             "precomputed_lexical": summarise(candidate_samples),
@@ -179,7 +189,9 @@ def main():
             "full_similar": full_similar,
             "scope": "read-only in-process arithmetic and optional similar; excludes process startup",
         }
-        print(json.dumps(output, indent=2))
+    if file_sha256(args.db) != args.snapshot_sha256:
+        parser.error("snapshot SHA-256 changed during benchmark")
+    print(json.dumps(output, indent=2))
 
 
 if __name__ == "__main__":

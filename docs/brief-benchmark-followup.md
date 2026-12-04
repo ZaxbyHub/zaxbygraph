@@ -11,35 +11,35 @@ All trials used Python 3.11 on Windows and the same checkpointed, frozen SQLite 
 
 ## Weighted lexical term mass
 
-| Snapshot | Pairs per trial | Lexical p50 ms, shipped → candidate | Mass build p50 ms | Full similar pair p50 ms, shipped → candidate | Raw differences across all trials |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| zaxbygraph | 250 | 94.1 → 12.8 | 36.0 | 787.9 → 624.3 | 687 |
-| opencode-swarm | 8064 | 2677.8 → 320.8 | 826.8 | 19050.3 → 16058.6 | 20679 |
+| Snapshot | Pairs per trial | Warm lexical p50 ms, shipped → candidate | Shared IDF prime ms | Mass build p50 ms | Full similar pair p50 ms, shipped → candidate | Raw differences across all trials |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| zaxbygraph | 250 | 94.6 → 14.4 | 44.4 | 37.2 | 782.9 → 669.1 | 678 |
+| opencode-swarm | 8064 | 2183.0 → 261.7 | 750.7 | 736.7 | 15967.4 → 11678.8 | 21168 |
 
-The candidate uses precomputed per-item weighted term sums and derives the union mass by inclusion–exclusion. Full similarity times compare two queries and exclude the one-time mass build reported beside them. Exact returned payloads and ordered top-20 rankings matched for all measured queries. Raw scores differed by at most 1.80e-16 on the large fixture. Neither fixture had a six-decimal lexical difference. Keep the shipped expression until exact behavior can be established beyond these samples.
+Both lexical arms use the same fully primed IDF memo. The reported prime time is one shared pass after context construction, and the candidate mass build is measured separately on that warm memo. Full similarity compares two calls to the actual similar entry point per sample, including its normal per-call context construction. Candidate mass was prepared outside those calls, so these times do not establish a cold break-even point. Exact returned payloads and ordered top-20 rankings matched for all measured queries. Raw scores differed by at most 1.80e-16 on the large fixture. Neither fixture had a six-decimal lexical difference. Keep the shipped expression until exact behavior can be established beyond these samples.
 
 ## Cold startup and standalone reads
 
-A fresh `python -m zaxbygraph --help` took 323.1 ms p50 and 328.0 ms p95. Warm MCP timings measure direct handlers and exclude process startup and stdio transport. All 16 workloads matched data across CLI and MCP. SQL compares columns, positional values, and truncation because the envelopes carry different metadata. The fresh-threshold MCP checks verified that sync was not invoked. They do not measure network sync.
+A fresh `python -m zaxbygraph --help` took 586.6 ms p50 and 1175.5 ms p95. Warm MCP timings measure direct handlers and exclude process startup and stdio transport. All 16 workloads matched data across CLI and MCP. SQL compares columns, positional values, and truncation because the envelopes carry different metadata. The fresh-threshold MCP checks verified that sync was not invoked. They do not measure network sync.
 
 | Fixture/workload | Fresh CLI p50 / p95 ms | Warm MCP p50 / p95 ms |
 | --- | ---: | ---: |
-| large/item/4030 | 378.7 / 393.3 | 2.9 / 3.1 |
-| large/item/4031 | 411.0 / 419.4 | 3.2 / 3.5 |
-| large/related/4030 | 363.6 / 388.3 | 2.7 / 3.2 |
-| large/related/4031 | 474.0 / 480.1 | 4.5 / 7.5 |
-| large/similar/4030 | 6313.9 / 6420.2 | 6252.3 / 6379.3 |
-| large/similar/4031 | 6903.4 / 7342.7 | 6592.5 / 7024.3 |
-| large/sql | 381.7 / 399.1 | 7.7 / 7.7 |
-| large/status | 455.5 / 479.4 | 68.0 / 72.6 |
-| small/item/111 | 360.0 / 361.7 | 5.3 / 8.3 |
-| small/item/114 | 458.4 / 465.4 | 3.6 / 4.7 |
-| small/related/111 | 352.0 / 354.0 | 2.4 / 2.7 |
-| small/related/114 | 480.6 / 483.3 | 3.1 / 3.4 |
-| small/similar/111 | 654.0 / 674.9 | 284.0 / 346.2 |
-| small/similar/114 | 813.0 / 815.8 | 306.6 / 396.0 |
-| small/sql | 450.5 / 450.6 | 8.9 / 9.4 |
-| small/status | 537.9 / 690.9 | 8.4 / 11.1 |
+| large/item/4030 | 722.7 / 787.8 | 4.1 / 4.1 |
+| large/item/4031 | 281.8 / 398.3 | 2.1 / 2.4 |
+| large/related/4030 | 790.8 / 935.7 | 6.8 / 8.4 |
+| large/related/4031 | 272.1 / 275.7 | 1.9 / 2.3 |
+| large/similar/4030 | 7782.1 / 7803.0 | 5494.2 / 5744.8 |
+| large/similar/4031 | 6175.5 / 7627.6 | 6372.1 / 6560.6 |
+| large/sql | 337.6 / 381.1 | 5.9 / 8.8 |
+| large/status | 464.0 / 478.8 | 63.2 / 68.4 |
+| small/item/111 | 453.8 / 464.1 | 2.9 / 3.2 |
+| small/item/114 | 454.8 / 461.9 | 2.8 / 4.1 |
+| small/related/111 | 438.4 / 473.3 | 2.6 / 2.6 |
+| small/related/114 | 380.8 / 416.3 | 2.3 / 3.0 |
+| small/similar/111 | 694.3 / 732.9 | 264.4 / 312.9 |
+| small/similar/114 | 570.5 / 638.1 | 225.1 / 245.8 |
+| small/sql | 318.8 / 328.3 | 5.6 / 5.7 |
+| small/status | 308.9 / 317.9 | 5.8 / 6.4 |
 
 ## Cross-process cache
 
@@ -58,10 +58,10 @@ The exact-packet cache is attractive for repetitions on an immutable snapshot. I
 
 ## Reproduce
 
-Use checkpointed, unchanged copies and their recorded SHA-256 digests. The disk-cache harness refuses external config files and holds the code and default settings fixed within a run. Its disposable format version is scoped to this prototype and it does not reuse files between runs. The harnesses have no runtime dependency changes. Run each separately under the host process guard. Full samples, p95 values, output sizes, and parity flags are in [the results JSON](brief-benchmark-followup-results.json).
+Use checkpointed, unchanged copies and their recorded SHA-256 digests. Each harness verifies its fixture digests before and after measurement and includes them in the raw output. The disk-cache harness refuses external config files and holds the code and default settings fixed within a run. Its disposable format version is scoped to this prototype and it does not reuse files between runs. The harnesses have no runtime dependency changes. Run each separately under the host process guard. Full samples, p95 values, output sizes, and parity flags are in [the results JSON](brief-benchmark-followup-results.json).
 
-- `python tests/benchmark_term_mass.py --db SMALL.db --repo zaxbyhub/zaxbygraph --repeat 3 --full-similar 111 114`
-- `python tests/benchmark_term_mass.py --db LARGE.db --repo zaxbyhub/opencode-swarm --repeat 3 --full-similar 4031 4030`
+- `python tests/benchmark_term_mass.py --db SMALL.db --snapshot-sha256 SMALL_SHA --repo zaxbyhub/zaxbygraph --repeat 3 --full-similar 111 114`
+- `python tests/benchmark_term_mass.py --db LARGE.db --snapshot-sha256 LARGE_SHA --repo zaxbyhub/opencode-swarm --repeat 3 --full-similar 4031 4030`
 - `python tests/benchmark_brief_disk_cache.py --db SMALL.db --repo zaxbyhub/zaxbygraph --snapshot-sha256 SMALL_SHA --holdout 113 111 114`
 - `python tests/benchmark_brief_disk_cache.py --db LARGE.db --repo zaxbyhub/opencode-swarm --snapshot-sha256 LARGE_SHA --holdout 4027 4031 4030`
-- `python tests/benchmark_standalone_reads.py --small-db SMALL.db --small-repo zaxbyhub/zaxbygraph --small-numbers 111,114 --large-db LARGE.db --large-repo zaxbyhub/opencode-swarm --large-numbers 4031,4030 --repeat 3 --timeout 60`
+- `python tests/benchmark_standalone_reads.py --small-db SMALL.db --small-sha256 SMALL_SHA --small-repo zaxbyhub/zaxbygraph --small-numbers 111,114 --large-db LARGE.db --large-sha256 LARGE_SHA --large-repo zaxbyhub/opencode-swarm --large-numbers 4031,4030 --repeat 3 --timeout 60`
