@@ -44,7 +44,7 @@ The first-action proxy asks whether the sampled fixing PR later closed the chose
 
 ## File localization
 
-The comparison uses the same pre-cutoff merged-PR pool and top-five limit. All known closing fixes are excluded as analogs. Only selected fixes supply file truth. The earliest applicable known fix caps the target’s historical comments, even when that fix was outside the sample. A rare path appeared in one or two prior merged PRs. Zero appearances means unreachable in the evaluation pool. Targets with later revisions or unavailable revision history remain counted and are flagged in the raw output.
+The comparison uses the same pre-cutoff merged-PR pool and top-five limit. All known closing fixes are excluded as analogs. Only selected fixes supply file truth. The comments visible to localization use the creation time of the earliest known closing PR created on or after the target issue as their cutoff. That PR can be outside the sample. A rare path appeared in one or two prior merged PRs. Zero appearances means unreachable in the evaluation pool. Targets with later revisions or unavailable revision history remain counted and are flagged in the raw output.
 
 | Repo and period | Shipped hits / reachable truth / predictions | Most-touched hits / reachable truth / predictions | Rare hits / truth | Unreachable truth |
 | --- | ---: | ---: | ---: | ---: |

@@ -176,8 +176,20 @@ def verify_judgments(judgments: dict, indexed: dict) -> None:
     strata = [shard["triage"]["strata"][0] for shard in indexed.values()]
     current = proposals(strata)
     cases = {(s["repo"], s["period"], c["pr"]): c for s in strata for c in s["cases"]}
-    for row in judgments["blind_actions"]["cases"]:
-        key = row["repo"], row["period"], row["fix_pr"]
+    expected = set()
+    for stratum in strata:
+        repo, period = stratum["repo"], stratum["period"]
+        ordered = sorted(
+            (case["pr"] for case in stratum["cases"]),
+            key=lambda pr: hashlib.sha256(f"sample\0{repo}\0{period}\0{pr}".encode()).hexdigest(),
+        )
+        expected.update((repo, period, pr) for pr in ordered[:3])
+
+    rows = judgments["blind_actions"]["cases"]
+    keys = [(row["repo"], row["period"], row["fix_pr"]) for row in rows]
+    if len(keys) != len(expected) or set(keys) != expected:
+        raise ValueError("blind judgments must match deterministic sample coverage")
+    for key, row in zip(keys, rows, strict=True):
         if (row["snapshot_sha256"] != SNAPSHOTS[key[:2]][0]
                 or key not in prior or key not in current or prior[key] != current[key]):
             raise ValueError(f"blind judgment evidence mismatch for {key}")

@@ -60,6 +60,10 @@ class ReportEvidenceTests(unittest.TestCase):
                 report.verify_judgments(judgments, shards)
         shards = {key: {"triage": {"strata": [prior]}}}
         report.verify_judgments(judgments, shards)
+        rows = judgments["blind_actions"]["cases"]
+        for incomplete in ([], rows * 2):
+            with self.subTest(count=len(incomplete)), self.assertRaisesRegex(ValueError, "sample coverage"):
+                report.verify_judgments({**judgments, "blind_actions": {"cases": incomplete}}, shards)
         judgment = judgments["blind_actions"]["cases"][0]
         judgment["shown_evidence"]["sampling_note"] = "Unexpected judge instruction"
         with self.assertRaisesRegex(ValueError, "packet mismatch"):
