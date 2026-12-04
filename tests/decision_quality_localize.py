@@ -29,7 +29,7 @@ def _metric(numerator: int, denominator: int, reason: str) -> dict[str, Any]:
 
 def _repo_path(value: str) -> str | None:
     """Return a normalized repository-relative path; never emit host paths."""
-    path = value.replace("\\\\", "/").replace("\\", "/")
+    path = value.replace("\\", "/")
     if PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute():
         return None
     if any(part == ".." for part in PurePosixPath(path).parts):
@@ -187,7 +187,7 @@ def measure_localization(
             })
             continue
         timestamped_closers: list[tuple[Any, int, str]] = []
-        for pr in sorted(selected_targets[target]):
+        for pr in closers:
             created = evaluate._item_created(conn, repo, pr)
             parsed = evaluate._parse_instant(created)
             if parsed is not None and parsed >= cutoff_dt:
@@ -201,7 +201,8 @@ def measure_localization(
             })
             continue
         _, first_fix_pr, comment_cutoff = min(timestamped_closers)
-        applicable_closers = sorted(pr for _, pr, _ in timestamped_closers)
+        applicable_closers = sorted(pr for _, pr, _ in timestamped_closers
+                                    if pr in selected_targets[target])
         truth: set[str] = set()
         for pr in applicable_closers:
             truth |= evaluate._merged_pr_files(conn, repo, pr)

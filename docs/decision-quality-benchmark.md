@@ -40,11 +40,11 @@ The bundle rows compare actual emitted groups with earliest-number groups and 20
 | opencode-swarm early | 3/95 | 0/3 | 0/3 | 3/3 |
 | opencode-swarm late | 3/77 | 0/3 | 0/3 | 1/3 |
 
-The first-action proxy asks whether the chosen issue was closed by the next fixing PR. Both methods use the same eligible pool and abstain when it is empty. The conditional denominator requires that the prior key be present in the scored pool. Replays exclude the fixing PR and check retained creation and submission dates. The shipped snapshot implementation supplies historical state and edge reconstruction. A sensitivity replay clears residual title and body evidence for issues flagged as temporally uncertain; it preserves the TEMP side tables and cannot certify missing history. The raw file lists every selected PR, every retained pool and group, and every temporal disclosure.
+The first-action proxy asks whether the sampled fixing PR later closed the chosen issue. Both methods use the same eligible pool and abstain when it is empty. The conditional denominator requires that the prior key be present in the scored pool. Replays exclude the fixing PR and check retained creation and submission dates. The shipped snapshot implementation supplies historical state and edge reconstruction. A sensitivity replay clears residual title and body evidence for issues flagged as temporally uncertain; it preserves the TEMP side tables and cannot certify missing history. The raw file lists every selected PR, every retained pool and group, and every temporal disclosure.
 
 ## File localization
 
-The comparison uses the same pre-cutoff merged-PR pool and top-five limit. All known closing fixes are excluded as analogs; only selected fixes supply file truth. A rare path appeared in one or two prior merged PRs. Zero appearances means unreachable in the evaluation pool. Targets with later revisions or unavailable revision history remain counted and are flagged in the raw output.
+The comparison uses the same pre-cutoff merged-PR pool and top-five limit. All known closing fixes are excluded as analogs. Only selected fixes supply file truth. The earliest applicable known fix caps the target’s historical comments, even when that fix was outside the sample. A rare path appeared in one or two prior merged PRs. Zero appearances means unreachable in the evaluation pool. Targets with later revisions or unavailable revision history remain counted and are flagged in the raw output.
 
 | Repo and period | Shipped hits / reachable truth / predictions | Most-touched hits / reachable truth / predictions | Rare hits / truth | Unreachable truth |
 | --- | ---: | ---: | ---: | ---: |
@@ -61,7 +61,7 @@ A separate case selector sampled up to three triage PRs per stratum using SHA-25
 
 Of 12 comparisons, judges agreed on two shipped preferences, one earliest-eligible preference, and eight abstentions. One disagreement stayed unjudged. The 2-to-1 comparison among the three decisive packets is inconclusive. Missing titles account for most abstentions. The zero-duplicate control returns `no_ground_truth`; an offline mention-only control preserves a rankable candidate without prerequisite gates.
 
-We retained the shipped defaults because the evidence is insufficient to promote a scoring change. On early ZaxbyGraph, the lowest-number baseline found the next-fix key in 4 of 8 replays, while shipped triage found it in 2 of 8. Other strata had different results. Co-closure captures integrated work only indirectly, and the small samples and frequent blind abstentions limit the comparison.
+We retained the shipped defaults because the evidence is insufficient to promote a scoring change. On early ZaxbyGraph, the lowest-number baseline found the sampled fix’s closure key in 4 of 8 replays, while shipped triage found it in 2 of 8. Other strata had different results. Co-closure captures integrated work only indirectly, and the small samples and frequent blind abstentions limit the comparison.
 
 ## Reproduction
 
@@ -75,4 +75,4 @@ python tests/benchmark_decision_quality.py --snapshot-root ARCHIVES --repo zaxby
 python tests/assemble_decision_quality_report.py --judgments docs/decision-quality-results.json EARLY_ZAX.json LATE_ZAX.json EARLY_SWARM.json LATE_SWARM.json
 ```
 
-Save each run’s JSON stdout separately. The assembler takes frozen independent labels from [the results](decision-quality-results.json) and replaces the replay measurements and matched comparators.
+Save each run’s JSON stdout separately. The assembler takes frozen independent labels from [the results](decision-quality-results.json) and replaces the replay measurements and matched comparators. It verifies pinned archive hashes and refuses to reuse a blind judgment if its sampled PR, chosen actions, or source evidence changed. Shuffle comparisons include the distribution and explicitly identify the seed-zero example.

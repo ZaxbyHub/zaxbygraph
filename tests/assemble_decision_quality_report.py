@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from itertools import chain
 import json
 from pathlib import Path
 import random
+import re
 
-from benchmark_decision_quality import partition, summarize_triage
+from benchmark_decision_quality import SNAPSHOTS, partition, summarize_triage
 
 
 MAX_INPUT_BYTES = 16 * 1024 * 1024
@@ -45,11 +47,16 @@ def comparable(case: dict) -> dict:
         }
     bundle = case["bundle"]
     current = flat(bundle["current_groups"])
-    seed_zero = bundle["same_size_shuffle"]["seed_zero"]
+    distribution = bundle["same_size_shuffle"]
+    seed_zero = distribution["seed_zero"]
     shuffled_pool = bundle["pool"].copy()
     random.Random(0).shuffle(shuffled_pool)
     shuffled_ids = flat(partition(shuffled_pool, bundle["group_sizes"]))
-    shuffle = {"method": "same_size_shuffle", "seed_count": 200}
+    shuffle = {
+        "method": "same_size_shuffle",
+        "example_seed": 0,
+        **{key: value for key, value in distribution.items() if key != "seed_zero"},
+    }
     if len(shuffled_ids) == len(current):
         shuffle.update(available=True, candidate_ids=shuffled_ids, **seed_zero)
     else:
@@ -91,8 +98,8 @@ def verify_reference_control() -> dict:
                                    body="Track documentation wording separately."))
             sync_repo(conn, source, REPO)
             mention = conn.execute(
-                "SELECT 1 FROM edges WHERE repo=? AND src_id='671'"
-                " AND dst_id='672' AND rel='mentions'", (REPO,)
+                "SELECT 1 FROM edges WHERE repo=? AND src_type='item' AND src_id=?"
+                " AND dst_type='item' AND dst_id=? AND rel='mentions'", (REPO, "671", "672")
             ).fetchone()
             candidate = next(row for row in triage(conn, REPO, include_gated=True)["rows"]
                              if row["number"] == 671)
@@ -100,6 +107,85 @@ def verify_reference_control() -> dict:
                 raise ValueError("a mention did not remain a rankable, non-blocking relation")
     return {"scope": "offline FakeGitHubSource control", "mention_stored": True,
             "referencing_issue": 671, "mentioned_issue": 672, "ranked": True, "gates": []}
+
+
+def action_packet(repo: str, period: str, case: dict) -> tuple[str, dict, dict]:
+    """Reconstruct the evidence shown to the judges, including arm assignment."""
+    context = f"{repo}\0{period}\0{case['pr']}"
+    packet_id = hashlib.sha256(f"packet\0{context}".encode()).hexdigest()[:20]
+    arm_hash = hashlib.sha256(f"arm-map\0{context}".encode()).hexdigest()
+    methods = ("shipped", "lowest_number_first")
+    if int(arm_hash[:8], 16) % 2:
+        methods = methods[::-1]
+    mapping = dict(zip(("X", "Y"), methods, strict=True))
+    numbers = {"shipped": case.get("triage", {}).get("first"),
+               "lowest_number_first": case.get("triage", {}).get("lowest_number_first")}
+    evidence = {row["number"]: row for row in case.get("action_candidate_evidence", [])}
+
+    def display(number):
+        row = evidence.get(number)
+        if row is None:
+            return None
+        title = row.get("title")
+        if isinstance(title, str) and title.strip():
+            title = title.strip()
+            if len(title) > 8192:
+                raise ValueError("blind action title exceeds evidence limit")
+            title = re.sub(r"https?://\S+", "[link]", title, flags=re.IGNORECASE)
+            title = re.sub(r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+", "[issue reference]", title)
+            title = re.sub(r"\b(issue|PR)\s+#?\d+\b", r"\1 reference", title, flags=re.IGNORECASE)
+        else:
+            title = None
+        gates = row.get("gates")
+        has_gates = isinstance(gates, list)
+        return {"title": title, "title_available": title is not None,
+                "gates": sorted(gate for gate in gates if isinstance(gate, str)) if has_gates else None,
+                "gate_evidence_available": has_gates}
+
+    actions = {f"action_{arm.lower()}": display(numbers[method]) for arm, method in mapping.items()}
+    same_candidate = numbers["shipped"] is not None and numbers["shipped"] == numbers["lowest_number_first"]
+    if same_candidate or actions["action_x"] == actions["action_y"]:
+        actions["sampling_note"] = (
+            "The displayed evidence may be identical; judge whether it supports "
+            "a distinction, otherwise abstain."
+        )
+    return packet_id, mapping, actions
+
+
+def verify_judgments(judgments: dict, indexed: dict) -> None:
+    """Require frozen judgments to match the archive and actions they describe."""
+    occurrences = judgments["original_occurrences"]
+    for group in ("hits", "misses", "outside_key"):
+        for row in occurrences[group]:
+            key = row["repo"], row["period"]
+            if row["snapshot_sha256"] != SNAPSHOTS[key][0]:
+                raise ValueError(f"pair judgment archive mismatch in {key}")
+
+    def proposals(strata):
+        return {
+            (stratum["repo"], stratum["period"], case["pr"]): (
+                case.get("available"),
+                case.get("triage", {}).get("first"),
+                case.get("triage", {}).get("lowest_number_first"),
+                case.get("action_candidate_evidence"),
+            )
+            for stratum in strata for case in stratum["cases"]
+        }
+
+    prior = proposals(judgments["triage"]["strata"])
+    strata = [shard["triage"]["strata"][0] for shard in indexed.values()]
+    current = proposals(strata)
+    cases = {(s["repo"], s["period"], c["pr"]): c for s in strata for c in s["cases"]}
+    for row in judgments["blind_actions"]["cases"]:
+        key = row["repo"], row["period"], row["fix_pr"]
+        if (row["snapshot_sha256"] != SNAPSHOTS[key[:2]][0]
+                or key not in prior or key not in current or prior[key] != current[key]):
+            raise ValueError(f"blind judgment evidence mismatch for {key}")
+        packet_id, mapping, evidence = action_packet(*key[:2], cases[key])
+        shown = row["shown_evidence"]
+        if (row["case_id"] != packet_id or row["mapping"] != mapping
+                or shown != {"packet_id": packet_id, **evidence}):
+            raise ValueError(f"blind judgment packet mismatch for {key}")
 
 
 def aggregate(paths: list[Path], judgments: dict) -> dict:
@@ -114,12 +200,14 @@ def aggregate(paths: list[Path], judgments: dict) -> dict:
             corpus["snapshot_sha256"]
             == corpus["snapshot_sha256_before"]
             == corpus["snapshot_sha256_after"]
+            == SNAPSHOTS[key][0]
         ):
             raise ValueError(f"unstable snapshot in {key}")
         indexed[key] = shard
     if indexed.keys() != STRATA:
         raise ValueError("provide one result per repository and period")
 
+    verify_judgments(judgments, indexed)
     shards = [indexed[key] for key in sorted(indexed)]
     corpora = [shard["corpora"][0] for shard in shards]
     bundles = [shard["bundle"]["strata"][0] for shard in shards]

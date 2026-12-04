@@ -266,7 +266,7 @@ def replay(conn, repo, case, mode):
                     "uncertified_items": len(unknown),
                     "first": next((r["number"] for r in sensitive["rows"]
                                    if r.get("ranked")), None),
-                    "note": "NULL text blanked; existing TEMP side data retained",
+                    "note": "both text slots blanked for uncertified items; TEMP side data retained",
                 }
         else:
             row["uncertified_text_sensitivity"] = {
@@ -311,7 +311,7 @@ def summarize_triage(rows):
             "overall_hits": sum(bool(row["first_hit"]) for row in available),
             "overall_denominator": denominator,
             "all_selected_denominator": len(rows),
-            "note": "proxy next-fix hit, not independently judged action quality",
+            "note": "sampled fixing PR closure proxy",
         },
         "top_k_hit": {
             "hits": sum(row["top_k_hit"] for row in available),
