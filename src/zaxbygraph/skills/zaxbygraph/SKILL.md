@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.7.0 hash=d1dc0d3bd8bddb0c023647d795ab5868593b2e81c0dcef6d7c296ad7435673dc -->
+<!-- zaxbygraph skill-version: 0.7.0 hash=42ab73e64d0299a9b6191bd3076c9821de247e8de985c6dc63fddb883e74d4ce -->
 
 # ZaxbyGraph
 
@@ -188,7 +188,7 @@ URL only after confirming that this row contains the evidence you need.
 | Which PRs touched a file, and what they closed | `file-history` |
 | What closed an issue (PRs + commits, with provenance) | `what-closed` |
 | Which open issues are worth working next, and why | `triage` — ranked candidates with demand/leverage/risk/priority scores; gates name every exclusion — the vocabulary is exactly `blocked`, `assigned`, `claimed`, `linked_pr`, `linked_pr (append-only evidence; may be stale)`, `locked`, `tracking` (match on the literal strings); the payload reports the `gated` block (`{count, by_gate, numbers, claims}` — the claimed gate's evidence under `claims`), `closeable_trackers` (containers gated by the sub-issues-complete, all-children-closed, or completed-task-list tracking branches — a task list needs at least one checkbox reference in the item's own body, every checkbox line must be checked, and every referenced item must be a known closed issue; unchecked lines, even without a resolvable reference, block completeness, and prose citations never enter the set — their tracked work is observably done, i.e. closeable work; the tracking-label branch gates without closeability evidence and is NOT listed there), and the additive per-ungated-row `hotspot_raw` diagnostic (the unnormalized recency sum behind the relative hotspot) |
-| Who is working on what right now (work claims) | `claims` — active and stale claim comments, newest first, with parsed evidence; `claims --live` reads GitHub with wall-clock ages instead of the store |
+| Who is working on what right now (work claims) | `claims` — active and stale claim comments, newest first, with parsed evidence; `claims --live` reads GitHub with wall-clock ages instead of the store; add `--window-only` to get a complete live listing of claims within the configured TTL on repositories whose full comment feed exceeds the safety cap |
 | Small independent work packets for parallel agents | `bundle` — greedy bundles over the triage pool (partner choice by mean pair affinity, per-pair floor + anchor admission, cohesion stop, hub files exempt from cross-bundle disjointness): members, per-pair `anchors` (strongest-first), file sets, co-changed tests, open-PR collisions, dependency order; pool members no bundle absorbs are explained in `unbundled: [{number, reason}]` |
 | The same answers at a past instant | `triage --as-of T` / `bundle --as-of T` — answer from a temp-table as-of snapshot view (items created at/before T, text at its revision-current state, undated label/assignee/field rows suppressed); the store file is never written |
 | One issue's complete work packet | `brief N` — triage features, budget-truncated body, top comments, implicated files, closest PR analog, linked PRs |
@@ -277,6 +277,11 @@ canonical tokened form is:
 `<token>` is a per-session id (16-64 chars of `A-Za-z0-9-`); every post of
 one claim carries the SAME token. The tokenless recorded form is just the
 prose pattern ("Working this issue now ...") with no `session=` segment.
+The built-in phrases are not an exhaustive natural-language parser. Configure
+additional formats, such as `Claiming for active work`, under `[claims]`
+`patterns` in the repository's supported configuration. Readers use the same
+configured patterns when recognizing claims, so all participants should use a
+shared configuration.
 
 `zaxbygraph claim 12 13` posts the claim on every named issue (ascending;
 one token across posts), after a live pre-read that refuses when the issue
@@ -317,13 +322,41 @@ newest first, trusted and untrusted (untrusted claims are listed with
 with `claims --max-age 1h` (or re-sync) before trusting it. `claims
 --live` re-reads the repo-wide comment feed from GitHub at call time
 (`live: true`, `derived: false`, wall-clock ages); the store is never
-written. Safety reads fail CLOSED with the cap named in `details`: the repo-wide
-comment feed used by `claims --live` and each named issue's own comment
-history (read by `claim` and `release`) are paged to 40x100 comments, and the
-open-PR list used by `claim`, `pr-guard` and `claims --live` is capped at 500
-(`release` reads only the named issues' own histories and has no PR-list cap).
-Over its cap a read answers `github_unreachable`, never a partial verdict
-(a repository past either cap cannot be listed or guarded live). A release
+written. Use `claims --live --window-only` when the full comment feed exceeds
+the safety page cap. This mode reads comments updated since one second before
+the configured claim-window boundary and returns claims created within
+`[claims] window_hours`, including released or closed entries for context. It
+does not apply the 500-entry presentation limit and omits older stale claims.
+The MCP `claims` tool uses `live=true, window_only=true` for the same behavior.
+The mode reads at most 200 pages and retains at most 16 MiB of recognized claim
+and release comment text; other comment bodies are discarded after page
+validation. Exceeding either bound refuses the listing. A full final
+page is followed by an exhaustion probe, so a feed of exactly 4000 comments is
+accepted when it has no next page. If the windowed read observes a claim created
+after its listing anchor, it refuses with a retry message instead of omitting
+the in-flight claim. Live pagination is not an atomic GitHub snapshot. For a
+selected issue, `claim N` reads that issue's full comment history and `pr-guard
+N` checks closing PRs, each within its documented caps.
+
+Safety reads fail CLOSED with `github_unreachable` and exit 6. Page caps have
+`details.kind: "page_cap"`; exceeding the window's retained-text budget has
+`details.kind: "text_budget"`. Inspect `details.reason` to identify the capped
+read. The full repo-wide comment feed used by `claims --live` is capped at
+40x100 comments, and the `--window-only` feed at 200 pages. Each named issue's
+own comment history (read by `claim` and `release`) is capped at 40x100, and
+the open-PR list used by `claim`, `pr-guard` and `claims --live` is capped at
+500 (`release` reads only the named issues' own histories and has no PR-list
+cap). A cap refusal is not a verdict that the work is free. If the full comment
+feed is capped, use `claims --live --window-only`. A full comment-feed cap
+affects `claims --live`, not the separate `pr-guard` or per-issue comment reads
+used by `claim` and `release`, subject to their own caps. If the windowed feed
+or text budget is capped, use `claim N` to attempt work on one named issue or
+`pr-guard N` for a read-only closing-PR check, provided each required read
+remains within its limit. If the open-PR list itself is capped, inspect the
+exact issue and relevant PR records in GitHub for
+investigation; the CLI has no targeted override, and the capped result does not
+authorize a claim. Never infer that omitted or unread entries mean work is
+available. A release
 needs no trusted author (the token is public in the claim comment — the
 cooperative takeover path); holding a claim does. The live pre-read reads the
 REQUESTED issues' own threads; a claim posted solely on an issue outside the
@@ -425,8 +458,8 @@ prints the live declaration plus the payload kind and a description; the
 sets are exact by construction). `churn` and `open` answer a BARE list of
 row objects, so their cells are the row fields; `item N1 N2 ...` likewise
 answers a bare list of item rows. Conditional keys (`next_cursor`,
-`bots_omitted`, `warnings`, and the `claims` command's
-`claims`/`stale_claims` listings — a live read that fails keeps its outcome
+`bots_omitted`, `warnings`, `window_only` (when true), and the `claims`
+command's `claims`/`stale_claims` listings — a live read that fails keeps its outcome
 payload and never fabricates an empty listing) are not listed; only
 always-present keys are.
 
@@ -469,7 +502,7 @@ answers from the database you are querying.
 | `3` | No corpus for the resolved repo: zero items and no completed full sync (a failed first sync is still no corpus) | Run the printed `zaxbygraph sync --repo <slug>` — a retry without syncing cannot succeed |
 | `4` | `taken` (the claim commands): the issue is held by an active claim, is not an open issue, an open PR already closes it, a partial claim post was rolled back, a release matched no active claim, or `pr-guard` found collisions | Read `data.details` — the holder (token null when tokenless), the PR numbers, or the unreleased comment URLs; refresh the stored view with the printed `sync --numbers` line, and pick different work |
 | `5` | `lost_race`: a competitor's claim landed between the pre-read and the post-settle read and survived the one retry | The winner is named in `data.details.winner`; re-claim only after that claim expires or is released |
-| `6` | `github_unreachable`: gh failed (network, auth, transport) — posted waves are released first; see `details.released` / `details.unreleased_comments` before retrying | Fix gh auth/connectivity (`gh auth status`), inspect the rollback evidence, then retry |
+| `6` | `github_unreachable`: gh failed (network, auth, transport), a safety read reached a page cap (`details.kind: "page_cap"`), or the window's 16 MiB retained-text budget was exceeded (`details.kind: "text_budget"`) — posted waves are released first; inspect `details.reason`, `details.released` and `details.unreleased_comments` before retrying | Use `details.reason` to identify the read. For the full repo-wide comments feed only, switch to `claims --live --window-only`. If the window feed or text budget is capped, use `claim N` to attempt work on one named issue or `pr-guard N` for a read-only closing-PR check, provided each required read remains within its limit. An open-PR-list cap has no targeted CLI override: inspect exact issue/PR records in GitHub for investigation, then retry a supported command only when the list is under its cap. A capped or missing listing never means work is free. For auth or transport failures, check `gh auth status` and connectivity, inspect rollback evidence, then retry |
 
 Errors print `error: MESSAGE` to stderr and answer with the structured
 `{ok: false, error: {code, message, hint?}}` envelope on stdout (exit codes
