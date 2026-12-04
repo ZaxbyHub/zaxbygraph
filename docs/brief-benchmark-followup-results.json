@@ -1,0 +1,1013 @@
+{
+  "base": "133951d756d9f230874436025061b17ef5e425d7",
+  "platform": "Windows, Python 3.11",
+  "term_mass": {
+    "small": {
+      "repo": "zaxbyhub/zaxbygraph",
+      "snapshot_sha256": "28107df26a0e3927499a52dcc088b13aa782458ad0d78aa6c8a744714d259e7e",
+      "targets": [
+        111,
+        114
+      ],
+      "items": 126,
+      "pairs_per_repeat": 250,
+      "repeat": 3,
+      "context_build_ms": 198.00229999236763,
+      "idf_prime_ms": 44.35619997093454,
+      "mass_build": {
+        "p50_ms": 37.17970004072413,
+        "p95_ms": 41.58849996747449,
+        "samples_ms": [
+          41.58849996747449,
+          28.242100030183792,
+          37.17970004072413
+        ]
+      },
+      "stock_lexical": {
+        "p50_ms": 94.59090000018477,
+        "p95_ms": 118.1796999881044,
+        "samples_ms": [
+          87.5699000316672,
+          94.59090000018477,
+          118.1796999881044
+        ]
+      },
+      "precomputed_lexical": {
+        "p50_ms": 14.400099986232817,
+        "p95_ms": 21.22530003543943,
+        "samples_ms": [
+          14.400099986232817,
+          21.22530003543943,
+          10.272799991071224
+        ]
+      },
+      "raw_score_mismatches": 678,
+      "six_decimal_score_mismatches": 0,
+      "max_absolute_score_difference": 1.1102230246251565e-16,
+      "full_similar": {
+        "stock": {
+          "p50_ms": 782.8794000088237,
+          "p95_ms": 862.1411000494845,
+          "samples_ms": [
+            862.1411000494845,
+            782.8794000088237,
+            707.5497000478208
+          ]
+        },
+        "precomputed": {
+          "p50_ms": 669.1258000209928,
+          "p95_ms": 825.4683000268415,
+          "samples_ms": [
+            669.1258000209928,
+            825.4683000268415,
+            546.139599988237
+          ]
+        },
+        "payload_mismatches": 0,
+        "rank_order_mismatches": 0,
+        "example_target_numbers": [],
+        "mass_build_included_in_latency": false
+      },
+      "scope": "read-only in-process arithmetic and optional similar; excludes process startup"
+    },
+    "large": {
+      "repo": "zaxbyhub/opencode-swarm",
+      "snapshot_sha256": "3b19d866c5c235212b1836160e134af8e0fd6756308a3b4eb2afdfaaceb66c4d",
+      "targets": [
+        4031,
+        4030
+      ],
+      "items": 4033,
+      "pairs_per_repeat": 8064,
+      "repeat": 3,
+      "context_build_ms": 3860.3631999576464,
+      "idf_prime_ms": 750.7229999755509,
+      "mass_build": {
+        "p50_ms": 736.6951000294648,
+        "p95_ms": 825.1010999665596,
+        "samples_ms": [
+          825.1010999665596,
+          736.6951000294648,
+          708.1957000191323
+        ]
+      },
+      "stock_lexical": {
+        "p50_ms": 2183.026599988807,
+        "p95_ms": 2247.088200005237,
+        "samples_ms": [
+          2247.088200005237,
+          1905.0066000199877,
+          2183.026599988807
+        ]
+      },
+      "precomputed_lexical": {
+        "p50_ms": 261.66910002939403,
+        "p95_ms": 381.63560000248253,
+        "samples_ms": [
+          261.66910002939403,
+          381.63560000248253,
+          258.9454000117257
+        ]
+      },
+      "raw_score_mismatches": 21168,
+      "six_decimal_score_mismatches": 0,
+      "max_absolute_score_difference": 1.8041124150158794e-16,
+      "full_similar": {
+        "stock": {
+          "p50_ms": 15967.409199976828,
+          "p95_ms": 16554.529200016987,
+          "samples_ms": [
+            13020.354699983727,
+            16554.529200016987,
+            15967.409199976828
+          ]
+        },
+        "precomputed": {
+          "p50_ms": 11678.75899997307,
+          "p95_ms": 12967.971799953375,
+          "samples_ms": [
+            11044.727000000421,
+            11678.75899997307,
+            12967.971799953375
+          ]
+        },
+        "payload_mismatches": 0,
+        "rank_order_mismatches": 0,
+        "example_target_numbers": [],
+        "mass_build_included_in_latency": false
+      },
+      "scope": "read-only in-process arithmetic and optional similar; excludes process startup"
+    }
+  },
+  "cross_process_cache": {
+    "small": {
+      "cache_bytes": 9225,
+      "cache_hit": true,
+      "cold_build_ms": 468.1251,
+      "cold_wall_ms": 749.0825,
+      "context_build_ms": 542.9329,
+      "context_cache_bytes": 2736247,
+      "context_cache_trials": [
+        {
+          "cache_digest_ms": 24.5899,
+          "cache_wall_ms": 639.2036,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 506.4091
+        },
+        {
+          "cache_digest_ms": 21.4417,
+          "cache_wall_ms": 568.5765,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 471.1826
+        },
+        {
+          "cache_digest_ms": 20.7557,
+          "cache_wall_ms": 575.9436,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 433.6631
+        }
+      ],
+      "context_load_ms": 199.2236,
+      "exact_cache_trials": [
+        {
+          "cache_digest_ms": 20.0385,
+          "cache_wall_ms": 258.4257,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 755.439
+        },
+        {
+          "cache_digest_ms": 19.5589,
+          "cache_wall_ms": 247.2672,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 715.8663
+        },
+        {
+          "cache_digest_ms": 19.7354,
+          "cache_wall_ms": 243.8547,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 665.1132
+        }
+      ],
+      "heldout_issue": 113,
+      "heldout_parity": true,
+      "identity": "fd8f60f53bad789c1ad418ff05cf16f299153f3d477e4764ca30ffaf70d7f3c4",
+      "paired_trials": 3,
+      "parity": true,
+      "schema": "brief-cache-benchmark.v1",
+      "scope": "exact packets and reconstructed context/coupling; checkpointed frozen snapshot only",
+      "snapshot_sha256": "28107df26a0e3927499a52dcc088b13aa782458ad0d78aa6c8a744714d259e7e",
+      "stock_wall_ms": 713.5247,
+      "warm_load_ms": 20.953,
+      "warm_wall_ms": 305.6729
+    },
+    "large": {
+      "cache_bytes": 13028,
+      "cache_hit": true,
+      "cold_build_ms": 12834.2164,
+      "cold_wall_ms": 13436.4872,
+      "context_build_ms": 13654.1572,
+      "context_cache_bytes": 59575151,
+      "context_cache_trials": [
+        {
+          "cache_digest_ms": 294.5426,
+          "cache_wall_ms": 7566.7204,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 5398.8111
+        },
+        {
+          "cache_digest_ms": 308.7382,
+          "cache_wall_ms": 7607.8561,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 5459.0971
+        },
+        {
+          "cache_digest_ms": 269.706,
+          "cache_wall_ms": 6371.0307,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 5321.3928
+        }
+      ],
+      "context_load_ms": 4405.1444,
+      "exact_cache_trials": [
+        {
+          "cache_digest_ms": 287.0344,
+          "cache_wall_ms": 511.1509,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 13855.1902
+        },
+        {
+          "cache_digest_ms": 286.2521,
+          "cache_wall_ms": 511.9864,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 10700.1241
+        },
+        {
+          "cache_digest_ms": 302.4976,
+          "cache_wall_ms": 515.7638,
+          "stock_digest_ms": 0,
+          "stock_wall_ms": 10398.0664
+        }
+      ],
+      "heldout_issue": 4027,
+      "heldout_parity": true,
+      "identity": "2432369cf78567c0f7cde2136bd62c2247fd991126bbcce477d61279293b1850",
+      "paired_trials": 3,
+      "parity": true,
+      "schema": "brief-cache-benchmark.v1",
+      "scope": "exact packets and reconstructed context/coupling; checkpointed frozen snapshot only",
+      "snapshot_sha256": "3b19d866c5c235212b1836160e134af8e0fd6756308a3b4eb2afdfaaceb66c4d",
+      "stock_wall_ms": 13543.0949,
+      "warm_load_ms": 12.5044,
+      "warm_wall_ms": 576.2022
+    }
+  },
+  "standalone": {
+    "arms": {
+      "large/item/4030": {
+        "fresh_cli": {
+          "p50_ms": 722.706,
+          "p95_ms": 787.832,
+          "samples_ms": [
+            722.706,
+            787.832,
+            654.063
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 4.114,
+          "p95_ms": 4.128,
+          "samples_ms": [
+            4.114,
+            4.128,
+            3.569
+          ]
+        }
+      },
+      "large/item/4031": {
+        "fresh_cli": {
+          "p50_ms": 281.847,
+          "p95_ms": 398.327,
+          "samples_ms": [
+            281.847,
+            398.327,
+            281.475
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 2.095,
+          "p95_ms": 2.355,
+          "samples_ms": [
+            2.355,
+            2.086,
+            2.095
+          ]
+        }
+      },
+      "large/related/4030": {
+        "fresh_cli": {
+          "p50_ms": 790.804,
+          "p95_ms": 935.666,
+          "samples_ms": [
+            935.666,
+            790.804,
+            666.996
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 6.833,
+          "p95_ms": 8.427,
+          "samples_ms": [
+            8.427,
+            6.833,
+            4.309
+          ]
+        }
+      },
+      "large/related/4031": {
+        "fresh_cli": {
+          "p50_ms": 272.106,
+          "p95_ms": 275.727,
+          "samples_ms": [
+            253.113,
+            272.106,
+            275.727
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 1.946,
+          "p95_ms": 2.273,
+          "samples_ms": [
+            2.273,
+            1.921,
+            1.946
+          ]
+        }
+      },
+      "large/similar/4030": {
+        "fresh_cli": {
+          "p50_ms": 7782.15,
+          "p95_ms": 7803.024,
+          "samples_ms": [
+            7803.024,
+            7782.15,
+            7264.629
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 5494.194,
+          "p95_ms": 5744.843,
+          "samples_ms": [
+            5357.594,
+            5494.194,
+            5744.843
+          ]
+        }
+      },
+      "large/similar/4031": {
+        "fresh_cli": {
+          "p50_ms": 6175.521,
+          "p95_ms": 7627.629,
+          "samples_ms": [
+            7627.629,
+            6175.521,
+            5104.407
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 6372.081,
+          "p95_ms": 6560.62,
+          "samples_ms": [
+            6560.62,
+            6372.081,
+            3720.722
+          ]
+        }
+      },
+      "large/sql": {
+        "fresh_cli": {
+          "p50_ms": 337.598,
+          "p95_ms": 381.098,
+          "samples_ms": [
+            313.553,
+            337.598,
+            381.098
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 5.876,
+          "p95_ms": 8.799,
+          "samples_ms": [
+            5.876,
+            3.931,
+            8.799
+          ]
+        }
+      },
+      "large/status": {
+        "fresh_cli": {
+          "p50_ms": 464,
+          "p95_ms": 478.822,
+          "samples_ms": [
+            478.822,
+            421.674,
+            464
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 63.223,
+          "p95_ms": 68.44,
+          "samples_ms": [
+            68.44,
+            61.755,
+            63.223
+          ]
+        }
+      },
+      "small/item/111": {
+        "fresh_cli": {
+          "p50_ms": 453.812,
+          "p95_ms": 464.084,
+          "samples_ms": [
+            453.812,
+            464.084,
+            449.577
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 2.881,
+          "p95_ms": 3.196,
+          "samples_ms": [
+            2.881,
+            2.183,
+            3.196
+          ]
+        }
+      },
+      "small/item/114": {
+        "fresh_cli": {
+          "p50_ms": 454.791,
+          "p95_ms": 461.936,
+          "samples_ms": [
+            378.646,
+            454.791,
+            461.936
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 2.782,
+          "p95_ms": 4.093,
+          "samples_ms": [
+            2.782,
+            2.484,
+            4.093
+          ]
+        }
+      },
+      "small/related/111": {
+        "fresh_cli": {
+          "p50_ms": 438.427,
+          "p95_ms": 473.33,
+          "samples_ms": [
+            473.33,
+            420.805,
+            438.427
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 2.601,
+          "p95_ms": 2.617,
+          "samples_ms": [
+            2.601,
+            2.339,
+            2.617
+          ]
+        }
+      },
+      "small/related/114": {
+        "fresh_cli": {
+          "p50_ms": 380.841,
+          "p95_ms": 416.346,
+          "samples_ms": [
+            354.006,
+            416.346,
+            380.841
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 2.322,
+          "p95_ms": 2.964,
+          "samples_ms": [
+            2.322,
+            1.986,
+            2.964
+          ]
+        }
+      },
+      "small/similar/111": {
+        "fresh_cli": {
+          "p50_ms": 694.263,
+          "p95_ms": 732.879,
+          "samples_ms": [
+            694.263,
+            732.879,
+            599.103
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 264.371,
+          "p95_ms": 312.905,
+          "samples_ms": [
+            264.371,
+            312.905,
+            262.168
+          ]
+        }
+      },
+      "small/similar/114": {
+        "fresh_cli": {
+          "p50_ms": 570.522,
+          "p95_ms": 638.086,
+          "samples_ms": [
+            638.086,
+            570.522,
+            520.518
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 225.056,
+          "p95_ms": 245.752,
+          "samples_ms": [
+            245.752,
+            225.056,
+            183.066
+          ]
+        }
+      },
+      "small/sql": {
+        "fresh_cli": {
+          "p50_ms": 318.795,
+          "p95_ms": 328.335,
+          "samples_ms": [
+            318.795,
+            328.335,
+            304.763
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 5.606,
+          "p95_ms": 5.703,
+          "samples_ms": [
+            5.703,
+            5.492,
+            5.606
+          ]
+        }
+      },
+      "small/status": {
+        "fresh_cli": {
+          "p50_ms": 308.906,
+          "p95_ms": 317.865,
+          "samples_ms": [
+            292.628,
+            317.865,
+            308.906
+          ]
+        },
+        "warm_mcp_handler": {
+          "p50_ms": 5.777,
+          "p95_ms": 6.403,
+          "samples_ms": [
+            4.937,
+            5.777,
+            6.403
+          ]
+        }
+      }
+    },
+    "benchmark": "standalone_read_cold_start",
+    "fresh_threshold_noop": {
+      "large/item/4030": {
+        "age_s": 15246,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "large/item/4031": {
+        "age_s": 15192,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "large/related/4030": {
+        "age_s": 15249,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "large/related/4031": {
+        "age_s": 15193,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "large/similar/4030": {
+        "age_s": 15262,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "large/similar/4031": {
+        "age_s": 15199,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "large/sql": {
+        "age_s": 15313,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "large/status": {
+        "age_s": 15311,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "small/item/111": {
+        "age_s": 14941,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "small/item/114": {
+        "age_s": 14949,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "small/related/111": {
+        "age_s": 14943,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "small/related/114": {
+        "age_s": 14950,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "small/similar/111": {
+        "age_s": 14945,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "small/similar/114": {
+        "age_s": 14952,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "small/sql": {
+        "age_s": 14957,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      },
+      "small/status": {
+        "age_s": 14955,
+        "no_refresh": true,
+        "threshold_s": 9223372036854775807
+      }
+    },
+    "large": {
+      "item_count": 4033,
+      "repo": "zaxbyhub/opencode-swarm",
+      "snapshot_sha256": "3b19d866c5c235212b1836160e134af8e0fd6756308a3b4eb2afdfaaceb66c4d",
+      "verified_numbers": [
+        4031,
+        4030
+      ]
+    },
+    "output_bytes": {
+      "large/item/4030": {
+        "fresh_cli": {
+          "median_bytes": 9279,
+          "samples": [
+            9279,
+            9279,
+            9279
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 7633,
+          "samples": [
+            7633,
+            7633,
+            7633
+          ]
+        }
+      },
+      "large/item/4031": {
+        "fresh_cli": {
+          "median_bytes": 8403,
+          "samples": [
+            8403,
+            8403,
+            8403
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 6899,
+          "samples": [
+            6899,
+            6899,
+            6899
+          ]
+        }
+      },
+      "large/related/4030": {
+        "fresh_cli": {
+          "median_bytes": 3629,
+          "samples": [
+            3629,
+            3629,
+            3629
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 2354,
+          "samples": [
+            2354,
+            2354,
+            2354
+          ]
+        }
+      },
+      "large/related/4031": {
+        "fresh_cli": {
+          "median_bytes": 3326,
+          "samples": [
+            3326,
+            3326,
+            3326
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 2155,
+          "samples": [
+            2155,
+            2155,
+            2155
+          ]
+        }
+      },
+      "large/similar/4030": {
+        "fresh_cli": {
+          "median_bytes": 53098,
+          "samples": [
+            53098,
+            53098,
+            53098
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 23371,
+          "samples": [
+            23371,
+            23371,
+            23371
+          ]
+        }
+      },
+      "large/similar/4031": {
+        "fresh_cli": {
+          "median_bytes": 65870,
+          "samples": [
+            65870,
+            65870,
+            65870
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 30957,
+          "samples": [
+            30957,
+            30957,
+            30957
+          ]
+        }
+      },
+      "large/sql": {
+        "fresh_cli": {
+          "median_bytes": 438,
+          "samples": [
+            438,
+            438,
+            438
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 328,
+          "samples": [
+            328,
+            328,
+            328
+          ]
+        }
+      },
+      "large/status": {
+        "fresh_cli": {
+          "median_bytes": 1870,
+          "samples": [
+            1870,
+            1870,
+            1870
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 1228,
+          "samples": [
+            1228,
+            1228,
+            1228
+          ]
+        }
+      },
+      "small/item/111": {
+        "fresh_cli": {
+          "median_bytes": 6110,
+          "samples": [
+            6110,
+            6110,
+            6110
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 4972,
+          "samples": [
+            4972,
+            4972,
+            4972
+          ]
+        }
+      },
+      "small/item/114": {
+        "fresh_cli": {
+          "median_bytes": 6160,
+          "samples": [
+            6160,
+            6160,
+            6160
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 4814,
+          "samples": [
+            4814,
+            4814,
+            4814
+          ]
+        }
+      },
+      "small/related/111": {
+        "fresh_cli": {
+          "median_bytes": 2984,
+          "samples": [
+            2984,
+            2984,
+            2984
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 1961,
+          "samples": [
+            1961,
+            1961,
+            1961
+          ]
+        }
+      },
+      "small/related/114": {
+        "fresh_cli": {
+          "median_bytes": 3788,
+          "samples": [
+            3788,
+            3788,
+            3788
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 2497,
+          "samples": [
+            2497,
+            2497,
+            2497
+          ]
+        }
+      },
+      "small/similar/111": {
+        "fresh_cli": {
+          "median_bytes": 64457,
+          "samples": [
+            64457,
+            64457,
+            64457
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 29518,
+          "samples": [
+            29518,
+            29518,
+            29518
+          ]
+        }
+      },
+      "small/similar/114": {
+        "fresh_cli": {
+          "median_bytes": 65693,
+          "samples": [
+            65693,
+            65693,
+            65693
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 30040,
+          "samples": [
+            30040,
+            30040,
+            30040
+          ]
+        }
+      },
+      "small/sql": {
+        "fresh_cli": {
+          "median_bytes": 429,
+          "samples": [
+            429,
+            429,
+            429
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 319,
+          "samples": [
+            319,
+            319,
+            319
+          ]
+        }
+      },
+      "small/status": {
+        "fresh_cli": {
+          "median_bytes": 1824,
+          "samples": [
+            1824,
+            1824,
+            1824
+          ]
+        },
+        "warm_mcp_handler": {
+          "median_bytes": 1182,
+          "samples": [
+            1182,
+            1182,
+            1182
+          ]
+        }
+      }
+    },
+    "parity": {
+      "large/item/4030": true,
+      "large/item/4031": true,
+      "large/related/4030": true,
+      "large/related/4031": true,
+      "large/similar/4030": true,
+      "large/similar/4031": true,
+      "large/sql": true,
+      "large/status": true,
+      "small/item/111": true,
+      "small/item/114": true,
+      "small/related/111": true,
+      "small/related/114": true,
+      "small/similar/111": true,
+      "small/similar/114": true,
+      "small/sql": true,
+      "small/status": true
+    },
+    "read_only": true,
+    "repeat": 3,
+    "sample_caveat": "nearest-rank p95; 3-5 trials are directional, not stable tail estimates",
+    "small": {
+      "item_count": 126,
+      "repo": "zaxbyhub/zaxbygraph",
+      "snapshot_sha256": "28107df26a0e3927499a52dcc088b13aa782458ad0d78aa6c8a744714d259e7e",
+      "verified_numbers": [
+        111,
+        114
+      ]
+    },
+    "sql_representation": "CLI sql defaults to object rows while MCP sql returns positional row arrays; CLI is invoked with --rows array so parity compares the same columns and positional row values. Envelope identity/freshness metadata and encoded sizes remain distinct; parity compares data payloads.",
+    "startup_only": {
+      "command": "python -m zaxbygraph --help",
+      "output_bytes_median": 4526,
+      "p50_ms": 586.611,
+      "p95_ms": 1175.526,
+      "samples_ms": [
+        586.611,
+        1175.526,
+        479.248
+      ]
+    },
+    "surface_note": "fresh_cli starts a new Python process per sample; warm_mcp_handler excludes stdio transport and process startup. CLI byte counts are stdout JSON; MCP byte counts are canonical envelope JSON."
+  }
+}
