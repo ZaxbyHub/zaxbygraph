@@ -1648,6 +1648,8 @@ def cmd_resolve_ref(args: argparse.Namespace) -> int:
         return emit_failure(args, 1, f"store unreadable: {exc}", slug=repo,
                             db_path=db_path, code_key="store_unreadable")
     try:
+        # Keep envelope freshness in the same read snapshot as the resolver.
+        conn.execute("BEGIN")
         if args.list:
             data = list_references(conn, args.number, repo=repo, host=host, limit=args.limit)
             truncated = bool(data.get("truncated", False))

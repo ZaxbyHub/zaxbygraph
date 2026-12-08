@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from zaxbygraph.db import open_existing
@@ -276,6 +278,20 @@ def _validate_source_store(conn: sqlite3.Connection, repo: str) -> None:
         raise NoCorpusError(f"no graph for {repo}; run zaxbygraph sync --repo {repo}")
 
 
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection) -> Iterator[None]:
+    """Keep related reads consistent without ending a caller's transaction."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
 def _resolution_payload(
     conn: sqlite3.Connection,
     ref: Reference,
@@ -319,11 +335,12 @@ def _resolution_payload(
         if not same_source:
             target = open_existing(destination)
             owns_target = True
-        base["store"] = "ok"
-        base["freshness"]["destination"] = _freshness(target, ref.repo)
-        base["item"] = _item_payload(target, ref.repo, ref.number)
-        base["found"] = base["item"] is not None
-        return base
+        with _read_snapshot(target):
+            base["store"] = "ok"
+            base["freshness"]["destination"] = _freshness(target, ref.repo)
+            base["item"] = _item_payload(target, ref.repo, ref.number)
+            base["found"] = base["item"] is not None
+            return base
     except (OSError, RuntimeError, sqlite3.Error) as exc:
         base["store"] = "store_unreadable"
         base["store_error"] = str(exc)
@@ -346,28 +363,29 @@ def resolve_reference(
     """Resolve one stored foreign reference to destination cache state only."""
     page_size = _positive_limit(limit)
     parsed = parse_reference(ref)
-    source_host, source_repo = _source_identity(conn, repo, host)
-    _validate_source_store(conn, source_repo)
-    source_freshness = _freshness(conn, source_repo)
-    if not _has_edge_source(conn):
-        return _unsupported_source_schema(
-            parsed.host, parsed.repo, parsed.number, source_freshness, mode="resolve"
+    with _read_snapshot(conn):
+        source_host, source_repo = _source_identity(conn, repo, host)
+        _validate_source_store(conn, source_repo)
+        source_freshness = _freshness(conn, source_repo)
+        if not _has_edge_source(conn):
+            return _unsupported_source_schema(
+                parsed.host, parsed.repo, parsed.number, source_freshness, mode="resolve"
+            )
+        canonical_id = f"{parsed.repo}#{parsed.number}"
+        source_refs, total_distinct, truncated = _reference_edge_page(
+            conn, source_repo, canonical_id, page_size
         )
-    canonical_id = f"{parsed.repo}#{parsed.number}"
-    source_refs, total_distinct, truncated = _reference_edge_page(
-        conn, source_repo, canonical_id, page_size
-    )
-    canonical_path = store_db_path(parsed.host, parsed.repo)
-    if (parsed.host, parsed.repo) == (source_host, source_repo):
-        destination = canonical_path
-    elif canonical_path.exists():
-        destination = canonical_path
-    else:
-        destination = _legacy_destination(parsed.host, parsed.repo)
-    return _resolution_payload(
-        conn, parsed, source_host, source_repo, destination, source_freshness,
-        source_refs, total_distinct, truncated,
-    )
+        canonical_path = store_db_path(parsed.host, parsed.repo)
+        if (parsed.host, parsed.repo) == (source_host, source_repo):
+            destination = canonical_path
+        elif canonical_path.exists():
+            destination = canonical_path
+        else:
+            destination = _legacy_destination(parsed.host, parsed.repo)
+        return _resolution_payload(
+            conn, parsed, source_host, source_repo, destination, source_freshness,
+            source_refs, total_distinct, truncated,
+        )
 
 
 def _positive_limit(limit: int) -> int:
@@ -388,98 +406,99 @@ def list_references(
     if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= 2**63 - 1:
         raise ValueError("number must be a positive signed 64-bit integer")
     page_size = _positive_limit(limit)
-    source_host, source_repo = _source_identity(conn, repo, host)
-    _validate_source_store(conn, source_repo)
-    local_id = str(number)
-    item = conn.execute(
-        "SELECT 1 FROM items WHERE lower(repo) = ? AND number = ? LIMIT 1",
-        (source_repo, number),
-    ).fetchone()
-    if item is None:
-        raise LookupError(f"item #{number} is not stored in {source_repo}")
-    if not _has_edge_source(conn):
-        return _unsupported_source_schema(
-            source_host, source_repo, number, _freshness(conn, source_repo), mode="list"
+    with _read_snapshot(conn):
+        source_host, source_repo = _source_identity(conn, repo, host)
+        _validate_source_store(conn, source_repo)
+        local_id = str(number)
+        item = conn.execute(
+            "SELECT 1 FROM items WHERE lower(repo) = ? AND number = ? LIMIT 1",
+            (source_repo, number),
+        ).fetchone()
+        if item is None:
+            raise LookupError(f"item #{number} is not stored in {source_repo}")
+        if not _has_edge_source(conn):
+            return _unsupported_source_schema(
+                source_host, source_repo, number, _freshness(conn, source_repo), mode="list"
+            )
+        candidate = (
+            "SELECT e.id, CASE WHEN e.src_type = 'item' AND lower(e.src_id) = ? "
+            "THEN e.dst_id ELSE e.src_id END AS ref_id, e.rel, e.source, e.evidence "
+            "FROM edges AS e WHERE lower(e.repo) = ? AND "
+            "((e.src_type = 'item' AND lower(e.src_id) = ?) OR "
+            "(e.dst_type = 'item' AND lower(e.dst_id) = ?)) AND "
+            "((e.src_type = 'item' AND lower(e.src_id) = ? AND e.dst_type = 'item') OR "
+            "(e.dst_type = 'item' AND lower(e.dst_id) = ? AND e.src_type = 'item')) AND "
+            "instr(CASE WHEN e.src_type = 'item' AND lower(e.src_id) = ? "
+            "THEN e.dst_id ELSE e.src_id END, '/') > 0 AND "
+            "instr(CASE WHEN e.src_type = 'item' AND lower(e.src_id) = ? "
+            "THEN e.dst_id ELSE e.src_id END, '#') > 0 AND "
+            "lower(CASE WHEN e.src_type = 'item' AND lower(e.src_id) = ? "
+            "THEN e.dst_id ELSE e.src_id END) != ?"
         )
-    candidate = (
-        "SELECT e.id, CASE WHEN e.src_type = 'item' AND lower(e.src_id) = ? "
-        "THEN e.dst_id ELSE e.src_id END AS ref_id, e.rel, e.source, e.evidence "
-        "FROM edges AS e WHERE lower(e.repo) = ? AND "
-        "((e.src_type = 'item' AND lower(e.src_id) = ?) OR "
-        "(e.dst_type = 'item' AND lower(e.dst_id) = ?)) AND "
-        "((e.src_type = 'item' AND lower(e.src_id) = ? AND e.dst_type = 'item') OR "
-        "(e.dst_type = 'item' AND lower(e.dst_id) = ? AND e.src_type = 'item')) AND "
-        "instr(CASE WHEN e.src_type = 'item' AND lower(e.src_id) = ? "
-        "THEN e.dst_id ELSE e.src_id END, '/') > 0 AND "
-        "instr(CASE WHEN e.src_type = 'item' AND lower(e.src_id) = ? "
-        "THEN e.dst_id ELSE e.src_id END, '#') > 0 AND "
-        "lower(CASE WHEN e.src_type = 'item' AND lower(e.src_id) = ? "
-        "THEN e.dst_id ELSE e.src_id END) != ?"
-    )
-    params = (local_id, source_repo, local_id, local_id, local_id, local_id,
-              local_id, local_id, local_id, f"{source_repo}#{number}")
-    cte = (
-        "WITH candidates AS (" + candidate + "), valid AS ("
-        "SELECT * FROM candidates WHERE "
-        "length(ref_id) - length(replace(ref_id, '/', '')) = 1 AND "
-        "length(ref_id) - length(replace(ref_id, '#', '')) = 1 AND "
-        "instr(ref_id, char(0)) = 0 AND "
-        "instr(ref_id, '/') > 1 AND "
-        "instr(ref_id, '#') > instr(ref_id, '/') + 1 AND "
-        "instr(ref_id, '#') < length(ref_id) AND "
-        "substr(ref_id, 1, instr(ref_id, '/') - 1) NOT GLOB '*[^A-Za-z0-9_.-]*' AND "
-        "substr(ref_id, 1, instr(ref_id, '/') - 1) NOT IN ('.', '..') AND "
-        "substr(ref_id, instr(ref_id, '/') + 1, "
-        "instr(ref_id, '#') - instr(ref_id, '/') - 1) NOT GLOB '*[^A-Za-z0-9_.-]*' AND "
-        "substr(ref_id, instr(ref_id, '/') + 1, "
-        "instr(ref_id, '#') - instr(ref_id, '/') - 1) NOT IN ('.', '..') AND "
-        "substr(ref_id, instr(ref_id, '#') + 1) NOT GLOB '*[^0-9]*' AND "
-        "substr(ref_id, instr(ref_id, '#') + 1, 1) != '0' AND "
-        "length(substr(ref_id, instr(ref_id, '#') + 1)) BETWEEN 1 AND 10 AND "
-        "CAST(substr(ref_id, instr(ref_id, '#') + 1) AS INTEGER) > 0 AND "
-        "lower(ref_id) != ?"
-        "), ranked AS ("
-        "SELECT ref_id, rel, source, evidence, id, "
-        "ROW_NUMBER() OVER (PARTITION BY lower(ref_id) ORDER BY id) AS rank "
-        "FROM valid"
-        "), first_edges AS (SELECT * FROM ranked WHERE rank = 1) "
-    )
-    params = (*params, f"{source_repo}#{number}")
-    total = conn.execute(
-        cte + "SELECT COUNT(*) FROM first_edges", params
-    ).fetchone()[0]
-    rows = conn.execute(
-        cte + "SELECT ref_id, rel, source, evidence FROM first_edges "
-        "ORDER BY ref_id COLLATE NOCASE, ref_id LIMIT ?",
-        (*params, page_size + 1),
-    ).fetchall()
-    references = []
-    for row in rows[:page_size]:
-        ref_id = row["ref_id"]
-        owner_repo, number_text = ref_id.rsplit("#", 1)
-        references.append({
-            "ref": ref_id,
-            "repo": owner_repo.lower(),
-            "number": int(number_text),
-            "rel": row["rel"],
-            "source": row["source"],
-            "evidence": row["evidence"],
-        })
-    current_item = _item_payload(conn, source_repo, number)
-    return {
-        "found": True,
-        "host": source_host,
-        "mode": "list",
-        "number": number,
-        "repo": source_repo,
-        "store": "ok",
-        "store_error": None,
-        "item": current_item,
-        "freshness": {
-            "source": _freshness(conn, source_repo),
-            "destination": {"synced_at": None, "complete": None},
-        },
-        "refs": references,
-        "total_distinct": int(total),
-        "truncated": int(total) > page_size,
-    }
+        params = (local_id, source_repo, local_id, local_id, local_id, local_id,
+                  local_id, local_id, local_id, f"{source_repo}#{number}")
+        cte = (
+            "WITH candidates AS (" + candidate + "), valid AS ("
+            "SELECT * FROM candidates WHERE "
+            "length(ref_id) - length(replace(ref_id, '/', '')) = 1 AND "
+            "length(ref_id) - length(replace(ref_id, '#', '')) = 1 AND "
+            "instr(ref_id, char(0)) = 0 AND "
+            "instr(ref_id, '/') > 1 AND "
+            "instr(ref_id, '#') > instr(ref_id, '/') + 1 AND "
+            "instr(ref_id, '#') < length(ref_id) AND "
+            "substr(ref_id, 1, instr(ref_id, '/') - 1) NOT GLOB '*[^A-Za-z0-9_.-]*' AND "
+            "substr(ref_id, 1, instr(ref_id, '/') - 1) NOT IN ('.', '..') AND "
+            "substr(ref_id, instr(ref_id, '/') + 1, "
+            "instr(ref_id, '#') - instr(ref_id, '/') - 1) NOT GLOB '*[^A-Za-z0-9_.-]*' AND "
+            "substr(ref_id, instr(ref_id, '/') + 1, "
+            "instr(ref_id, '#') - instr(ref_id, '/') - 1) NOT IN ('.', '..') AND "
+            "substr(ref_id, instr(ref_id, '#') + 1) NOT GLOB '*[^0-9]*' AND "
+            "substr(ref_id, instr(ref_id, '#') + 1, 1) != '0' AND "
+            "length(substr(ref_id, instr(ref_id, '#') + 1)) BETWEEN 1 AND 10 AND "
+            "CAST(substr(ref_id, instr(ref_id, '#') + 1) AS INTEGER) > 0 AND "
+            "lower(ref_id) != ?"
+            "), ranked AS ("
+            "SELECT ref_id, rel, source, evidence, id, "
+            "ROW_NUMBER() OVER (PARTITION BY lower(ref_id) ORDER BY id) AS rank "
+            "FROM valid"
+            "), first_edges AS (SELECT * FROM ranked WHERE rank = 1) "
+        )
+        params = (*params, f"{source_repo}#{number}")
+        total = conn.execute(
+            cte + "SELECT COUNT(*) FROM first_edges", params
+        ).fetchone()[0]
+        rows = conn.execute(
+            cte + "SELECT ref_id, rel, source, evidence FROM first_edges "
+            "ORDER BY ref_id COLLATE NOCASE, ref_id LIMIT ?",
+            (*params, page_size + 1),
+        ).fetchall()
+        references = []
+        for row in rows[:page_size]:
+            ref_id = row["ref_id"]
+            owner_repo, number_text = ref_id.rsplit("#", 1)
+            references.append({
+                "ref": ref_id,
+                "repo": owner_repo.lower(),
+                "number": int(number_text),
+                "rel": row["rel"],
+                "source": row["source"],
+                "evidence": row["evidence"],
+            })
+        current_item = _item_payload(conn, source_repo, number)
+        return {
+            "found": True,
+            "host": source_host,
+            "mode": "list",
+            "number": number,
+            "repo": source_repo,
+            "store": "ok",
+            "store_error": None,
+            "item": current_item,
+            "freshness": {
+                "source": _freshness(conn, source_repo),
+                "destination": {"synced_at": None, "complete": None},
+            },
+            "refs": references,
+            "total_distinct": int(total),
+            "truncated": int(total) > page_size,
+        }

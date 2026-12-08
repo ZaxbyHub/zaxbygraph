@@ -1234,6 +1234,8 @@ def _tool_resolve_ref(arguments: dict, ctx) -> dict:
     except sqlite3.Error as exc:
         raise ToolError("store_unreadable", str(exc), slug=slug, db_path=db_path) from None
     try:
+        # Keep envelope freshness in the same read snapshot as the resolver.
+        conn.execute("BEGIN")
         state = conn.execute(
             "SELECT * FROM sync_state WHERE lower(repo) = ?", (slug.lower(),)
         ).fetchone()

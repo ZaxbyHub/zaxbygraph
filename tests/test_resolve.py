@@ -7,6 +7,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -75,6 +76,66 @@ class ResolveReferenceTests(unittest.TestCase):
         conn.execute(f"PRAGMA journal_mode={journal}")
         conn.commit()
         return conn
+
+    def _read_during_edge_removal(self, page_marker, operation):
+        self.src.execute("PRAGMA journal_mode=WAL").fetchone()
+        with closing(connect(self.src_path)) as writer, closing(open_existing(self.src_path)) as reader:
+            def remove_edges(statement):
+                if page_marker in statement:
+                    writer.execute("DELETE FROM edges")
+                    writer.commit()
+
+            reader.set_trace_callback(remove_edges)
+            result = operation(reader)
+            self.assertEqual(writer.execute("SELECT COUNT(*) FROM edges").fetchone()[0], 0)
+            self.assertFalse(reader.in_transaction)
+        return result
+
+    def test_resolve_page_and_total_share_snapshot(self) -> None:
+        result = self._read_during_edge_removal(
+            "SELECT id, src_type, src_id",
+            lambda reader: resolve_reference(reader, "owner/repo-b#5", limit=1),
+        )
+        self.assertEqual(result["total_distinct"], 2)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(result["refs"]), 1)
+
+    def test_list_page_and_total_share_snapshot(self) -> None:
+        result = self._read_during_edge_removal(
+            "ORDER BY ref_id COLLATE NOCASE",
+            lambda reader: list_references(reader, 17, limit=1),
+        )
+        self.assertEqual(result["total_distinct"], 1)
+        self.assertFalse(result["truncated"])
+        self.assertEqual(len(result["refs"]), 1)
+
+    def test_destination_item_and_freshness_share_snapshot(self) -> None:
+        dst_path = store_db_path("github.com", "owner/repo-b")
+        with closing(self._build(
+            dst_path, "owner/repo-b", [(201, 5, "original title")], journal="WAL",
+        )) as writer, closing(open_existing(dst_path)) as reader:
+            def refresh_destination(statement):
+                if "FROM items" in statement:
+                    writer.execute("UPDATE items SET title = 'updated title'")
+                    writer.execute("UPDATE sync_state SET last_incr_sync_at = '2025-02-01T00:00:00Z'")
+                    writer.commit()
+
+            reader.set_trace_callback(refresh_destination)
+            with mock.patch("zaxbygraph.resolve.open_existing", return_value=reader):
+                result = resolve_reference(self.src, "owner/repo-b#5")
+            self.assertEqual(writer.execute("SELECT title FROM items").fetchone()[0], "updated title")
+        self.assertEqual(result["freshness"]["destination"]["synced_at"], "2025-01-02T00:00:00Z")
+        self.assertEqual(result["item"]["title"], "original title")
+
+    def test_resolver_preserves_existing_transaction(self) -> None:
+        self.src.execute("BEGIN")
+        try:
+            self.src.execute("DELETE FROM edges")
+            self.assertEqual(resolve_reference(self.src, "owner/repo-b#5")["refs"], [])
+            self.assertTrue(self.src.in_transaction)
+        finally:
+            self.src.rollback()
+        self.assertEqual(len(resolve_reference(self.src, "owner/repo-b#5")["refs"]), 2)
 
     def test_parse_reference_canonicalizes_slug_and_host(self) -> None:
         cases = (
