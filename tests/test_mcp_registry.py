@@ -28,6 +28,7 @@ CLI_TO_SURFACE = {
     "search": "search",
     "item": "get_item",
     "related": "related",
+    "resolve-ref": "resolve_ref",
     "path": "path",
     "overlap": "pr_overlap",
     "file-history": "file_history",
@@ -66,8 +67,8 @@ CLI_TO_SURFACE = {
     "snapshot": "documented-gap: snapshot transport (issue #34); MCP surfacing is a future lane",
     # First use and packaged-skill maintenance (issue #73): init drives gh
     # and the first sync from a shell; skill prints/installs/checks the
-    # packaged skill file. Both are human-workflow surfaces - the MCP tool
-    # list is unchanged (C14's digest pins it).
+    # packaged skill file. These are human-workflow surfaces; #113 adds the
+    # read-only resolve_ref tool.
     "init": "documented-gap: first-use bootstrap (issue #73); gh preflight + first sync + MCP line from a shell",
     "skill": "documented-gap: packaged-skill maintenance (issue #73); print/install/check from a shell",
 }
@@ -80,6 +81,7 @@ TOOL_TO_CLI = {
     "search": "search",
     "get_item": "item",
     "related": "related",
+    "resolve_ref": "resolve-ref",
     "path": "path",
     "pr_overlap": "overlap",
     "file_history": "file-history",

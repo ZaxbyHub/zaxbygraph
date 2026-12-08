@@ -195,6 +195,30 @@ class _SweepCase(unittest.TestCase):
         return data.get("data_keys") or []
 
     def _run_command(self, command: str, tail: list[str], repo_override: bool, dead_gh: bool = False):
+        if command == "resolve-ref":
+            from zaxbygraph.db import connect, init_schema
+            from zaxbygraph.store import bump_watermark, upsert_item_row
+            from fixtures import issue
+
+            destination = Path(self._td.name) / "resolver-destination.db"
+            conn = connect(destination)
+            init_schema(conn)
+            upsert_item_row(conn, "owner/remote", issue(5, title="remote output contract item"), "issue")
+            bump_watermark(conn, "owner/remote", "2025-01-01T00:00:00Z")
+            conn.execute("UPDATE sync_state SET last_full_sync_at=? WHERE repo=?",
+                         ("2025-01-02T00:00:00Z", "owner/remote"))
+            conn.commit()
+            conn.close()
+            from zaxbygraph.paths import store_db_path
+            canonical = store_db_path("github.com", "owner/remote")
+            canonical.parent.mkdir(parents=True, exist_ok=True)
+            canonical.write_bytes(destination.read_bytes())
+            source = connect(self.db)
+            from zaxbygraph.store import insert_edge
+            insert_edge(source, REPO, ("item", "owner/remote#5", "cross_referenced", "item", "1",
+                                      "timeline output contract evidence", "timeline"))
+            source.commit()
+            source.close()
         argv = [command, *tail, *self.base]
         if repo_override:
             argv += ["--repo", "acme/other-never-synced"]

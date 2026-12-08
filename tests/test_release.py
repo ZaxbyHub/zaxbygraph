@@ -80,8 +80,8 @@ from zaxbygraph.sync import sync_repo
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-#: sha256 over ','.join(sorted(tool names)) for the 20-tool registry that
-#: ships with schema v12 (computed at 5b41510). Structured release pins
+#: sha256 over ','.join(sorted(tool names)) for each recorded registry that
+#: ships with schema v12 (the 20-tool digest is pinned above). Structured release pins
 #: (plan-critic round 1): version -> (schema_version, toolset_digest) —
 #: a tool-list change must ship with a version bump + CHANGELOG entry and
 #: the new row recorded here.
@@ -117,6 +117,10 @@ RELEASE_PINS: dict[str, tuple[int, str]] = {
     "0.6.3": (
         12,
         "0eb4be5f40db5a88b8ffe9aaff1591a9063197a3361ded7c9ab44af544b8a9fc",
+    ),
+    "0.8.0": (
+        13,
+        "eaea70c3f7908cb56ae4b527fdf5f41b26bb10fd2c5d902b2701a46e245c787b",
     ),
 }
 #: Back-compat alias for the digest-only membership check.

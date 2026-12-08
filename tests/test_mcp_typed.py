@@ -17,8 +17,9 @@ AC1 tools/list: every tool dict declares an `outputSchema` dict
 dict whose `readOnlyHint` is a boolean - True for every read tool, and
 not True for the writing tools ("sync" mutates the store; "claim" and
 "release", since issues #77/#74, write GitHub comments through gh —
-absent-on-a-writing-tool reads as False). The registry is exactly the 21
-tools of the extended surface (16 plus claim/release/pr_guard/claims/changes).
+absent-on-a-writing-tool reads as False). The registry is exactly the 22
+tools of the combined surface (21 through issue #110 plus issue #113's
+bounded reference resolver).
 
 AC2 tools/call: every result carries `structuredContent` equal to
 json.loads(content[0]["text"]) - the CLI JSON envelope
@@ -59,14 +60,14 @@ from zaxbygraph.sync import sync_repo
 
 import zaxbygraph.mcp_server as mcp_server  # noqa: F401  (base-leg guard)
 
-#: AC1: the exact extended typed-tool surface tools/list must advertise
-#: (16 tools through issue #32; +4 for the claim lifecycle, issues #77/#74;
-#: +1 cursor-based changes reader).
+#: AC1: the exact typed-tool surface tools/list must advertise
+#: (21 tools through the change feed, plus issue #113's bounded resolver).
 EXPECTED_TOOLS = {
     "changes",
     "graph_status",
     "search",
     "get_item",
+    "resolve_ref",
     "related",
     "path",
     "pr_overlap",
@@ -86,8 +87,8 @@ EXPECTED_TOOLS = {
     "claims",
 }
 
-#: AC1 (issues #77/#74): the per-tool readOnlyHint map. Every tool not
-#: listed here declares readOnlyHint TRUE. The writing tools are False:
+#: AC1 (issues #77/#74/#113): the per-tool readOnlyHint map. Every tool not
+#: listed here, including resolve_ref, declares readOnlyHint TRUE. The writing tools are False:
 #: sync mutates the store; claim/release write GitHub comments (never the
 #: store). A name-derived rule would regress this — the map is explicit.
 WRITE_HINT_TOOLS = {"sync", "claim", "release"}
@@ -173,8 +174,8 @@ class TestMcpTypedToolSurface(unittest.TestCase):
 
     def test_tools_declare_schema_and_annotations(self) -> None:
         """AC1: every tool declares an outputSchema dict and annotations
-        with a correct readOnlyHint; the registry is exactly 21 tools
-        (16 through issue #32, +4 claim tools with issues #77/#74, +changes).
+        with a correct readOnlyHint; the registry is exactly 22 tools
+        (21 through issue #110, plus issue #113's bounded resolver).
 
         RED at base (no outputSchema, no annotations, 11 tools); GREEN
         after the fix pins the typed surface."""
@@ -189,15 +190,15 @@ class TestMcpTypedToolSurface(unittest.TestCase):
             # broken list (pr49 review PRR-026).
             self.assertEqual(
                 len(tools),
-                21,
-                "AC1 registry cardinality: tools/list must advertise exactly 21 "
+                22,
+                "AC1 registry cardinality: tools/list must advertise exactly 22 "
                 f"tool entries (a duplicate entry would inflate the list); got "
                 f"{len(tools)}: {names}",
             )
             self.assertEqual(
                 names,
                 EXPECTED_TOOLS,
-                "AC1 registry drift: tools/list must advertise exactly the 21-tool "
+                "AC1 registry drift: tools/list must advertise exactly the 22-tool "
                 f"registry; missing={sorted(EXPECTED_TOOLS - names)} "
                 f"extra={sorted(names - EXPECTED_TOOLS)}",
             )

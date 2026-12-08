@@ -69,7 +69,14 @@ from zaxbygraph.derive import BRIEF_BATCH_MAX, ConfigError as DeriveConfigError
 from zaxbygraph.claims import ConfigError as ClaimsConfigError
 from zaxbygraph.github import GhApiSource as GhRestSource
 from zaxbygraph.graphql import GraphQLSource as GhApiSource
-from zaxbygraph.paths import resolve_db
+from zaxbygraph.paths import resolve_db, store_db_path
+from zaxbygraph.resolve import (
+    NoCorpusError,
+    _source_repo,
+    list_references,
+    parse_reference,
+    resolve_reference,
+)
 from zaxbygraph.query import (
     apply_item_bounds,
     _clamp_limit,
@@ -93,7 +100,7 @@ from zaxbygraph.query import (
     UnknownFilePathError,
     what_closed,
 )
-from zaxbygraph.repo import DEFAULT_HOST, RepoError, remote_info, validate_slug
+from zaxbygraph.repo import DEFAULT_HOST, RepoError, _clean_host, remote_info, validate_slug
 from zaxbygraph.schema_notes import describe_schema
 from zaxbygraph.sync import acquire_sync_lock, read_lock_observer, sync_repo
 
@@ -661,19 +668,9 @@ def _roots_slugs(ctx) -> list[tuple[str, str]]:
         return pairs
 
 
-def _resolve_target(arguments: dict, ctx) -> tuple[str, Path]:
-    """(slug, db_path) for a tool call; raises ToolError on failure.
-
-    Resolution order: explicit repo argument > the server --repo pin >
-    MCP roots (only for a session whose client declared the roots
-    capability at initialize — issue #71 C4) > the server cwd's git
-    origin — then the same store-first resolve_db chain the CLI uses, so
-    a linked worktree and its main checkout resolve one DB and reads
-    never create. The database itself is operator-pinned (--db /
-    ZAXBYGRAPH_DB); tool calls cannot choose it. On the modern
-    (2026-07-28) path the roots round-trip never runs: a repo-less,
-    un-pinned call raises _InputRequired so the dispatcher answers an
-    InputRequiredResult naming repo."""
+def _resolve_target_with_host(arguments: dict, ctx) -> tuple[str, str, Path]:
+    """Resolve a tool call to ``(host, slug, db_path)`` (issue #113)."""
+    host_defaulted = False
     repo_arg = arguments.get("repo")
     if repo_arg is None:
         repo_arg = ctx.default_repo
@@ -690,6 +687,7 @@ def _resolve_target(arguments: dict, ctx) -> tuple[str, Path]:
                 "bad_request", f"invalid repo argument ({exc})", hint="pass repo as OWNER/REPO"
             ) from exc
         host: str | None = DEFAULT_HOST
+        host_defaulted = True
     elif getattr(ctx, "modern", False):
         # The modern era dropped Roots: never send a server-initiated
         # roots/list. An unresolved repository becomes an InputRequiredResult
@@ -735,10 +733,18 @@ def _resolve_target(arguments: dict, ctx) -> tuple[str, Path]:
         ) from exc
     # Issues #92/#93 AC4: record the resolved identity on the per-call
     # thread-local state (freshness joins at open).
+    _CALL_STATE.host = host or DEFAULT_HOST
+    _CALL_STATE.host_defaulted = host_defaulted
     _CALL_STATE.slug = slug
     _CALL_STATE.db_path = db_path
     _CALL_STATE.freshness = None
     _CALL_STATE.resolved = True
+    return host or DEFAULT_HOST, slug, db_path
+
+
+def _resolve_target(arguments: dict, ctx) -> tuple[str, Path]:
+    """Compatibility wrapper for existing tools that need only slug/path."""
+    resolved_host, slug, db_path = _resolve_target_with_host(arguments, ctx)
     return slug, db_path
 
 
@@ -853,6 +859,7 @@ _CALL_STATE = threading.local()
 
 
 def _reset_call_state() -> None:
+    _CALL_STATE.host = None
     _CALL_STATE.slug = None
     _CALL_STATE.db_path = None
     _CALL_STATE.freshness = None
@@ -861,6 +868,7 @@ def _reset_call_state() -> None:
 
 def _call_state() -> dict:
     return {
+        "host": getattr(_CALL_STATE, "host", None),
         "slug": getattr(_CALL_STATE, "slug", None),
         "db_path": getattr(_CALL_STATE, "db_path", None),
         "freshness": getattr(_CALL_STATE, "freshness", None),
@@ -1156,6 +1164,119 @@ def _tool_get_item(arguments: dict, ctx) -> dict:
             max_reviews=max_reviews,
         ) or truncated
         return _read_envelope(conn, slug, db_path, data, truncated, ctx)
+    finally:
+        conn.close()
+
+
+def _tool_resolve_ref(arguments: dict, ctx) -> dict:
+    """Resolve a foreign reference or list refs without triggering refresh."""
+    ref_value = arguments.get("ref")
+    number_value = arguments.get("number")
+    if (ref_value is None) == (number_value is None):
+        raise ToolError(
+            "bad_request", "resolve_ref needs exactly one of ref or number",
+            hint='try resolve_ref {"ref": "owner/repo#5"} or {"number": 12}',
+        )
+    if ref_value is not None and not isinstance(ref_value, str):
+        raise ToolError("bad_request", "ref must be a string")
+    if ref_value is not None:
+        # Malformed references are request errors even when the source store
+        # is also absent: parse BEFORE any store open so bad input never
+        # masquerades as a missing-cache outcome (impl-review round-1 F2).
+        # The parse runs before the handler's try-block, so translate its
+        # ValueError HERE — the dispatcher's generic handler would otherwise
+        # downgrade it to the runtime code (impl-review round-2 F2).
+        try:
+            parse_reference(ref_value)
+        except ValueError as exc:
+            raise ToolError(
+                "bad_request", f"invalid reference: {exc}",
+                hint="use [host/]owner/repo#N, e.g. owner/repo#5",
+            ) from None
+    if number_value is not None:
+        if isinstance(number_value, bool) or not isinstance(number_value, int) or not 1 <= number_value <= 2**63 - 1:
+            raise ToolError("bad_request", "number must be a positive integer")
+    limit = _int_arg(arguments, "limit", 50)
+    host, slug, db_path = _resolve_target_with_host(arguments, ctx)
+    # A pinned source database is operator-selected. When a call explicitly
+    # supplies only a repo slug, the helper's github.com default is not a
+    # source-host assertion: let the resolver derive identity from the opened
+    # canonical path. The reference's own host remains parsed as usual.
+    # Only a host DEFAULTED from a bare repo slug is non-binding: a host read
+    # from MCP roots or the checkout origin is a real identity assertion and
+    # must still be validated against the pinned store (Stage B R1).
+    db_pinned = bool(ctx.default_db or os.environ.get("ZAXBYGRAPH_DB"))
+    host_defaulted = bool(getattr(_CALL_STATE, "host_defaulted", False))
+    source_host = host
+    if db_pinned and host_defaulted:
+        try:
+            opened_path = Path(db_path).resolve()
+            candidate_host = _clean_host(opened_path.parents[2].name)
+            canonical_path = (
+                Path(store_db_path(candidate_host, slug)).resolve()
+                if candidate_host else None
+            )
+        except (OSError, IndexError, ValueError):
+            pass
+        else:
+            if canonical_path is not None and opened_path == canonical_path:
+                source_host = None
+    try:
+        conn = open_existing(db_path)
+    except FileNotFoundError:
+        raise ToolError(
+            "no_corpus", f"no corpus for {slug}",
+            hint=f"run: zaxbygraph sync --repo {slug}",
+            slug=slug, db_path=db_path,
+        ) from None
+    except RuntimeError as exc:
+        raise ToolError("store_unreadable", str(exc), slug=slug, db_path=db_path) from None
+    except sqlite3.Error as exc:
+        raise ToolError("store_unreadable", str(exc), slug=slug, db_path=db_path) from None
+    try:
+        # Keep envelope freshness in the same read snapshot as the resolver.
+        conn.execute("BEGIN")
+        state = conn.execute(
+            "SELECT * FROM sync_state WHERE lower(repo) = ?", (slug.lower(),)
+        ).fetchone()
+        if state is None:
+            # The shared read contract (README / _read_envelope): a store that
+            # holds OTHER repos but not this one is a wrong-store request
+            # error listing them, one holding only a pre-fold spelling of this
+            # repo points at `doctor --consolidate`, and only a store with no
+            # row for it is no_corpus. The resolver owns that classification
+            # (held inventory = sync_state UNION items); it raises ValueError
+            # (-> bad_request below) for the first two and returns for the third.
+            _source_repo(conn, slug)
+            raise NoCorpusError(f"no corpus for {slug}")
+        _CALL_STATE.freshness = _freshness(conn, slug)
+        if ref_value is not None:
+            data = resolve_reference(conn, ref_value, repo=slug, host=source_host, limit=limit)
+            truncated = bool(data.pop("truncated", False))
+            data["truncated"] = truncated
+        else:
+            data = list_references(conn, number_value, repo=slug, host=source_host, limit=limit)
+            truncated = bool(data.pop("truncated", False))
+            data["truncated"] = truncated
+        fresh = _freshness(conn, slug)
+        envelope = build_envelope(
+            data, conn=None, slug=slug, db_path=db_path,
+            truncated=truncated, freshness=fresh,
+        )
+        if getattr(_CALL_STATE, "resolved", False):
+            _CALL_STATE.freshness = fresh
+        return envelope
+    except NoCorpusError as exc:
+        raise ToolError(
+            "no_corpus", str(exc), hint=f"run: zaxbygraph sync --repo {slug}",
+            slug=slug, db_path=db_path,
+        ) from exc
+    except LookupError as exc:
+        raise ToolError("not_found", str(exc), slug=slug, db_path=db_path) from exc
+    except ValueError as exc:
+        raise ToolError("bad_request", str(exc), slug=slug, db_path=db_path) from exc
+    except sqlite3.Error as exc:
+        raise ToolError("store_unreadable", str(exc), slug=slug, db_path=db_path) from exc
     finally:
         conn.close()
 
@@ -2363,6 +2484,32 @@ _TOOL_SHAPES: dict[str, dict] = {
             ),
         ),
     },
+    "resolve_ref": {
+        "cli": "resolve-ref",
+        "description": "Resolve one repo-qualified foreign item from its canonical local cache, or list an item's bounded foreign references; read-only and one hop (issue #113).",
+        "data_keys": ("found", "freshness", "host", "item", "mode", "number", "refs", "repo", "store", "store_error", "total_distinct", "truncated"),
+        "row_fields": {"refs": ("confidence", "dst_id", "dst_type", "evidence", "id", "number", "ref", "rel", "repo", "source", "src_id", "src_type")},
+        "data": _props(
+            {
+                "found": _BOOL,
+                "freshness": _props({
+                    "source": _props({"synced_at": _STR_NULL, "complete": {"type": ["boolean", "null"]}}),
+                    "destination": _props({"synced_at": _STR_NULL, "complete": {"type": ["boolean", "null"]}}),
+                }, ("source", "destination")),
+                "host": _STR,
+                "item": {"type": ["object", "null"], "additionalProperties": True},
+                "mode": {"type": "string", "enum": ["resolve", "list"]},
+                "number": _INT,
+                "store_error": _STR_NULL,
+                "refs": _open_objects("reference or edge provenance rows"),
+                "repo": _STR,
+                "store": {"type": "string", "enum": ["ok", "no_store", "store_unreadable"]},
+                "total_distinct": _INT,
+                "truncated": _BOOL,
+            },
+            ("found", "freshness", "host", "item", "mode", "number", "refs", "repo", "store", "store_error", "total_distinct", "truncated"),
+        ),
+    },
     "related": {
         "cli": "related",
         "description": "The item's bounded graph neighborhood (node and"
@@ -3304,6 +3451,18 @@ _TOOLS: list[dict] = [
         ),
     },
     {
+        "name": "resolve_ref",
+        "description": "Resolve a repo-qualified foreign reference from the local cache, or list a local item's bounded foreign references; read-only and no refresh",
+        "inputSchema": _schema(
+            {
+                "ref": {"type": "string", "description": "[host/]OWNER/REPO#N; resolve mode"},
+                "number": {"type": "integer", "minimum": 1, "description": "Local item number; list mode"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Reference cap (default 50, maximum 200)"},
+                **_REPO_DB,
+            }
+        ),
+    },
+    {
         "name": "related",
         "description": "One-hop (or deeper) neighborhood of an item in the graph, bounded by a node budget (default 100) and a serialized byte budget",
         "inputSchema": _schema(
@@ -3570,6 +3729,7 @@ _TOOL_HANDLERS = {
     "graph_status": _tool_graph_status,
     "search": _tool_search,
     "get_item": _tool_get_item,
+    "resolve_ref": _tool_resolve_ref,
     "related": _tool_related,
     "path": _tool_path,
     "pr_overlap": _tool_pr_overlap,

@@ -59,6 +59,7 @@ from zaxbygraph.query import (
     what_closed,
 )
 from zaxbygraph.repo import DEFAULT_HOST, RepoError, remote_info, validate_slug
+from zaxbygraph.resolve import NoCorpusError, list_references, parse_reference, resolve_reference
 from zaxbygraph.schema_notes import describe_schema
 from zaxbygraph.sync import (
     SyncError,
@@ -134,7 +135,8 @@ def _freshness(conn: sqlite3.Connection | None, slug: str | None) -> dict:
         return out
     if row is None:
         return out
-    stamps = [s for s in (row["last_full_sync_at"], row["last_incr_sync_at"]) if s]
+    keys = set(row.keys())
+    stamps = [row[key] for key in ("last_full_sync_at", "last_incr_sync_at") if key in keys and row[key]]
     if stamps:
         synced_at = max(stamps)
         out["synced_at"] = synced_at
@@ -143,13 +145,16 @@ def _freshness(conn: sqlite3.Connection | None, slug: str | None) -> dict:
             out["age_s"] = max(0, int((datetime.now(timezone.utc) - parsed).total_seconds()))
         except ValueError:
             out["age_s"] = None
+    pending = (
+        bool(row["full_sync_pending"])
+        if "full_sync_pending" in keys
+        else row["last_full_sync_at"] is None
+    )
     out["complete"] = (
-        not row["full_sync_pending"]
+        not pending
+        and "last_error" in keys
         and row["last_error"] is None
-        and not (
-            "listing_floor_active" in row.keys()
-            and row["listing_floor_active"]
-        )
+        and not ("listing_floor_active" in keys and row["listing_floor_active"])
     )
     return out
 
@@ -292,6 +297,7 @@ _LIST_KEY_BY_COMMAND = {
     "triage": "rows",
     "bundle": "bundles",
     "claims": "claims",
+    "resolve-ref": "refs",
 }
 
 
@@ -1605,6 +1611,73 @@ def cmd_related(args: argparse.Namespace) -> int:
     # Issue #71 C7 / plan CF-D: the bounded expansion reports its own
     # `truncated` data flag; promote it to the envelope like file-history.
     return _run_read_promote_truncated(args, related, args.number, args.depth)
+
+
+def cmd_resolve_ref(args: argparse.Namespace) -> int:
+    """Resolve one foreign reference or list an item's references (issue #113)."""
+    repo: str | None = None
+    db_path: Path | None = None
+    try:
+        repo, host = _resolved_repo(args)
+        if repo is None:
+            raise ValueError("resolve-ref requires a resolved source repository")
+        if args.list:
+            if args.number is None or args.ref is not None:
+                raise ValueError("list mode requires --number N and does not accept REF")
+        elif args.number is not None or args.ref is None:
+            raise ValueError("resolve mode requires REF and does not accept --number")
+        if not args.list:
+            parse_reference(args.ref)
+        db_path, _chain = resolve_db(repo, explicit=args.db, host=host)
+        conn = open_existing(db_path)
+        _note_open(conn, repo, db_path)
+    except (RepoError, ValueError) as exc:
+        return emit_failure(args, 2, str(exc), slug=repo,
+                            db_path=db_path or getattr(args, "db", None),
+                            code_key="bad_request")
+    except FileNotFoundError:
+        return emit_failure(
+            args, 3, f"no graph for {repo}; resolved database: {db_path}; "
+            f"run: zaxbygraph sync --repo {repo}", slug=repo, db_path=db_path,
+            code_key="no_corpus",
+        )
+    except RuntimeError as exc:
+        return emit_failure(args, 2, str(exc), slug=repo, db_path=db_path,
+                            code_key="environment_guard")
+    except sqlite3.Error as exc:
+        return emit_failure(args, 1, f"store unreadable: {exc}", slug=repo,
+                            db_path=db_path, code_key="store_unreadable")
+    try:
+        # Keep envelope freshness in the same read snapshot as the resolver.
+        conn.execute("BEGIN")
+        if args.list:
+            data = list_references(conn, args.number, repo=repo, host=host, limit=args.limit)
+            truncated = bool(data.get("truncated", False))
+        else:
+            data = resolve_reference(conn, args.ref, repo=repo, host=host, limit=args.limit)
+            truncated = bool(data.get("truncated", False))
+        fresh = _freshness(conn, repo)
+        line = _identity_line(conn, repo, db_path)
+    except NoCorpusError as exc:
+        return emit_failure(
+            args, 3, f"{exc}; resolved database: {db_path}; "
+            f"run: zaxbygraph sync --repo {repo}", slug=repo, db_path=db_path,
+            code_key="no_corpus",
+        )
+    except LookupError as exc:
+        return emit_failure(args, 1, str(exc), slug=repo, db_path=db_path,
+                            code_key="not_found")
+    except ValueError as exc:
+        return emit_failure(args, 2, str(exc), slug=repo, db_path=db_path,
+                            code_key="bad_request")
+    except sqlite3.Error as exc:
+        return emit_failure(args, 1, f"store unreadable: {exc}", slug=repo,
+                            db_path=db_path, code_key="store_unreadable")
+    finally:
+        conn.close()
+    emit_result(args, data, slug=repo, db_path=db_path, truncated=truncated,
+                freshness=fresh, identity_line=line)
+    return 0
 
 
 def cmd_churn(args: argparse.Namespace) -> int:
@@ -4147,6 +4220,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("number", type=_positional_number)
     sp.add_argument("--depth", type=int, default=1)
     sp.set_defaults(func=cmd_related)
+
+    sp = sub.add_parser("resolve-ref", help="Resolve or list repo-qualified cross-references")
+    add_common(sp)
+    sp.add_argument("ref", nargs="?", help="Foreign reference [host/]OWNER/REPO#N")
+    sp.add_argument("--number", type=_positional_number, default=None,
+                    help="Local item number for --list mode")
+    sp.add_argument("--list", action="store_true", help="List this item's foreign references")
+    sp.add_argument("--limit", type=int, default=50,
+                    help="Maximum references to return (hard cap 200)")
+    sp.set_defaults(func=cmd_resolve_ref)
 
     sp = sub.add_parser("churn", help="Files ranked by PR touch count")
     add_common(sp, max_age=True)
