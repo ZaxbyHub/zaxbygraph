@@ -57,8 +57,7 @@ class InventoryFeedBoundaryTests(ChangeCursorSupport, unittest.TestCase):
         source.issues[2]["updated_at"] = ts(2000)
         self._sync_numbers(source, 2)
         first_outcome, first = self._assert_terminal_event_or_abstention(cursor, 2)
-        if first_outcome != "detected":
-            return
+        self.assertEqual(first_outcome, "detected", first)
         self.assertFalse(first["has_more"])
 
         # This transaction commits after the first read's SQLite snapshot. Its
@@ -68,8 +67,8 @@ class InventoryFeedBoundaryTests(ChangeCursorSupport, unittest.TestCase):
         self._sync_numbers(source, 1)
         next_cursor = first["next_cursor"]
         second_outcome, second = self._assert_terminal_event_or_abstention(next_cursor, 1)
-        if second_outcome == "detected":
-            self.assertFalse(second["has_more"])
+        self.assertEqual(second_outcome, "detected", second)
+        self.assertFalse(second["has_more"])
 
     def test_cursor_from_replaced_store_requires_reset(self):
         source = self._seed((1, 2))

@@ -180,7 +180,9 @@ class ChangeCursorAuthorizerTests(ChangeCursorSupport, unittest.TestCase):
             conn.execute(
                 "INSERT INTO actors(login, html_url, is_bot) VALUES ('cte-trace', NULL, 0)"
             )
-            self.assertEqual([(table, tracked) for table, tracked, _ in writes], [("actors", True)])
+            # SQLite repeats the outer statement in the trace when epoch
+            # triggers execute. Every observation must still be tracked.
+            self.assertEqual({(table, tracked) for table, tracked, _ in writes}, {("actors", True)})
         finally:
             conn.close()
 

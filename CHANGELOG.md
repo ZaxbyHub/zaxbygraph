@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.9.0]
+
+Revision-safe MCP inventories on schema v14. The 22-tool registry digest
+remains `eaea70c3f7908cb56ae4b527fdf5f41b26bb10fd2c5d902b2701a46e245c787b`.
+
 - **#152 / #153** MCP search, file history and open-item continuation tokens
   are now bound to one store revision and request. Restart the inventory
   when a token expires or the store changes. Sustained sync activity can

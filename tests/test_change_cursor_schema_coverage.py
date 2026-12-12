@@ -35,7 +35,7 @@ NON_ITEM_EVIDENCE_TABLES = {"actors", "edges", "releases"}
 OPERATIONAL_TABLES = {
     "meta", "fetch_log", "sync_state", "change_repos", "change_events",
     "sync_pending", "items_fts", "comments_fts", "reviews_fts",
-    "sqlite_sequence",
+    "sqlite_sequence", "inventory_epoch",
 }
 OPERATIONAL_TABLE_PREFIXES = (
     "items_fts_",
