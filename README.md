@@ -1096,6 +1096,9 @@ refuses device paths (`--out NUL`).
 
 ## MCP server
 
+See [MCP inventory pagination](docs/mcp-inventory-pagination.md) for cursor
+compatibility, restart handling and older stores.
+
 MCP `sql` reports missing tables and columns as `no_such_table` and
 `no_such_column`. Clients that previously matched `runtime` for these
 request errors should also handle the new codes; unknown SQL functions

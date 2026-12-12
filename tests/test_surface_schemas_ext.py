@@ -490,10 +490,9 @@ class SearchHonestyExtTests(unittest.TestCase):
         self.addCleanup(session.stop)
         session.initialize()
         _result, env = tool_envelope(self, session.call_tool("search", {"repo": REPO, "query": "needle sunset", "limit": 20, "cursor": "99"}), "q3")
-        self.assertIs(env.get("ok"), True, f"the MCP paged read must succeed: {env.get('error')!r}")
-        self.assertEqual((env.get("data") or {}).get("items"), [], "fixture: cursor 99 is past all matches")
-        self.assertIs(env.get("truncated"), True, f"MCP search must report the same honest overshoot flag; got truncated={env.get('truncated')!r}")
-        self.assertNotIn("next_cursor", env.get("data") or {}, "an overshoot page must NOT emit next_cursor: str(offset) would repeat the cursor it was handed and trap a while-truncated follower in a self-loop (08b r2)")
+        self.assertIs(env.get("ok"), False, "MCP cannot verify a legacy offset's snapshot")
+        self.assertEqual(env["error"]["code"], "restart_required")
+        self.assertIsNone(env.get("data"))
         session.stop()
 
         # Unit truth table for the shared formula.

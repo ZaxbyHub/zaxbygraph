@@ -22,6 +22,12 @@ CREATE TABLE IF NOT EXISTS actors (
     is_bot   INTEGER NOT NULL DEFAULT 0
 );
 
+-- Equality-only inventory observation identity, shared by all repositories.
+CREATE TABLE IF NOT EXISTS inventory_epoch (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    token BLOB NOT NULL CHECK (typeof(token) = 'blob' AND length(token) = 16)
+);
+
 CREATE TABLE IF NOT EXISTS items (
     id            INTEGER PRIMARY KEY,
     repo          TEXT NOT NULL,

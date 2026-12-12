@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- **#152 / #153** MCP search, file history and open-item continuation tokens
+  are now bound to one store revision and request. Restart the inventory
+  when a token expires or the store changes. Sustained sync activity can
+  require repeated restarts, including refetches with equivalent values.
+  Use a consistent backup for an uninterrupted walk. Sync upgrades older
+  stores before they can serve continuations. See the [MCP inventory
+  pagination guide](docs/mcp-inventory-pagination.md).
 - **#111** `brief N --also M` (and MCP `brief` with `also: [M, ...]`)
   returns up to ten ordered packets, preserving duplicates, from one read
   snapshot. Each packet has its own budget; batch output reports whether any
