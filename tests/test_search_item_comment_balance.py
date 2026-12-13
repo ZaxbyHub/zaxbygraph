@@ -28,7 +28,7 @@ class SearchItemCommentBalanceTests(TempDBTest):
         self.src.add_issue(issue(
             2, title="Unrelated cleanup", body="Routine formatting update.",
         ))
-        self.src.comment_on(2, "I saw AtlasCacheKeyV4 mentioned in another repository.")
+        self.src.comment_on(2, "AtlasCacheKeyV4 appears in another repository.")
         self.sync()
 
         data = self._search("AtlasCacheKeyV4", "--intent", "report", "--match", "literal")
@@ -37,11 +37,13 @@ class SearchItemCommentBalanceTests(TempDBTest):
         self.assertEqual(data["items"][0]["number"], 1)
         self.assertEqual(data["items"][0]["matched_sources"], ["item"])
         self.assertEqual(data["items"][0]["match_kind"], "literal")
-        self.assertNotIn(2, [row["number"] for row in data["items"]])
+        self.assertEqual(data["items"][1]["number"], 2)
+        self.assertEqual(data["items"][1]["matched_sources"], ["comment"])
+        self.assertEqual(data["items"][1]["match_kind"], "literal")
 
     def test_literal_absence_abstains_instead_of_returning_comment_noise(self) -> None:
         self.src.add_issue(issue(3, title="Nothing related", body="No relevant report."))
-        self.src.comment_on(3, "AtlasCacheKeyV4 is unrelated discussion noise.")
+        self.src.comment_on(3, "AtlasCacheKeyV40 is unrelated discussion noise.")
         self.sync()
 
         data = self._search("AtlasCacheKeyV4", "--intent", "report", "--match", "literal")

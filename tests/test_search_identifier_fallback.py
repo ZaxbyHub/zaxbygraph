@@ -44,15 +44,25 @@ class SearchIdentifierFallbackTests(TempDBTest):
         ))
         self.sync()
 
-        broad = self._search(
+        broad_single = self._search(
             "packet_dispatch_route", "--intent", "report", "--match", "broad",
         )
-        self.assertEqual(broad["match_policy"], "broad")
-        by_number = {row["number"]: row for row in broad["items"]}
-        self.assertEqual(by_number[1]["match_kind"], "expanded")
-        self.assertEqual(by_number[2]["match_kind"], "literal")
-        self.assertGreaterEqual(broad["expanded_hits"], 1)
-        self.assertGreaterEqual(broad["strict_hits"], 1)
+        self.assertEqual(broad_single["match_policy"], "broad")
+        single_rows = {row["number"]: row for row in broad_single["items"]}
+        self.assertEqual(single_rows[1]["match_kind"], "strict")
+        self.assertEqual(single_rows[1]["matched_sources"], ["item"])
+        self.assertNotEqual(single_rows[1]["match_kind"], "literal")
+
+        broad_expanded = self._search(
+            "packet_dispatch_route never_present", "--intent", "report",
+            "--match", "broad",
+        )
+        self.assertEqual(broad_expanded["match_policy"], "broad")
+        expanded_rows = {row["number"]: row for row in broad_expanded["items"]}
+        self.assertEqual(set(expanded_rows), {1, 2})
+        self.assertTrue(all(row["match_kind"] == "expanded" for row in expanded_rows.values()))
+        self.assertEqual(broad_expanded["strict_hits"], 0)
+        self.assertEqual(broad_expanded["expanded_hits"], 2)
 
     def test_literal_keeps_underscore_boundaries_and_rejects_lexical_variants(self) -> None:
         self.src.add_issue(issue(
@@ -76,7 +86,9 @@ class SearchIdentifierFallbackTests(TempDBTest):
         self.assertEqual(
             {row["number"] for row in broad["items"]}, {3, 4, 5},
         )
-        self.assertTrue(all(row["match_kind"] == "expanded" for row in broad["items"]))
+        # The single FTS token is still a lexical phrase after punctuation
+        # tokenization, so these are strict lexical hits and never literals.
+        self.assertTrue(all(row["match_kind"] == "strict" for row in broad["items"]))
 
     def test_literal_identifier_match_is_case_insensitive(self) -> None:
         self.src.add_issue(issue(
@@ -89,6 +101,60 @@ class SearchIdentifierFallbackTests(TempDBTest):
         )
         self.assertEqual([row["number"] for row in data["items"]], [6])
         self.assertEqual(data["items"][0]["match_kind"], "literal")
+
+    def test_literal_ascii_word_boundaries_include_unicode_letters_and_marks(self) -> None:
+        self.src.add_issue(issue(
+            11, title="Unicode prefix", body="λcache has no ASCII boundary before the token.",
+        ))
+        self.src.add_issue(issue(
+            12, title="Combining mark suffix", body="cache\u0301 is not a complete identifier.",
+        ))
+        self.src.add_issue(issue(
+            13, title="Combining mark prefix", body="e\u0301cache is not a complete identifier.",
+        ))
+        self.sync()
+
+        data = self._search("cache", "--intent", "report", "--match", "literal")
+        self.assertEqual(data["items"], [])
+        self.assertEqual(data["total_matches"], 0)
+        self.assertEqual(data["strict_hits"], 0)
+        self.assertEqual(data["expanded_hits"], 0)
+
+    def test_literal_ascii_fold_does_not_accept_unicode_lookalikes(self) -> None:
+        self.src.add_issue(issue(14, title="Kelvin lookalike", body="The symbol is Key."))
+        self.src.add_issue(issue(15, title="Long s lookalike", body="The word is ſearch."))
+        self.sync()
+
+        kelvin = self._search("key", "--intent", "report", "--match", "literal")
+        long_s = self._search("search", "--intent", "report", "--match", "literal")
+        self.assertEqual(kelvin["items"], [])
+        self.assertEqual(long_s["items"], [])
+
+    def test_literal_hyphen_boundary_returns_exact_snippet_and_counts(self) -> None:
+        self.src.add_issue(issue(
+            16, title="Separated identifier", body="prefix foo-bar suffix.",
+        ))
+        self.sync()
+
+        data = self._search("FOO", "--intent", "report", "--match", "literal")
+        self.assertEqual(data["total_matches"], 1)
+        self.assertEqual(data["strict_hits"], 1)
+        self.assertEqual(data["expanded_hits"], 0)
+        self.assertEqual([row["number"] for row in data["items"]], [16])
+        self.assertIn("«foo»", data["items"][0]["snippet"])
+
+    def test_malformed_literal_identifier_returns_bad_request(self) -> None:
+        self.src.add_issue(issue(17, title="Ordinary report", body="Fixture corpus."))
+        self.sync()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main([
+                "search", "bad-key", "--repo", REPO, "--db", str(self.db_path),
+                "--format", "json", "--intent", "report", "--match", "literal",
+            ])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(stdout.getvalue())["error"]["code"], "bad_request")
 
     def test_literal_selects_exact_comment_and_review_provenance(self) -> None:
         self.src.add_issue(issue(7, title="Comment provenance", body="No identifier."))

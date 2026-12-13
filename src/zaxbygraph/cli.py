@@ -1470,6 +1470,9 @@ def cmd_search(args: argparse.Namespace) -> int:
     exclude_bots = bool(getattr(args, "no_bots", False))
 
     def _query(conn: sqlite3.Connection, repo: str | None):
+        if args.intent != "all" or args.match_policy != "default":
+            # Keep verified evidence, counts, rows and freshness on one read snapshot.
+            conn.execute("BEGIN")
         return search(
             conn,
             args.query,
@@ -1477,6 +1480,8 @@ def cmd_search(args: argparse.Namespace) -> int:
             repo=repo,
             offset=offset,
             exclude_bots=exclude_bots,
+            intent=args.intent,
+            match_policy=args.match_policy,
         )
 
     return _run_read_promote_truncated(args, _query)
@@ -4237,6 +4242,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_common(sp, max_age=True)
     sp.add_argument("query")
+    sp.add_argument(
+        "--intent",
+        choices=("all", "report"),
+        default="all",
+        help="report scopes search to issues and their discussions before counting and ranking",
+    )
+    sp.add_argument(
+        "--match",
+        dest="match_policy",
+        choices=("literal", "broad"),
+        default="default",
+        help="literal verifies one exact identifier in stored text; broad labels lexical expansion",
+    )
     sp.add_argument(
         "--limit",
         type=int,

@@ -959,6 +959,12 @@ migrate), `search` degrades to the legacy items+comments arms and reports
 `index_stale: true`; `status`'s `coverage.null_v7_rows` is `null` there for
 the same reason.
 
+The CLI's report intent applies `items.kind = 'issue'` to each matching arm
+before grouping by owning item. Literal identifier matching reads the raw
+`items.title`, `items.body`, `comments.body`, and supported `reviews.body`
+fields, using the same repository, item-kind, and author filters. It does
+not use FTS stemming or infer matches from labels or paths.
+
 ## status coverage
 
 `status`'s `coverage` block (v7) distinguishes "absent upstream" from "not

@@ -21,13 +21,15 @@ class SearchHoldoutGuardTests(unittest.TestCase):
         self.assertIn(109, ranking_miss["ranking_misses"])
         self.assertNotIn(109, ranking_miss["ranked"][:20])
 
-    def test_zero_lexical_hits_and_no_answer_are_counted_as_abstentions(self):
+    def test_zero_lexical_hits_abstain_and_negative_distractors_are_reported(self):
         result = self.cases["zero_lexical"]["variants"]["issue_prefilter"]
         self.assertTrue(result["zero_lexical_hits"])
         self.assertTrue(result["abstained"])
 
         negative = self.cases["future_excluded"]["variants"]["issue_prefilter"]
-        self.assertTrue(negative["abstained"])
+        self.assertFalse(negative["abstained"])
+        self.assertIn(101, negative["at"]["20"]["false_positives"])
+        self.assertNotIn(130, negative["candidates"])
 
     def test_case_key_digest_mismatch_is_rejected_before_evaluation(self):
         raw = Path(D1_KEY).read_bytes()

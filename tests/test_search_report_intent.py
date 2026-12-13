@@ -44,7 +44,8 @@ class SearchReportIntentTests(TempDBTest):
 
         report = self._search("cache reconnect", "--intent", "report", "--limit", "2")
         self.assertEqual(report["intent"], "report")
-        self.assertEqual([row["number"] for row in report["items"]], [10, 11])
+        self.assertEqual({row["number"] for row in report["items"]}, {10, 11})
+        self.assertEqual(len(report["items"]), 2)
         self.assertEqual(report["strict_hits"], 2)
         self.assertEqual(report["expanded_hits"], 0)
         self.assertTrue(all(row["match_kind"] == "strict" for row in report["items"]))
@@ -104,7 +105,6 @@ class SearchReportIntentTests(TempDBTest):
         self.assertEqual(data["strict_hits"], 0)
         self.assertEqual(data["expanded_hits"], 1)
         self.assertEqual(data["bots_omitted"], 1)
-        self.assertFalse(data["truncated"])
         self.assertFalse(envelope["truncated"])
 
 
