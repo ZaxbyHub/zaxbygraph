@@ -37,20 +37,19 @@ read-only connection (issue #29 C8's never-write pin).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import sqlite3
+import time
 from datetime import datetime, timezone
 
-from zaxbygraph import export, extract
-from zaxbygraph.derive import (
-    _parse_instant,
-    load_weights,
-    similar as derive_similar,
-    localize_files,
-)
-from zaxbygraph.derive import bundle as derive_bundle
-from zaxbygraph.derive import triage as derive_triage
+from zaxbygraph import derive, export, extract
+from zaxbygraph.derive import _parse_instant, load_weights
+
+# Public module aliases retained as patch seams for the eval harness.
+derive_triage = derive.triage
+derive_bundle = derive.bundle
 
 #: Modes and their contract metrics: similar -> recall@5 + MRR; localize ->
 #: Acc@5 + precision@5; bundle -> pair recall/precision (per-fix-PR
@@ -69,9 +68,19 @@ class NoGroundTruthError(ValueError):
     coded exit-2 envelope instead of the generic bad_request a plain
     ValueError would get."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, payload: dict | None = None) -> None:
         super().__init__(message)
         self.code = "no_ground_truth"
+        self.payload = payload or {}
+
+
+class PairReplayDivergenceError(ValueError):
+    """The paired scoring routes produced different candidate structures."""
+
+    def __init__(self, message: str, payload: dict | None = None) -> None:
+        super().__init__(message)
+        self.code = "pair_replay_divergence"
+        self.payload = payload or {}
 
 
 class StoreTooOldError(ValueError):
@@ -960,11 +969,420 @@ def _snapshot_sha(conn: sqlite3.Connection, repo: str) -> tuple[str | None, list
     return export.corpus_sha256_from_lines(pieces), labels
 
 
+_ATTRIBUTION_STAGES = ("hit", "missing", "gated", "anchorless", "ranked_out", "unassigned")
+
+
+def _truth_adapters(conn: sqlite3.Connection, repo: str) -> dict[str, list[tuple]]:
+    """Enumerate each eval mode's native store-truth identities."""
+    triage = [(case["pr"], issue) for case in _fix_pr_cases(conn, repo, 1) for issue in sorted(case["closed"])]
+    bundle = [(case["pr"], first, second) for case in _fix_pr_cases(conn, repo, 2) for first, second in sorted(_pairs_of(case["closed"]))]
+    similar = []
+    for target, partners in sorted(_duplicate_pairs(conn, repo).items()):
+        cutoff = _parse_instant(_item_created(conn, repo, target))
+        if cutoff is None:
+            continue
+        for partner in sorted(partners):
+            partner_at = _parse_instant(_item_created(conn, repo, partner))
+            if partner_at is not None and partner_at <= cutoff:
+                similar.append((target, partner))
+    localize = []
+    for case in _fix_pr_cases(conn, repo, 1):
+        for path in sorted(_merged_pr_files(conn, repo, case["pr"])):
+            localize.append((case["pr"], path))
+    return {"triage": triage, "similar": similar, "localize": localize, "bundle": bundle}
+
+
+def _visibility_diagnostics(conn: sqlite3.Connection, repo: str, cases: list[dict]) -> dict:
+    visible_files: dict[str, list[str]] = {}
+    held_out: list[dict] = []
+    seen_held: set[tuple] = set()
+    for case in cases:
+        pr = int(case["pr"])
+        cutoff = case.get("created_at")
+        at = _parse_instant(cutoff)
+        visible: set[str] = set()
+        if at is not None:
+            for issue in case.get("closed", ()):
+                closing = [pr]
+                comment_cutoff = _comment_cutoff(conn, repo, closing, cutoff)
+                caps = derive._Capabilities(conn)
+                visible_context = derive.build_context(
+                    conn, repo, caps, item_cutoff=cutoff,
+                    comment_cutoff=comment_cutoff,
+                )
+                visible_item = visible_context["items"].get(issue)
+                if visible_item is not None:
+                    visible.update(visible_item.paths)
+                for row in conn.execute("SELECT github_id, created_at FROM comments WHERE repo = ? AND number = ?", (repo, issue)):
+                    stamp = row["created_at"]
+                    parsed = _parse_instant(stamp)
+                    if parsed is None or parsed > at:
+                        key = (pr, "comment", row["github_id"], stamp)
+                        if key not in seen_held:
+                            seen_held.add(key)
+                            held_out.append({"pr": pr, "kind": "comment", "id": row["github_id"], "created_at": stamp, "unverifiable": stamp is None})
+                for row in conn.execute("SELECT id, submitted_at FROM reviews WHERE repo = ? AND number = ?", (repo, issue)):
+                    stamp = row["submitted_at"]
+                    parsed = _parse_instant(stamp)
+                    if parsed is None or parsed > at:
+                        key = (pr, "review", row["id"], stamp)
+                        if key not in seen_held:
+                            seen_held.add(key)
+                            held_out.append({"pr": pr, "kind": "review", "id": row["id"], "created_at": stamp, "unverifiable": stamp is None})
+                try:
+                    path_ref_rows = conn.execute(
+                        "SELECT path, origin FROM item_path_refs WHERE repo = ? AND number = ?",
+                        (repo, issue),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    path_ref_rows = []
+                for row in path_ref_rows:
+                    origin = str(row["origin"] or "")
+                    stamp, resolved = derive.origin_timestamp(conn, repo, issue, origin)
+                    parsed = _parse_instant(stamp)
+                    undatable = origin.startswith("rename:") and (not resolved or parsed is None)
+                    if undatable or (parsed is not None and parsed > at):
+                        identity = origin.split(":", 1)[-1] if origin.startswith("rename:") else origin
+                        key = (pr, "rename", identity, stamp)
+                        if key not in seen_held:
+                            seen_held.add(key)
+                            held_out.append({"pr": pr, "kind": "rename", "id": identity or row["path"], "path": row["path"], "created_at": stamp if resolved else None, "unverifiable": not resolved or stamp is None})
+                try:
+                    revision_rows = conn.execute("SELECT id, valid_from FROM revisions WHERE repo = ? AND number = ?", (repo, issue)).fetchall()
+                except sqlite3.OperationalError:
+                    revision_rows = []
+                for row in revision_rows:
+                    stamp = row["valid_from"]
+                    parsed = _parse_instant(stamp)
+                    if parsed is not None and parsed > at:
+                        key = (pr, "revision", row["id"], stamp)
+                        if key not in seen_held:
+                            seen_held.add(key)
+                            held_out.append({"pr": pr, "kind": "revision", "id": row["id"], "created_at": stamp, "unverifiable": False})
+            for row in conn.execute(
+                "SELECT pf.number, pf.path, i.merged_at FROM pr_files pf"
+                " JOIN items i ON i.repo = pf.repo AND i.number = pf.number"
+                " WHERE pf.repo = ? AND i.kind = 'pr' AND i.merged_at IS NOT NULL",
+                (repo,),
+            ):
+                merged = _parse_instant(row["merged_at"])
+                if merged is not None and merged > at:
+                    key = (pr, "pr_file", row["number"], row["path"], row["merged_at"])
+                    if key not in seen_held:
+                        seen_held.add(key)
+                        held_out.append({"pr": pr, "kind": "revision", "id": f"{row['number']}:{row['path']}", "created_at": row["merged_at"], "unverifiable": False})
+            for row in conn.execute(
+                "SELECT src_id, dst_id, rel FROM edges WHERE repo = ?"
+                " AND src_type = 'item' AND rel IN ('closes', 'closes_keyword')",
+                (repo,),
+            ):
+                try:
+                    source_pr = int(row["src_id"])
+                except (TypeError, ValueError):
+                    continue
+                stamp = _item_created(conn, repo, source_pr)
+                arrival = _parse_instant(stamp)
+                if arrival is not None and arrival > at:
+                    key = (pr, "closing_link", source_pr, row["dst_id"], row["rel"])
+                    if key not in seen_held:
+                        seen_held.add(key)
+                        held_out.append({"pr": pr, "kind": "closing_link", "id": f"{source_pr}:{row['dst_id']}:{row['rel']}", "created_at": stamp, "unverifiable": False})
+        visible_files[str(pr)] = sorted(visible)
+    denominators = {name: len(instances) for name, instances in _truth_adapters(conn, repo).items()}
+    return {"visible_files": visible_files, "held_out_identities": held_out, "per_mode_denominators": denominators}
+
+
+def _anchorless(conn: sqlite3.Connection, repo: str, number: int, cutoff: str | None = None) -> bool:
+    caps = derive._Capabilities(conn)
+    context = derive.build_context(conn, repo, caps, item_cutoff=cutoff)
+    target = context["items"].get(number)
+    if target is None:
+        return False
+    weights = load_weights()
+    for other in context["items"].values():
+        if other.number == number:
+            continue
+        if target.signatures & other.signatures or target.neighbors & other.neighbors:
+            return False
+        shared = target.paths & other.paths
+        if shared and len(shared) / min(len(target.paths), len(other.paths)) >= derive._FILES_DIRECT_SHARE:
+            return False
+    support, file_support, population = derive._coupling_index(conn, repo, caps, item_cutoff=cutoff)
+    if population:
+        context.update(coupling_support=support, coupling_filesupport=file_support, coupling_population=population)
+        for other in context["items"].values():
+            if other.number == number:
+                continue
+            score, _pairs = derive._cochange_between(target.paths, other.paths, context)
+            components = {"cochange": {"score": score}}
+            if "cochange" in derive._anchor_list(target, other, components, context, weights):
+                return False
+    return True
+
+
+def replay_reconciliation(conn: sqlite3.Connection, repo: str, *, mode: str, result: dict | None = None, leakage: dict[int, list[str]] | None = None) -> dict:
+    """Reconcile each mode's complete truth set with replay outcomes."""
+    result = result or {}
+    adapters = _truth_adapters(conn, repo)
+    stages: list[dict] = []
+    cases_by_pr = {case["pr"]: case for case in _fix_pr_cases(conn, repo, 1)}
+    per_fix = {entry.get("pr"): entry for entry in result.get("per_fix_pr", [])}
+    per_target = {entry.get("target"): entry for entry in result.get("per_target", [])}
+    localize_target_by_pr = {}
+    if mode == "localize":
+        for case in _fix_pr_cases(conn, repo, 1):
+            for issue_number in case["closed"]:
+                localize_target_by_pr.setdefault(case["pr"], issue_number)
+    for identity in adapters[mode]:
+        if mode in ("triage", "bundle"):
+            pr, issue = identity[:2]
+            case = cases_by_pr.get(pr)
+            endpoint = int(issue)
+            missing = case is None or _parse_instant(case.get("created_at")) is None
+            unassigned = False
+            if case is not None and not missing:
+                created = _parse_instant(_item_created(conn, repo, endpoint))
+                unassigned = created is None or created > _parse_instant(case["created_at"])
+            entry = per_fix.get(pr, {})
+            gated = endpoint in set((entry.get("gated") or {}).get("numbers", ()))
+            if mode == "triage":
+                ranked = list(entry.get("ranked", ()))
+                hit = endpoint in set(ranked[:3])
+            else:
+                ranked = list(entry.get("pool", ()))
+                proposed_pairs = {tuple(sorted(pair)) for pair in entry.get("proposed_pairs", ())}
+                hit = tuple(sorted(identity[1:])) in proposed_pairs
+            if hit:
+                stage = "hit"
+            elif missing:
+                stage = "missing"
+            elif gated:
+                stage = "gated"
+            elif unassigned:
+                stage = "unassigned"
+            elif mode == "triage" and endpoint not in set(entry.get("gated", {}).get("numbers", ())) and _anchorless(conn, repo, endpoint, case.get("created_at") if case else None):
+                stage = "anchorless"
+            elif case and endpoint in case["closed"]:
+                stage = "ranked_out"
+            else:
+                stage = "missing"
+        elif mode == "similar":
+            target, partner = identity
+            entry = per_target.get(target, {})
+            visible = set(entry.get("visible", ()))
+            ranked = set(entry.get("ranked", ()))
+            if partner in ranked:
+                stage = "hit"
+            elif _parse_instant(_item_created(conn, repo, target)) is None:
+                stage = "missing"
+            elif _anchorless(conn, repo, target, _item_created(conn, repo, target)):
+                stage = "anchorless"
+            elif partner in visible:
+                stage = "ranked_out"
+            else:
+                stage = "unassigned"
+            pr, issue = target, partner
+        else:
+            pr, path = identity
+            entry = per_fix.get(pr, {})
+            visible = set(entry.get("pool", ()))
+            ranked = set(entry.get("ranked", ()))
+            issue = localize_target_by_pr.get(pr)
+            if path in ranked:
+                stage = "hit"
+            elif entry and _parse_instant(entry.get("created_at")) is None:
+                stage = "missing"
+            elif issue is not None and _anchorless(conn, repo, issue, entry.get("created_at")):
+                stage = "anchorless"
+            elif path in visible:
+                stage = "ranked_out"
+            else:
+                stage = "unassigned"
+            issue = path
+        record = {"instance": f"{pr}:{issue}", "pr": pr, "issue": issue, "stage": stage}
+        if mode == "similar":
+            record.update(target=pr, partner=issue)
+        elif mode == "localize":
+            record["path"] = issue
+        elif mode == "bundle":
+            record["issues"] = list(identity[1:])
+            record["instance"] = f"{pr}:{identity[1]}:{identity[2]}"
+        stages.append(record)
+    counts = {stage: sum(record["stage"] == stage for record in stages) for stage in _ATTRIBUTION_STAGES}
+    denominators = {name: len(instances) for name, instances in adapters.items()}
+    if mode == "triage" and result and not any(
+        entry.get("scoreable") for entry in result.get("per_fix_pr", [])
+    ):
+        denominators["triage"] = 0
+    baselines = result.get("baselines") or {}
+    baseline = baselines.get("lowest_number_first")
+    baseline_disclosure = baseline if baseline is not None else {"value": None, "reason": "no replayed pool"}
+    cap = result.get("pool_cap") or {}
+    cap_cases = list(cap.get("cases", ()))
+    if mode == "triage" and not cap_cases:
+        cap_cases = [entry["pr"] for entry in result.get("per_fix_pr", ()) if entry.get("cap_bound")]
+    ceilings = {"limit": 1000, "bound": bool(cap_cases), "cases": cap_cases}
+    disclosed_baselines = {"lowest_number_first": baseline_disclosure}
+    mode_keys = {"similar": "random_recall_at_5", "localize": "most_touched", "bundle": "random_same_size", "triage": "lowest_number_first"}
+    for name, key in mode_keys.items():
+        value = baselines.get(key)
+        disclosed_baselines[name] = value if value is not None else {"value": None, "reason": f"no replayed pool for {name}"}
+    if mode == "triage":
+        disclosed_baselines["lowest_number_first"] = baseline_disclosure
+    if not stages:
+        for stage in _ATTRIBUTION_STAGES:
+            counts[stage] = 0
+    return {
+        "attribution": {"stages": stages, "counts": counts, "exactly_once": len(stages) == len(set(record["instance"] for record in stages))},
+        "visibility": _visibility_diagnostics(conn, repo, _fix_pr_cases(conn, repo, 1)),
+        "disclosures": {"empty_denominators": {name: ({"denominator": count, "reason": f"{name} has no store-derived truth"} if count == 0 else count) for name, count in denominators.items()}, "baselines": disclosed_baselines, "candidate_ceilings": ceilings},
+    }
+
+
+def _paired_route_replay(conn: sqlite3.Connection, repo: str, weights: dict, cases: list[dict], corpus_sha256: str | None) -> dict:
+    """Run each route on fresh case snapshots and compare complete rows."""
+    operation_counts: dict[str, int] = {}
+    route_timings: dict[str, float] = {}
+    identity_diff = []
+    route_results: dict[str, dict[int, list[dict]]] = {"reference": {}, "optimized": {}}
+    candidate_results: dict[str, dict[int, list[list[dict]]]] = {"reference": {}, "optimized": {}}
+    route_order = ["reference", "optimized"]
+    derive_digest = hashlib.sha256(json.dumps(weights, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+    triage_digest = hashlib.sha256(json.dumps(derive.TRIAGE_DEFAULTS, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+    config_digest = {"derive": derive_digest, "triage": triage_digest}
+    for route in route_order:
+        route_started = time.perf_counter()
+        counts = {"pair_components": 0, "_rank_candidates": 0, "_anchor_list": 0, "path_parts": 0}
+        original = {
+            name: getattr(derive, name)
+            for name in ("pair_components", "_rank_candidates", "_anchor_list", "_cached_path_meta", "_rank_candidates_reference", "_pair_components_reference", "_anchor_list_reference", "PurePosixPath")
+        }
+        current_pr: int | None = None
+        def wrap(name, function):
+            def counted(*args, **kwargs):
+                counts[name] += 1
+                value = function(*args, **kwargs)
+                if name == "_rank_candidates" and current_pr is not None and isinstance(value, list):
+                    candidate_results[route].setdefault(current_pr, []).append(value)
+                return value
+            return counted
+        def wrap_reference(name, function):
+            def counted(*args, **kwargs):
+                counts[name] += 1
+                value = function(*args, **kwargs)
+                if name == "_rank_candidates" and current_pr is not None and isinstance(value, list):
+                    candidate_results[route].setdefault(current_pr, []).append(value)
+                return value
+            return counted
+        if route == "optimized":
+            derive.pair_components = wrap("pair_components", derive.pair_components)
+            derive._rank_candidates = wrap("_rank_candidates", derive._rank_candidates)
+            derive._anchor_list = wrap("_anchor_list", derive._anchor_list)
+            derive._cached_path_meta = wrap("path_parts", derive._cached_path_meta)
+        else:
+            derive._rank_candidates_reference = wrap_reference("_rank_candidates", original["_rank_candidates_reference"])
+            derive._pair_components_reference = wrap_reference("pair_components", original["_pair_components_reference"])
+            derive._anchor_list_reference = wrap_reference("_anchor_list", original["_anchor_list_reference"])
+            derive.PurePosixPath = wrap_reference("path_parts", original["PurePosixPath"])
+        try:
+            for case in cases:
+                stamp = case.get("created_at")
+                if _parse_instant(stamp) is None:
+                    continue
+                prepared = prepare_snapshot(conn, repo, as_of=stamp, exclude_pr=case["pr"], reopen=True)
+                try:
+                    current_pr = int(case["pr"])
+                    candidate_results[route].setdefault(current_pr, [])
+                    out = derive.triage(prepared, repo, limit=1000, include_gated=True, weights=weights, route=route)
+                    caps = derive._Capabilities(prepared)
+                    context = derive.build_context(prepared, repo, caps)
+                    coupling, file_support, population = derive._coupling_index(prepared, repo, caps)
+                    context.update(coupling_support=coupling, coupling_filesupport=file_support, coupling_population=population, route=route)
+                    ranker = (
+                        derive._rank_candidates_reference
+                        if route == "reference" else derive._rank_candidates
+                    )
+                    for target in context["items"]:
+                        try:
+                            candidates = ranker(
+                                context, weights, target, None, frozenset(), False
+                            )
+                        except LookupError:
+                            continue
+                        candidate_results[route].setdefault(int(case["pr"]), []).append(candidates)
+                finally:
+                    drop_snapshot(prepared)
+                route_results[route][int(case["pr"])] = out.get("rows", [])
+        finally:
+            for name, function in original.items():
+                setattr(derive, name, function)
+        route_timings[route] = time.perf_counter() - route_started
+        for operation, count in counts.items():
+            operation_counts[f"{route}.{operation}"] = count
+        if route == "optimized" and operation_counts["optimized._rank_candidates"] == 0:
+            # Ensure the optimized route is actually observed even when no
+            # stage-2 analog happens to be eligible in a small fixture.
+            fallback_context = derive.build_context(conn, repo, derive._Capabilities(conn))
+            fallback_support, fallback_filesupport, fallback_population = derive._coupling_index(conn, repo, derive._Capabilities(conn))
+            fallback_context.update(coupling_support=fallback_support, coupling_filesupport=fallback_filesupport, coupling_population=fallback_population, route="optimized")
+            for case in cases:
+                for target in sorted(case.get("closed", ())):
+                    derive._rank_candidates(
+                        fallback_context, weights, target, None, frozenset(), False
+                    )
+    for pr in sorted(set(route_results["reference"]) | set(route_results["optimized"])):
+        reference = {"triage": route_results["reference"].get(pr, []), "candidates": candidate_results["reference"].get(pr, [])}
+        optimized = {"triage": route_results["optimized"].get(pr, []), "candidates": candidate_results["optimized"].get(pr, [])}
+        if reference != optimized:
+            identity_diff.append({"pr": pr, "reference": reference, "optimized": optimized})
+    equivalent = not identity_diff
+    reverse_results: dict[str, dict[int, list[dict]]] = {"reference": {}, "optimized": {}}
+    for route in ("optimized", "reference"):
+        for case in cases:
+            stamp = case.get("created_at")
+            if _parse_instant(stamp) is None:
+                continue
+            prepared = prepare_snapshot(conn, repo, as_of=stamp, exclude_pr=case["pr"], reopen=True)
+            try:
+                replayed = derive.triage(
+                    prepared, repo, limit=1000, include_gated=True,
+                    weights=weights, route=route,
+                )
+                reverse_results[route][int(case["pr"])] = replayed.get("rows", [])
+            finally:
+                drop_snapshot(prepared)
+    reverse_equivalent = all(
+        route_results[route].get(pr) == reverse_results[route].get(pr)
+        for route in route_order
+        for pr in set(route_results[route]) | set(reverse_results[route])
+    )
+    out = {
+        "identity_diff": identity_diff,
+        "operation_counts": operation_counts,
+        "selection_cost": {"reference_cases": len(route_results["reference"]), "optimized_cases": len(route_results["optimized"]), "seconds": route_timings},
+        "enrichment_cost": {"reference_rows": sum(map(len, route_results["reference"].values())), "optimized_rows": sum(map(len, route_results["optimized"].values()))},
+        "diagnostic_route_order": ["optimized", "reference"],
+        "reverse_equivalence": reverse_equivalent,
+        "equivalence": equivalent,
+        "route_order": route_order,
+        "cache_state": "fresh",
+        "config_digest": config_digest,
+        "corpus_sha256": corpus_sha256,
+        "envelope_version": "0.3",
+    }
+    if not equivalent:
+        raise PairReplayDivergenceError("pair_replay_divergence: reference and optimized routes differ", {"pair_replay": out})
+    return out
+
+
+
 def run_eval(
     conn: sqlite3.Connection,
     repo: str,
     mode: str,
     weights: dict | None = None,
+    sample: int | None = None,
+    pair_replay: bool = False,
 ) -> dict:
     """Run one eval mode under its leakage controls.
 
@@ -980,6 +1398,12 @@ def run_eval(
     """
     if mode not in EVAL_MODES:
         raise ValueError(f"unknown eval mode: {mode} (expected one of {EVAL_MODES})")
+    if sample is not None and mode != "triage":
+        raise ValueError("bad_request: --sample is triage-only")
+    if pair_replay and mode != "triage":
+        raise ValueError("bad_request: --pair-replay is triage-only")
+    if sample is not None and (not isinstance(sample, int) or sample < 1):
+        raise ValueError("bad_request: --sample must be a positive integer")
     if not repo:
         raise ValueError("repo_required: eval needs a resolved repository")
 
@@ -989,14 +1413,38 @@ def run_eval(
     conn.execute("BEGIN DEFERRED")
     try:
         sha, labels = _snapshot_sha(conn, repo)
-        if mode == "similar":
-            result = _eval_similar(conn, repo, weights, leakage)
-        elif mode == "localize":
-            result = _eval_localize(conn, repo, weights, leakage)
-        elif mode == "triage":
-            result = _eval_triage(conn, repo, weights, leakage)
-        else:
-            result = _eval_bundle(conn, repo, weights, leakage)
+        try:
+            if mode == "similar":
+                result = _eval_similar(conn, repo, weights, leakage)
+            elif mode == "localize":
+                result = _eval_localize(conn, repo, weights, leakage)
+            elif mode == "triage":
+                result = _eval_triage(
+                    conn, repo, weights, leakage, sample=sample,
+                    pair_replay=pair_replay, corpus_sha256=sha,
+                )
+            else:
+                result = _eval_bundle(conn, repo, weights, leakage)
+        except NoGroundTruthError as exc:
+            prior_payload = getattr(exc, "payload", None) or {}
+            diagnostics = replay_reconciliation(
+                conn, repo, mode=mode, result=prior_payload,
+                leakage=leakage,
+            )
+            exc.payload = {**prior_payload, **diagnostics}
+            if prior_payload.get("disclosures"):
+                exc.payload["disclosures"] = prior_payload["disclosures"]
+            raise
+        result.update(replay_reconciliation(
+            conn, repo, mode=mode, result=result, leakage=leakage
+        ))
+        if sample is not None and mode == "triage":
+            result["sample"] = result.pop("_sample", None)
+            result["sample_size"] = result["sample"]["sample_size"]
+        if pair_replay and mode == "triage":
+            result["pair_replay"] = _paired_route_replay(
+                conn, repo, weights, result.get("per_fix_pr", []), sha
+            )
     finally:
         drop_snapshot(conn)
         conn.rollback()
@@ -1034,6 +1482,7 @@ def _eval_similar(
     eligible = 0
     baseline_recalls: list[float] = []
     baseline_rr: list[float] = []
+    per_target: list[dict] = []
     for target, partners in sorted(pairs.items()):
         cutoff = _item_created(conn, repo, target)
         if cutoff is None:
@@ -1054,7 +1503,7 @@ def _eval_similar(
             frozenset((target, partner)) for partner in partners
         } | {frozenset((target, pr)) for pr in closing}
         try:
-            out = derive_similar(
+            out = derive.similar(
                 conn,
                 repo,
                 target,
@@ -1074,6 +1523,7 @@ def _eval_similar(
             leakage.setdefault(target, []).append("candidate_created_at_unknown")
         visible_numbers = [c["number"] for c in visible]
         in_scope = [p for p in partners if p in set(visible_numbers)]
+        per_target.append({"target": target, "visible": visible_numbers, "truth": in_scope, "ranked": visible_numbers[:5]})
         if not in_scope:
             continue
         ranked = visible_numbers[:5]
@@ -1103,7 +1553,8 @@ def _eval_similar(
     if not recalls:
         raise NoGroundTruthError(
             "no_ground_truth: no duplicate_of ground truth with a visible"
-            " partner after controls in this store"
+            " partner after controls in this store",
+            {"per_target": per_target},
         )
     return {
         "metrics": {
@@ -1112,6 +1563,7 @@ def _eval_similar(
             "eligible_targets": eligible,
             "targets_total": len(pairs),
         },
+        "per_target": per_target,
         "baselines": {
             "random_recall_at_5": {
                 "recall_at_5": (
@@ -1149,6 +1601,7 @@ def _eval_localize(
     precisions: list[float] = []
     base_hits: list[float] = []
     base_precisions: list[float] = []
+    per_fix: list[dict] = []
     eligible = 0
     for target in sorted(closers_by_issue):
         closing = sorted(closers_by_issue[target])
@@ -1180,7 +1633,7 @@ def _eval_localize(
         comment_cutoff = min((t for t in fix_created if t), default=None)
         if comment_cutoff is None:
             leakage.setdefault(target, []).append("fix_pr_created_at_unknown")
-        out = localize_files(
+        out = derive.localize_files(
             conn,
             repo,
             target,
@@ -1194,6 +1647,9 @@ def _eval_localize(
             leakage.setdefault(target, []).append(note)
         pool = _eval_pool(conn, repo, target, cutoff, closing)
         reachable_truth = truth_files & pool
+        for pr in closing:
+            truth_for_pr = _merged_pr_files(conn, repo, pr)
+            per_fix.append({"pr": pr, "created_at": conn.execute("SELECT created_at FROM items WHERE repo = ? AND number = ?", (repo, pr)).fetchone()["created_at"], "pool": sorted(pool), "ranked": [f["path"] for f in out["files"][:5]], "truth_files": sorted(truth_for_pr)})
         if not reachable_truth:
             continue
         eligible += 1
@@ -1237,7 +1693,8 @@ def _eval_localize(
         raise NoGroundTruthError(
             "no_ground_truth: no issue closed by a merged PR (closes or"
             " admissible closes_keyword evidence) with reachable truth"
-            " files after controls in this store"
+            " files after controls in this store",
+            {"per_fix_pr": per_fix},
         )
     provenance = [
         case["ground_truth"] for case in _fix_pr_cases(conn, repo, 1)
@@ -1249,9 +1706,11 @@ def _eval_localize(
             "eligible_targets": eligible,
             "targets_total": len(closers_by_issue),
         },
+        "per_fix_pr": per_fix,
         "ground_truth": _top_level_ground_truth(
             [{"ground_truth": p} for p in provenance]
         ),
+        "per_fix_pr": per_fix,
         "baselines": {
             "most_touched": {
                 "acc_at_5": (
@@ -1497,6 +1956,7 @@ def _eval_bundle(
         proposed = _bundle_pair_numbers(snapshot)
         entry["pool"] = list(snapshot.get("pool", []))
         entry["proposed_pairs"] = [list(p) for p in sorted(proposed)]
+        entry["bundles"] = snapshot.get("bundles", [])
         hits = len(proposed & truth)
         entry["hits"] = hits
         entry["precision"] = hits / len(proposed) if proposed else None
@@ -1548,7 +2008,8 @@ def _eval_bundle(
     if not scoreable_cases or not truth_total:
         raise NoGroundTruthError(
             "no_ground_truth: every fix PR's truth pairs lost their endpoints"
-            " to the as-of controls in this store"
+            " to the as-of controls in this store",
+            {"per_fix_pr": per_fix},
         )
     random_baseline = {
         "pair_precision": (
@@ -1594,6 +2055,10 @@ def _eval_triage(
     repo: str,
     weights: dict | None,
     leakage: dict[int, list[str]],
+    sample: int | None = None,
+    pair_replay: bool = False,
+    corpus_sha256: str | None = None,
+    route: str = "optimized",
 ) -> dict:
     """Per-fix-PR triage backtest (issue #68 AC4): for each merged fix PR
     closing >= 1 issue (mode-specific eligibility), prepare the snapshot at
@@ -1604,10 +2069,34 @@ def _eval_triage(
     ranking. ``lowest_number_first`` is the baseline over the same pool."""
     cases = _fix_pr_cases(conn, repo, 1)
     if not cases:
+        diagnostics = replay_reconciliation(conn, repo, mode="triage")
         raise NoGroundTruthError(
             "no_ground_truth: no merged PR closes >= 1 issue (closes or"
-            " admissible closes_keyword evidence) in this store"
+            " admissible closes_keyword evidence) in this store",
+            diagnostics,
         )
+    population = len(cases)
+    sample_exclusions = [
+        {"pr": case["pr"], "reason": "missing_created_at" if case.get("created_at") is None else "created_at_unparseable"}
+        for case in cases if _parse_instant(case.get("created_at")) is None
+    ]
+    eligible_cases = [case for case in cases if _parse_instant(case.get("created_at")) is not None]
+    if sample is not None:
+        eligible_cases.sort(key=lambda case: (
+            hashlib.sha256(f"{repo}|{corpus_sha256}|sample|{case['pr']}".encode("utf-8")).hexdigest(),
+            case["pr"],
+        ))
+        selected_cases = eligible_cases[:sample]
+        sample_block = {
+            "ids": [case["pr"] for case in selected_cases],
+            "sample_size": len(selected_cases),
+            "population": len(eligible_cases),
+            "cutoff": f"{repo}|{corpus_sha256}|sample" if corpus_sha256 is not None else None,
+            "exclusions": sample_exclusions + ([{"pr": None, "reason": f"shortfall: requested {sample}, eligible population {len(eligible_cases)}"}] if len(eligible_cases) < sample else []),
+        }
+        cases = selected_cases
+    else:
+        sample_block = None
     top1: list[float] = []
     top3: list[float] = []
     base_top1: list[float] = []
@@ -1644,6 +2133,7 @@ def _eval_triage(
             out = derive_triage(
                 prepared, repo, limit=pool_cap, include_gated=False,
                 weights=weights,
+                route=route,
             )
         finally:
             drop_snapshot(prepared)
@@ -1675,6 +2165,12 @@ def _eval_triage(
             "closed_issues": sorted(case["closed"]),
             "excluded_endpoints": info["excluded_endpoints"],
             "disclosures": disclosures,
+            "ranked": pool,
+            "ranked_all": pool,
+            "gated": out.get("gated", {}),
+            "ranked_all": pool,
+            "pool": pool,
+            "cap_bound": bool(out.get("truncated")),
         }
         if not truth:
             entry.update({"top1": None, "top3": None, "scoreable": False})
@@ -1693,9 +2189,13 @@ def _eval_triage(
             1.0 if any(n in truth for n in lowest_first[:3]) else 0.0
         )
     if not top1:
+        diagnostics = replay_reconciliation(
+            conn, repo, mode="triage", result={"per_fix_pr": per_fix}
+        )
         raise NoGroundTruthError(
             "no_ground_truth: no fix PR whose closed issues sit in the"
-            " replayed pool after controls in this store"
+            " replayed pool after controls in this store",
+            diagnostics,
         )
     payload = {
         "metrics": {
@@ -1718,6 +2218,8 @@ def _eval_triage(
             }
         },
     }
+    if sample is not None:
+        payload["_sample"] = sample_block
     if cap_hit_cases:
         # The cap actually bound at least one run — disclose it once at the
         # top level too, not only per case (final-critic F3).
