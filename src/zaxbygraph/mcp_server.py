@@ -33,6 +33,7 @@ Disclosed boundaries:
 
 from __future__ import annotations
 
+import copy
 import itertools
 import json
 import errno
@@ -66,6 +67,7 @@ from zaxbygraph.cli import (
 )
 from zaxbygraph.db import connect, connect_readonly_query, init_schema, open_existing
 from zaxbygraph.derive import BRIEF_BATCH_MAX, ConfigError as DeriveConfigError
+from zaxbygraph.packet_budget import json_chars, stamp_omissions, tokens_for_chars
 from zaxbygraph.claims import ConfigError as ClaimsConfigError
 from zaxbygraph.github import GhApiSource as GhRestSource
 from zaxbygraph.graphql import GraphQLSource as GhApiSource
@@ -1041,6 +1043,208 @@ def _item_number(arguments: dict, tool: str) -> int:
     return number
 
 
+_PACKET_BUDGET_TOOLS = frozenset({"brief", "bundle", "related", "search"})
+_PACKET_BUDGET_META_KEY = "zaxbygraph/budgetTokens"
+
+
+def _positive_budget(value, *, source: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ToolError(
+            "bad_request",
+            f"{source} budget_tokens must be a positive integer",
+            hint="pass budget_tokens as a positive integer",
+        )
+    return value
+
+
+def _request_packet_budget(name: str, arguments: dict, params: dict, modern: bool) -> int | None:
+    """Resolve a budget from this call without modifying the request object."""
+    if name not in _PACKET_BUDGET_TOOLS:
+        return None
+    if "budget_tokens" in arguments:
+        return _positive_budget(arguments["budget_tokens"], source="explicit")
+    if not modern:
+        return None
+    meta = params.get("_meta")
+    if not isinstance(meta, dict) or _PACKET_BUDGET_META_KEY not in meta:
+        return None
+    return _positive_budget(meta[_PACKET_BUDGET_META_KEY], source="metadata")
+
+
+def _enforce_packet_minimum(
+    data: dict, budget_tokens: int | None, *, modern: bool, tool: str,
+    slug: str | None = None, db_path: Path | None = None,
+) -> None:
+    if not modern or budget_tokens is None:
+        return
+    omissions = data.get("omissions")
+    minimum = omissions.get("minimum_tokens") if isinstance(omissions, dict) else None
+    estimate = omissions.get("estimated_tokens") if isinstance(omissions, dict) else None
+    if (
+        isinstance(estimate, int)
+        and estimate > budget_tokens
+        and isinstance(minimum, int)
+        and budget_tokens < minimum
+    ):
+        raise ToolError(
+            "bad_request",
+            f"{tool} budget_tokens is below the minimum of {minimum} tokens",
+            hint=f"raise budget_tokens to at least {minimum}",
+            slug=slug,
+            db_path=db_path,
+        )
+
+
+def _packet_estimate(data: dict) -> int:
+    return tokens_for_chars(json_chars(data))
+
+
+def _largest_fitting_prefix(total: int, make_candidate, budget_tokens: int):
+    """Return the largest fitting prefix using logarithmically many measures."""
+    low, high = 0, total
+    best = None
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = make_candidate(middle)
+        estimate = candidate["omissions"]["estimated_tokens"]
+        if estimate <= budget_tokens:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
+
+
+def _budget_search_data(
+    data: dict, budget_tokens: int, *, modern: bool,
+    slug: str, db_path: Path,
+) -> bool:
+    """Fit search content while preserving its query page and continuation."""
+    data["truncated"] = False
+    if _packet_estimate(data) <= budget_tokens:
+        return False
+
+    original_items = data.get("items", [])
+    if not isinstance(original_items, list):
+        original_items = []
+    omitted_items = len(original_items)
+    minimum = dict(data)
+    minimum["items"] = []
+    minimum["truncated"] = True
+    minimum_counts = {"items": omitted_items} if omitted_items else {}
+    minimum_tokens = stamp_omissions(
+        minimum,
+        minimum_counts,
+        minimum_tokens=None,
+    )
+    if modern and budget_tokens < minimum_tokens:
+        raise ToolError(
+            "bad_request",
+            f"search budget_tokens is below the minimum of {minimum_tokens} tokens",
+            hint=f"raise budget_tokens to at least {minimum_tokens}",
+            slug=slug,
+            db_path=db_path,
+        )
+
+    def candidate_for(kept: int) -> dict:
+        candidate = dict(data)
+        candidate["items"] = original_items[:kept]
+        candidate["truncated"] = True
+        omitted = len(original_items) - kept
+        counts = {"items": omitted} if omitted else {}
+        stamp_omissions(candidate, counts, minimum_tokens=minimum_tokens)
+        return candidate
+
+    candidate = _largest_fitting_prefix(
+        len(original_items), candidate_for, budget_tokens,
+    )
+    if candidate is None:
+        candidate = minimum
+    data.clear()
+    data.update(candidate)
+    return True
+
+
+def _budget_related_data(
+    data: dict, budget_tokens: int, *, modern: bool, seed_number: int,
+    slug: str, db_path: Path,
+) -> bool:
+    """Fit a related graph while keeping its seed and dropping dangling edges."""
+    data["truncated"] = False
+    if _packet_estimate(data) <= budget_tokens:
+        return False
+
+    original_nodes = data.get("nodes", [])
+    original_edges = data.get("edges", [])
+    if not isinstance(original_nodes, list):
+        original_nodes = []
+    if not isinstance(original_edges, list):
+        original_edges = []
+    if not original_nodes or not isinstance(original_nodes[0], dict) or str(
+        original_nodes[0].get("number")
+    ) != str(seed_number):
+        raise ToolError("runtime", "related result omitted its seed node")
+
+    minimum = dict(data)
+    minimum["nodes"] = original_nodes[:1]
+    minimum["edges"] = []
+    minimum["truncated"] = True
+    minimum_counts = {}
+    if original_edges:
+        minimum_counts["edges"] = len(original_edges)
+    if len(original_nodes) > 1:
+        minimum_counts["nodes"] = len(original_nodes) - 1
+    minimum_tokens = stamp_omissions(
+        minimum,
+        minimum_counts,
+        minimum_tokens=None,
+    )
+    if modern and budget_tokens < minimum_tokens:
+        raise ToolError(
+            "bad_request",
+            f"related budget_tokens is below the minimum of {minimum_tokens} tokens",
+            hint=f"raise budget_tokens to at least {minimum_tokens}",
+            slug=slug,
+            db_path=db_path,
+        )
+
+    def edge_candidate_for(kept: int) -> dict:
+        candidate = dict(data)
+        candidate["nodes"] = original_nodes
+        candidate["edges"] = original_edges[:kept]
+        candidate["truncated"] = True
+        omitted = len(original_edges) - kept
+        counts = {"edges": omitted} if omitted else {}
+        stamp_omissions(candidate, counts, minimum_tokens=minimum_tokens)
+        return candidate
+
+    candidate = _largest_fitting_prefix(
+        len(original_edges), edge_candidate_for, budget_tokens,
+    )
+    if candidate is None:
+        def node_candidate_for(kept_non_seed: int) -> dict:
+            candidate = dict(data)
+            kept_nodes = kept_non_seed + 1
+            candidate["nodes"] = original_nodes[:kept_nodes]
+            candidate["edges"] = []
+            candidate["truncated"] = True
+            counts = {"edges": len(original_edges)} if original_edges else {}
+            omitted_nodes = len(original_nodes) - kept_nodes
+            if omitted_nodes:
+                counts["nodes"] = omitted_nodes
+            stamp_omissions(candidate, counts, minimum_tokens=minimum_tokens)
+            return candidate
+
+        candidate = _largest_fitting_prefix(
+            len(original_nodes) - 1, node_candidate_for, budget_tokens,
+        )
+    if candidate is None:
+        candidate = minimum
+    data.clear()
+    data.update(candidate)
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Tool handlers: (arguments, ctx) -> (envelope dict)
 
@@ -1095,6 +1299,13 @@ def _tool_search(arguments: dict, ctx) -> dict:
         truncated = page_truncated(offset, count, limit, total)
         result.pop("truncated", None)
         page.continuation(result, truncated, count)
+        budget_tokens = arguments.get("budget_tokens")
+        if budget_tokens is not None:
+            budget_cut = _budget_search_data(
+                result, budget_tokens, modern=ctx.modern,
+                slug=slug, db_path=db_path,
+            )
+            truncated = truncated or budget_cut
         return _read_envelope(conn, slug, db_path, result, truncated, ctx)
     finally:
         conn.close()
@@ -1301,7 +1512,15 @@ def _tool_related(arguments: dict, ctx) -> dict:
         )
         # The bounded expansion reports its own truncation evidence (issue
         # #71 C7); promote it to the envelope like the CLI read path.
-        truncated = bool(data.pop("truncated", False))
+        source_truncated = bool(data.pop("truncated", False))
+        budget_tokens = arguments.get("budget_tokens")
+        budget_cut = False
+        if budget_tokens is not None:
+            budget_cut = _budget_related_data(
+                data, budget_tokens, modern=ctx.modern, seed_number=number,
+                slug=slug, db_path=db_path,
+            )
+        truncated = source_truncated or budget_cut
         return _read_envelope(conn, slug, db_path, data, truncated, ctx)
     except LookupError as exc:
         # A ghost number is the caller's not_found (issue #72 AC2, 08b
@@ -3307,7 +3526,7 @@ def _output_schema_for(tool_name: str) -> dict:
     alternative, because failure envelopes answer data:null against the
     SAME schema (a representative error result must validate too)."""
     entry = _TOOL_SHAPES[tool_name]
-    data = dict(entry["data"])
+    data = copy.deepcopy(entry["data"])
     declared = data.get("type")
     if isinstance(declared, str):
         data["type"] = [declared, "null"]
@@ -3315,6 +3534,29 @@ def _output_schema_for(tool_name: str) -> dict:
         data["type"] = [*declared, "null"]
     if tool_name == "brief":
         data = _brief_envelope_data_schema(data)
+    if tool_name in _PACKET_BUDGET_TOOLS:
+        props = data.setdefault("properties", {})
+        props["omissions"] = {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "enum": ["budget"]},
+                "estimated_tokens": {"type": "integer", "minimum": 1},
+                "minimum_tokens": {"type": "integer", "minimum": 1},
+                "sections": {
+                    "type": "object",
+                    "additionalProperties": {"type": "integer", "minimum": 1},
+                },
+                "selected_bundles": {"type": "integer", "minimum": 0},
+                "emitted_bundles": {"type": "integer", "minimum": 0},
+                "omitted_bundles": {"type": "integer", "minimum": 0},
+            },
+            "required": [
+                "reason", "estimated_tokens", "minimum_tokens", "sections",
+            ],
+            "additionalProperties": True,
+        }
+        if tool_name in {"search", "related"}:
+            props["truncated"] = _BOOL
     return {
         "type": "object",
         "properties": {
@@ -3419,6 +3661,7 @@ _TOOLS: list[dict] = [
                 "query": {"type": "string"},
                 "limit": _LIMIT,
                 "cursor": _INVENTORY_CURSOR,
+                "budget_tokens": {"type": "integer", "minimum": 1},
                 "exclude_bots": {
                     "type": "boolean",
                     "description": "Omit bot-authored matches (items, comments, reviews filtered out of the match SQL pre-ranking; reports bots_omitted, the excluded bot-authored matches)",
@@ -3466,6 +3709,7 @@ _TOOLS: list[dict] = [
                 "number": {"type": "integer"},
                 "depth": {"type": "integer", "minimum": 1, "maximum": _MAX_DEPTH},
                 "max_nodes": {"type": "integer", "minimum": 1, "maximum": _MAX_PAGE, "description": f"Stop expanding at this many nodes (default 100, capped at {_MAX_PAGE}); truncated:true names the cut"},
+                "budget_tokens": {"type": "integer", "minimum": 1},
                 **_REPO_DB,
             },
             ["number"],
@@ -4128,7 +4372,18 @@ def _dispatch(msg: dict, method: str, has_id: bool, req_id, ctx: _Context) -> No
         # and consumed by the failure arms below.
         _reset_call_state()
         try:
+            budget_tokens = _request_packet_budget(name, arguments, params, modern)
+            if budget_tokens is not None:
+                # Keep request arguments isolated: a later call on this
+                # session cannot inherit an earlier metadata budget.
+                arguments = dict(arguments)
+                arguments["budget_tokens"] = budget_tokens
             env = handler(arguments, ctx)
+            if isinstance(env, dict) and isinstance(env.get("data"), dict):
+                _enforce_packet_minimum(
+                    env["data"], budget_tokens, modern=modern, tool=name,
+                    slug=env.get("repo"), db_path=env.get("db"),
+                )
         except _InputRequired as required:
             # The modern era resolves without Roots: a repo-less, un-pinned
             # call asks the client for `repo` instead of round-tripping.

@@ -43,6 +43,7 @@ from pathlib import Path, PurePosixPath
 
 from zaxbygraph import claims as _claims
 from zaxbygraph.extract import _MAX_REF_DIGITS
+from zaxbygraph.packet_budget import json_chars, stamp_omissions
 from zaxbygraph.query import _clamp_limit
 
 #: Default per-signal weights. Overrides live in ``[derive]`` tables of
@@ -3092,17 +3093,11 @@ def bundle(
     only; ``linked``/``analog`` evidence paths are reported but never
     constrain selection (unless
     ``allow_shared_files``). Read-only. ``budget_tokens`` (chars/4, a
-    positive integer) caps the WHOLE serialized payload. The shedding
-    order is cheapest-evidence-loss first: under ``--with-briefs`` the
-    ENRICHED member fields (labels, author, dates, html_url, excerpt,
-    the file lists) go before any whole bundle — a member's number and
-    title are the evidence, its brief fields are the convenience layer;
-    then whole bundles, the tails of ``merge_candidates``/
-    ``related_not_bundleable``, the ``pool`` echo, the ``unbundled``/
-    ``gated`` audit tails, and last the reported ``weights``/
-    ``claims_config`` echoes. ``truncated: true``
-    marks any payload that needed it, including one still over budget only
-    because of its mandatory echoes. The payload's ``weights`` echo is the
+    positive integer) budgets the compact ASCII JSON data. Optional member
+    enrichment, diagnostics and bundle details are shed before evicting a
+    suffix of selected bundles. The omission ledger records the estimated
+    and minimum sizes and selected, emitted and omitted totals.
+    The payload's ``weights`` echo is the
     effective ``[triage]`` table PLUS the effective affinity weights under
     an ``affinity`` key, and ``bundle_id``'s config hash folds that whole
     echo in — two different ``[derive]`` tables can never mint the same
@@ -3516,12 +3511,6 @@ def _bundle(
         "derived": True,
     }
     if budget_tokens is not None:
-        # The budget flag rides the payload whenever a budget is in
-        # effect (issue #70 AC6): false when the payload fit inside
-        # it, true when any shedding fired. The pre-existing
-        # above-floor pin was amended for this flag's presence
-        # (truncated=false on a non-binding budget).
-        payload["truncated"] = bool(payload.get("_shed"))
         payload["budget_tokens"] = budget_tokens
     # As-of echo (final-critic F2): a payload answered from a prepared
     # snapshot view names the instant and carries the snapshot's disclosure
@@ -3535,67 +3524,9 @@ def _bundle(
             k: v for k, v in asof_echo.items() if k != "as_of"
         }
     if budget_tokens is not None:
-        budget = budget_tokens * 4
-
-        def _size() -> int:
-            return len(
-                json.dumps(
-                    payload, sort_keys=True, ensure_ascii=True,
-                    separators=(",", ":"),
-                )
-            )
-
-        if _size() > budget:
-            # The cap binds the WHOLE payload, not just the bundles list.
-            # The shedding order is deliberate, cheapest-evidence-loss
-            # first (issue #70 AC6, implementation review): the ENRICHED
-            # --with-briefs member fields are the convenience layer, so
-            # they go before any whole bundle does — a member's number and
-            # title are the evidence, its labels/excerpt are not. Only
-            # then whole bundles, the merge_candidates and
-            # related_not_bundleable tails, and as the last resort the
-            # pool echo (a convenience copy, not evidence). The flag is set
-            # up front so a payload that stays over budget purely through
-            # its mandatory echoes (weights, excluded) is still marked.
-            payload["truncated"] = True
-            # --with-briefs member shedding FIRST, and the size is checked
-            # BEFORE each bundle's members are stripped (a step that
-            # cannot help is never taken).
-            for bundle in payload.get("bundles", []):
-                if _size() <= budget:
-                    break
-                for member in bundle.get("members", []):
-                    for key in ("labels", "author", "created_at",
-                                "updated_at", "html_url", "excerpt",
-                                "files_existing", "files_missing",
-                                "not_in_vocabulary"):
-                        member.pop(key, None)
-            for section in ("bundles", "merge_candidates",
-                            "related_not_bundleable"):
-                while payload[section] and _size() > budget:
-                    payload[section].pop()
-            if _size() > budget:
-                payload["pool"] = []
-            # The gated/unbundled audit sections participate in budget
-            # shedding too (issue #68/#69 budget contract): they are
-            # sheddable tails like the rest, never mandatory echoes.
-            while payload["unbundled"] and _size() > budget:
-                payload["unbundled"].pop()
-            if _size() > budget:
-                gated = payload["gated"]
-                payload["gated"] = {
-                    "count": gated.get("count", 0),
-                    "by_gate": {},
-                    "numbers": [],
-                }
-            # Last resort below the mandatory-echo floor: the
-            # [triage]/[claims] config echoes are REPORTED values, not
-            # evidence - a budget under their combined width sheds them
-            # (the payload still names the budget it could not meet
-            # through ``truncated``).
-            if _size() > budget:
-                payload["weights"] = {}
-                payload["claims_config"] = {}
+        payload = _fit_bundle_packet(
+            payload, budget_tokens, with_briefs=with_briefs
+        )
     return payload
 
 
@@ -3618,18 +3549,38 @@ def _bundle_payload(
     items = ctx["items"]
 
     members = []
+    workstreams: set[str] = set()
+    areas: set[str] = set()
     for number in group:
         row = all_rows[number]
+        labels = sorted(items[number].labels) if number in items else []
+        member_workstreams: set[str] = set()
+        member_areas: set[str] = set()
+        for label in labels:
+            if not isinstance(label, str) or ":" not in label:
+                continue
+            prefix, value = label.split(":", 1)
+            if not value:
+                continue
+            if prefix == "workstream":
+                workstreams.add(value)
+                member_workstreams.add(value)
+            elif prefix == "area":
+                areas.add(value)
+                member_areas.add(value)
         member = {
             "number": number,
             "title": row["title"],
             "triage_total": row["total_score"],
             "stage1": row["stage1"],
             "gates": list(row["gates"]),
-            "labels": sorted(items[number].labels) if number in items else [],
+            "labels": labels,
         }
         if number in relaxed:
             member["gate_relaxed"] = True
+        if member_workstreams or member_areas:
+            member["workstreams"] = sorted(member_workstreams)
+            member["areas"] = sorted(member_areas)
         if with_briefs and number in items:
             item = items[number]
             vocab = ctx["vocab"]
@@ -3773,7 +3724,7 @@ def _bundle_payload(
         ).encode("utf-8")
     ).hexdigest()
 
-    return {
+    bundle_payload = {
         "bundle_id": bundle_id,
         "members": members,
         "pairs": pair_scores,
@@ -3785,6 +3736,286 @@ def _bundle_payload(
         "cohesion": round(cohesion, 6),
         "why_not_bigger": why,
     }
+    if workstreams or areas:
+        bundle_payload["workstreams"] = sorted(workstreams)
+        bundle_payload["areas"] = sorted(areas)
+    return bundle_payload
+
+
+def _fit_bundle_packet(
+    payload: dict,
+    budget_tokens: int,
+    *,
+    with_briefs: bool,
+) -> dict:
+    """Apply a byte-independent token estimate to a selected bundle packet."""
+    selected_bundles = payload["bundles"]
+    selected_count = len(selected_bundles)
+    payload["budget_tokens"] = budget_tokens
+    payload["truncated"] = False
+
+    def _list_count(key: str) -> int:
+        value = payload.get(key)
+        return len(value) if isinstance(value, list) else 0
+
+    gated = payload.get("gated")
+    gated_detail_count = 0
+    if isinstance(gated, dict):
+        gated_detail_count = len(gated.get("numbers", [])) + sum(
+            len(values) for values in gated.get("by_gate", {}).values()
+            if isinstance(values, list)
+        )
+
+    minimum_sections = {
+        "bundles": selected_count,
+        "related_not_bundleable": _list_count("related_not_bundleable"),
+        "merge_candidates": _list_count("merge_candidates"),
+        "unbundled": _list_count("unbundled"),
+        "gated_details": gated_detail_count,
+        "pool": _list_count("pool"),
+        "dropped": _list_count("dropped"),
+        "excluded": _list_count("excluded"),
+        "closeable_trackers": _list_count("closeable_trackers"),
+        "weights": len(payload.get("weights") or {}),
+        "claims_config": len(payload.get("claims_config") or {}),
+    }
+    minimum_sections = {
+        key: count for key, count in minimum_sections.items() if count
+    }
+
+    # This is the precise empty-bundle success skeleton. Its fixed names,
+    # request echo, as-of disclosure and selection ledger define the minimum
+    # useful response even when no selected group can be emitted.
+    minimum_data = dict(payload)
+    minimum_data["bundles"] = []
+    for key in (
+        "related_not_bundleable",
+        "merge_candidates",
+        "unbundled",
+        "pool",
+        "dropped",
+        "excluded",
+        "closeable_trackers",
+    ):
+        minimum_data[key] = []
+    if isinstance(gated, dict):
+        minimum_data["gated"] = {
+            "count": gated.get("count", 0),
+            "by_gate": {},
+            "numbers": [],
+        }
+    minimum_data["weights"] = {}
+    minimum_data["claims_config"] = {}
+    minimum_data["truncated"] = True
+    minimum_tokens = stamp_omissions(
+        minimum_data,
+        minimum_sections,
+        minimum_tokens=None,
+        selected_bundles=selected_count,
+        emitted_bundles=0,
+        omitted_bundles=selected_count,
+    )
+
+    global_sections: dict[str, int] = {}
+    bundle_sections: list[dict[str, int]] = [
+        {} for _ in selected_bundles
+    ]
+
+    def _counts_for(emitted: int) -> dict[str, int]:
+        counts = dict(global_sections)
+        for section_counts in bundle_sections[:emitted]:
+            for key, value in section_counts.items():
+                counts[key] = counts.get(key, 0) + value
+        omitted = selected_count - emitted
+        if omitted:
+            counts["bundles"] = omitted
+        return counts
+
+    def _estimate(data: dict, emitted: int) -> int:
+        return stamp_omissions(
+            data,
+            _counts_for(emitted),
+            minimum_tokens=minimum_tokens,
+            selected_bundles=selected_count,
+            emitted_bundles=emitted,
+            omitted_bundles=selected_count - emitted,
+        )
+
+    def _record_global(section: str, count: int) -> None:
+        if count:
+            global_sections[section] = global_sections.get(section, 0) + count
+            payload["truncated"] = True
+
+    def _record_bundle(index: int, section: str, count: int) -> None:
+        if count:
+            counts = bundle_sections[index]
+            counts[section] = counts.get(section, 0) + count
+            payload["truncated"] = True
+
+    def _clear_list(key: str) -> None:
+        values = payload.get(key)
+        if isinstance(values, list) and values:
+            _record_global(key, len(values))
+            payload[key] = []
+
+    estimate = _estimate(payload, selected_count)
+    if estimate <= budget_tokens:
+        return payload
+
+    # Optional one-call enrichment goes before every selected group detail.
+    if with_briefs:
+        enrichment = (
+            "labels",
+            "author",
+            "created_at",
+            "updated_at",
+            "html_url",
+            "excerpt",
+            "files_existing",
+            "files_missing",
+            "not_in_vocabulary",
+        )
+        for index, bundle in enumerate(payload["bundles"]):
+            removed = 0
+            for member in bundle["members"]:
+                for key in enrichment:
+                    if key in member:
+                        member.pop(key)
+                        removed += 1
+            _record_bundle(index, "member_enrichment", removed)
+        estimate = _estimate(payload, selected_count)
+        if estimate <= budget_tokens:
+            return payload
+
+    # Rejected-pair and ranking diagnostics go before selected bundle facts.
+    for key in (
+        "related_not_bundleable",
+        "merge_candidates",
+        "unbundled",
+    ):
+        _clear_list(key)
+        estimate = _estimate(payload, selected_count)
+        if estimate <= budget_tokens:
+            return payload
+
+    if isinstance(payload.get("gated"), dict):
+        gated_data = payload["gated"]
+        detail_count = len(gated_data.get("numbers", [])) + sum(
+            len(values) for values in gated_data.get("by_gate", {}).values()
+            if isinstance(values, list)
+        )
+        if detail_count:
+            payload["gated"] = {
+                "count": gated_data.get("count", 0),
+                "by_gate": {},
+                "numbers": [],
+            }
+            _record_global("gated_details", detail_count)
+            estimate = _estimate(payload, selected_count)
+            if estimate <= budget_tokens:
+                return payload
+
+    for key in (
+        "pool",
+        "dropped",
+        "excluded",
+        "closeable_trackers",
+    ):
+        _clear_list(key)
+        estimate = _estimate(payload, selected_count)
+        if estimate <= budget_tokens:
+            return payload
+
+    # Bundle detail is stripped by bounded stages, with one serialization per
+    # stage rather than a full payload pass for each group.
+    for index, bundle in enumerate(payload["bundles"]):
+        pairs = bundle.get("pairs")
+        if isinstance(pairs, list) and pairs:
+            _record_bundle(index, "bundle_pairs", len(pairs))
+            bundle["pairs"] = []
+    estimate = _estimate(payload, selected_count)
+    if estimate <= budget_tokens:
+        return payload
+
+    for index, bundle in enumerate(payload["bundles"]):
+        if bundle.pop("why_not_bigger", None) is not None:
+            _record_bundle(index, "why_not_bigger", 1)
+    estimate = _estimate(payload, selected_count)
+    if estimate <= budget_tokens:
+        return payload
+
+    for index, bundle in enumerate(payload["bundles"]):
+        tests = bundle.get("cochanged_tests")
+        if isinstance(tests, list) and tests:
+            _record_bundle(index, "cochanged_tests", len(tests))
+            bundle["cochanged_tests"] = []
+    estimate = _estimate(payload, selected_count)
+    if estimate <= budget_tokens:
+        return payload
+
+    for key in ("linked", "analog"):
+        for index, bundle in enumerate(payload["bundles"]):
+            files = bundle.get("files")
+            values = files.get(key) if isinstance(files, dict) else None
+            if isinstance(values, list) and values:
+                _record_bundle(index, f"{key}_files", len(values))
+                files[key] = []
+        estimate = _estimate(payload, selected_count)
+        if estimate <= budget_tokens:
+            return payload
+
+    for index, bundle in enumerate(payload["bundles"]):
+        files = bundle.get("files")
+        direct = files.get("direct") if isinstance(files, dict) else None
+        if isinstance(direct, list) and len(direct) > 1:
+            _record_bundle(index, "direct_files", len(direct) - 1)
+            files["direct"] = direct[:1]
+    estimate = _estimate(payload, selected_count)
+    if estimate <= budget_tokens:
+        return payload
+
+    for key in ("weights", "claims_config"):
+        values = payload.get(key)
+        if isinstance(values, dict) and values:
+            _record_global(key, len(values))
+            payload[key] = {}
+            estimate = _estimate(payload, selected_count)
+            if estimate <= budget_tokens:
+                return payload
+
+    # Select the longest fitting group prefix. Candidate serialization is
+    # logarithmic in the number of groups, and every candidate carries the
+    # same measured minimum and a ledger for its actual emitted prefix.
+    low, high = 0, selected_count
+    best = 0
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = dict(payload)
+        candidate["bundles"] = selected_bundles[:middle]
+        candidate["truncated"] = bool(
+            global_sections
+            or any(bundle_sections[:middle])
+            or middle < selected_count
+        )
+        candidate_estimate = _estimate(candidate, middle)
+        if candidate_estimate <= budget_tokens:
+            best = middle
+            low = middle + 1
+        else:
+            high = middle - 1
+
+    if best == 0:
+        # The one canonical skeleton is also the CLI's below-floor success
+        # response. Its measured estimate remains greater than the request
+        # when the caller cannot afford even the minimum.
+        return minimum_data
+
+    payload["bundles"] = selected_bundles[:best]
+    payload["truncated"] = bool(
+        global_sections or any(bundle_sections[:best]) or best < selected_count
+    )
+    _estimate(payload, best)
+    return payload
 
 
 _UNTRUSTED_NOTE = "untrusted: GitHub user content"
@@ -3864,6 +4095,88 @@ def _fit_paragraphs(body: str, allowance: int) -> str:
         if fitted:
             return fitted
     return _hard_cap(body, allowance)
+
+
+_DECISION_BUDGET_SECTIONS = (
+    "live", "linked_prs", "files", "analog", "claim_evidence", "fixing_prs", "blocking",
+)
+
+
+def _budget_decision(decision: dict, budget_tokens: int) -> dict:
+    if json_chars(decision) <= budget_tokens * 4:
+        return decision
+    sections = [key for key in _DECISION_BUDGET_SECTIONS if decision.get(key)]
+    decision["truncated"] = True
+    minimum = {**decision, **dict.fromkeys(sections)}
+    minimum["omitted_sections"] = decision["omitted_sections"] + sections
+    minimum_tokens = stamp_omissions(
+        minimum, dict.fromkeys(sections, 1), minimum_tokens=None,
+    )
+    counts: dict[str, int] = {}
+    for key in sections:
+        decision[key] = None
+        decision["omitted_sections"].append(key)
+        counts[key] = 1
+        if stamp_omissions(decision, counts, minimum_tokens=minimum_tokens) <= budget_tokens:
+            break
+    if "omissions" not in decision:
+        stamp_omissions(decision, counts, minimum_tokens=minimum_tokens)
+    return decision
+
+
+def _budget_full_brief(packet: dict, budget_tokens: int) -> dict:
+    cap = budget_tokens * 4
+    if json_chars(packet) <= cap:
+        return packet
+    packet["truncated"] = True
+    body = packet["body"]["untrusted_text"]
+    files = packet["files"]
+    has_live = bool(packet.get("live"))
+    minimum = {
+        **packet, "body": _untrusted(""), "comments": [],
+        "files": {"resolved": [], "unresolved_count": files["unresolved_count"]},
+    }
+    if has_live:
+        minimum["live"] = None
+        minimum["live_error"] = "live block dropped: packet budget"
+    minimum_tokens = stamp_omissions(minimum, {
+        "body": int(bool(body)),
+        "comments": len(packet["comments"]),
+        "files.resolved": len(files["resolved"]),
+        "files.unresolved": len(files["unresolved"]),
+        "live": int(has_live),
+    }, minimum_tokens=None)
+    counts: dict[str, int] = {}
+    if body:
+        counts["body"] = 1
+    packet["body"] = _untrusted("")
+    estimate = stamp_omissions(packet, counts, minimum_tokens=minimum_tokens)
+    if has_live and estimate > budget_tokens:
+        packet["live"] = None
+        packet["live_error"] = minimum["live_error"]
+        counts["live"] = 1
+        estimate = stamp_omissions(packet, counts, minimum_tokens=minimum_tokens)
+    if body and estimate <= budget_tokens:
+        digit_reserve = len(str(budget_tokens)) - len(str(estimate))
+        packet["body"] = _untrusted(_fit_paragraphs(body, cap - json_chars(packet) - digit_reserve))
+        if packet["body"]["untrusted_text"] == body:
+            counts.pop("body")
+        estimate = stamp_omissions(packet, counts, minimum_tokens=minimum_tokens)
+    while estimate > budget_tokens and packet["comments"]:
+        packet["comments"].pop()
+        counts["comments"] = counts.get("comments", 0) + 1
+        estimate = stamp_omissions(packet, counts, minimum_tokens=minimum_tokens)
+    if estimate > budget_tokens:
+        counts["files.unresolved"] = len(files["unresolved"])
+        paths = files["resolved"]
+        packet["files"] = {"resolved": paths[:5], "unresolved_count": files["unresolved_count"]}
+        counts["files.resolved"] = len(paths) - len(packet["files"]["resolved"])
+        estimate = stamp_omissions(packet, counts, minimum_tokens=minimum_tokens)
+        while estimate > budget_tokens and packet["files"]["resolved"]:
+            packet["files"]["resolved"].pop()
+            counts["files.resolved"] += 1
+            estimate = stamp_omissions(packet, counts, minimum_tokens=minimum_tokens)
+    return packet
 
 
 def _wrap_live_entry(entry: dict, keep: tuple[str, ...]) -> dict:
@@ -4555,84 +4868,10 @@ def _brief(
             "truncated": bool(packet.get("truncated") or packet.get("live_error")),
             "derived": True,
         }
-        encoded = json.dumps(decision, ensure_ascii=True, separators=(",", ":"))
-        if len(encoded) > budget_tokens * 4:
-            decision["truncated"] = True
-            for key in (
-                "live", "linked_prs", "files", "analog", "claim_evidence",
-                "fixing_prs", "blocking",
-            ):
-                if key in decision:
-                    decision[key] = None
-                    decision["omitted_sections"].append(key)
-                encoded = json.dumps(decision, ensure_ascii=True, separators=(",", ":"))
-                if len(encoded) <= budget_tokens * 4:
-                    break
-        return decision
-
-    if budget_tokens:
-        budget_chars = budget_tokens * 4
-
-        def _size(pkt: dict) -> int:
-            return len(
-                json.dumps(
-                    pkt, sort_keys=True, ensure_ascii=True, separators=(",", ":")
-                )
-            )
-
-        if packet.get("live"):
-            # A live block that cannot fit inside the envelope even over an
-            # empty body can never ship: degrade it up front to the
-            # documented live:null + note shape, so the body allowance is
-            # measured against a skeleton that actually can.
-            probe_live = dict(packet)
-            probe_live["body"] = _untrusted("")
-            probe_live["derived"] = True
-            probe_live["truncated"] = True
-            if _size(probe_live) > budget_chars:
-                packet["live"] = None
-                packet["live_error"] = "live block dropped: packet budget"
-                packet["truncated"] = True
-
-        probe = dict(packet)
-        probe["body"] = _untrusted("")
-        # The mandatory echoes ride inside the envelope, not after it:
-        # `derived` serializes onto every packet and `truncated` onto any
-        # packet a trim touched, so both widths are reserved BEFORE the
-        # body allowance is computed — with zero comments nothing absorbs
-        # them, and a body filled to exactly the bound overflows it once
-        # the flags serialize in.
-        probe["derived"] = True
-        probe["truncated"] = True
-        allowance = budget_chars - _size(probe)
-        body_text = packet["body"]["untrusted_text"]
-        fitted = _fit_paragraphs(body_text, allowance)
-        if fitted != body_text:
-            packet["truncated"] = True
-        packet["body"] = _untrusted(fitted)
-        # derived is stamped before the backstop loops so their size
-        # checks measure the FINAL packet shape, flags included.
-        packet["derived"] = True
-        while _size(packet) > budget_chars and packet["comments"]:
-            packet["comments"].pop()
-            packet["truncated"] = True
-        if _size(packet) > budget_chars:
-            # File backstop: keep the files SHAPE stable under truncation —
-            # unresolved_count survives — and keep trimming the resolved
-            # tail while the packet is still over budget, so the backstop
-            # cannot return an oversized packet it had room to fix
-            # (pr45 review K15 / CUB#72fbe41d). A budget below the packet's
-            # skeleton floor bottoms out here with truncated: true.
-            packet["files"] = {
-                "resolved": packet["files"]["resolved"][:5],
-                "unresolved_count": packet["files"]["unresolved_count"],
-            }
-            packet["truncated"] = True
-            while packet["files"]["resolved"] and _size(packet) > budget_chars:
-                packet["files"]["resolved"] = packet["files"]["resolved"][:-1]
+        return _budget_decision(decision, budget_tokens)
 
     packet["derived"] = True
-    return packet
+    return _budget_full_brief(packet, budget_tokens)
 
 
 def brief(

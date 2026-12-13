@@ -316,6 +316,83 @@ def _selected_rows(payload: Any, list_key: str | None) -> list[Any] | None:
     return None
 
 
+def _projection_report(
+    command: str | None,
+    data: Any,
+    fields: list[str],
+    *,
+    error: dict | None,
+) -> dict:
+    """Describe the CLI row collections affected by ``--fields``.
+
+    Missing keys are evidence-based: an empty row collection reports the
+    selected keys, but does not claim that any of them were absent.
+    """
+    supports_projection = command in _LIST_KEY_BY_COMMAND or command in {
+        "churn", "item", "open", "sql"
+    }
+    if not supports_projection:
+        return {"supported": False, "collections": []}
+
+    if error is not None or not fields:
+        return {"supported": True, "collections": []}
+
+    collection: tuple[str, list[Any]] | None = None
+    if isinstance(data, list):
+        collection = ("", data)
+    elif command == "item" and isinstance(data, dict) and "number" in data:
+        collection = ("", [data])
+    elif (
+        command in _LIST_KEY_BY_COMMAND
+        and isinstance(data, dict)
+        and isinstance(data.get(_LIST_KEY_BY_COMMAND[command]), list)
+    ):
+        key = _LIST_KEY_BY_COMMAND[command]
+        collection = ("/" + key.replace("~", "~0").replace("/", "~1"), data[key])
+    elif isinstance(data, dict) and isinstance(data.get("rows"), list):
+        rows = data["rows"]
+        columns = data.get("columns")
+        if rows and isinstance(rows[0], list) and isinstance(columns, list):
+            missing = {
+                field for field in fields
+                if field not in columns
+                or any(
+                    columns.index(field) >= len(row)
+                    for row in rows
+                    if isinstance(row, list) and field in columns
+                )
+            }
+            return {
+                "supported": True,
+                "collections": [{
+                    "path": "/rows",
+                    "selected_fields": list(fields),
+                    "missing_fields": sorted(missing),
+                    "rows": len(rows),
+                }],
+            }
+        collection = ("/rows", rows)
+
+    if collection is None:
+        return {"supported": True, "collections": []}
+
+    path, rows = collection
+    missing = set()
+    if rows:
+        for row in rows:
+            if isinstance(row, dict):
+                missing.update(field for field in fields if field not in row)
+    return {
+        "supported": True,
+        "collections": [{
+            "path": path,
+            "selected_fields": list(fields),
+            "missing_fields": sorted(missing),
+            "rows": len(rows),
+        }],
+    }
+
+
 #: The envelope contract version (issues #92/#93 AC12): every envelope names
 #: the contract it answers with, additively after `truncated`.
 ENVELOPE_VERSION = "0.3"
@@ -513,6 +590,11 @@ def emit_result(
             freshness = {**freshness, "refreshed": True}
     fields = _fields_of(args)
     list_key = _LIST_KEY_BY_COMMAND.get(getattr(args, "cmd", None))
+    projection = None
+    if getattr(args, "projection_diagnostics", False):
+        projection = _projection_report(
+            getattr(args, "cmd", None), data, fields, error=error
+        )
     payload = data
     columns: list[str] | None = None
     if fields and error is None:
@@ -567,6 +649,8 @@ def emit_result(
         truncated=truncated,
         freshness=freshness,
     )
+    if projection is not None:
+        env["projection"] = projection
     if error is not None and echo:
         # Review F1: the echo is best-effort — a dead stderr must not stop
         # the envelope rendering on a live stdout below.
@@ -606,6 +690,8 @@ def emit_result(
         # line rides after the render, so a dead stderr cannot cost the
         # caller its (successful) answer either.
         _echo_stderr(identity_line)
+    if projection is not None and fmt in ("jsonl", "text"):
+        _echo_stderr(json.dumps({"projection": projection}, ensure_ascii=False))
 
 
 def _emit_text(data: Any) -> None:
@@ -1865,7 +1951,7 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
         conn.close()
     emit_result(
         args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line,
-        truncated=(query_fn is _brief_batch_query or getattr(args, "view", None) == "decision")
+        truncated=query_fn in (_brief_batch_query, _brief_query, _bundle_query)
         and bool(data.get("truncated")),
     )
     return 0
@@ -2296,7 +2382,22 @@ def _brief_batch_query(
         conn, repo, numbers, budget_tokens=budget_tokens, config=config,
         weights=weights, exclude_bots=exclude_bots, view=view,
     )
-    return {"briefs": packets, "truncated": any(p.get("truncated") for p in packets)}
+    data = {"briefs": packets, "truncated": any(p.get("truncated") for p in packets)}
+    ledgers = [packet["omissions"] for packet in packets if "omissions" in packet]
+    if ledgers:
+        from zaxbygraph.packet_budget import json_chars, tokens_for_chars
+
+        counts: dict[str, int] = {}
+        for ledger in ledgers:
+            for key, count in ledger["sections"].items():
+                counts[key] = counts.get(key, 0) + count
+        data["omissions"] = {
+            "reason": "budget",
+            "estimated_tokens": max(tokens_for_chars(json_chars(p)) for p in packets),
+            "minimum_tokens": max(ledger["minimum_tokens"] for ledger in ledgers),
+            "sections": counts,
+        }
+    return data
 
 
 def cmd_brief(args: argparse.Namespace) -> int:
@@ -4059,6 +4160,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--fields",
             default=None,
             help="Comma-separated keys to project result rows to (e.g. repo,number)",
+        )
+        sp.add_argument(
+            "--projection-diagnostics",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Report projected collections and fields missing from returned rows",
         )
         if repo:
             sp.add_argument("--repo", default=argparse.SUPPRESS,

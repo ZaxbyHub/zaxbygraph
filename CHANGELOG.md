@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- **#154 / #155** Budgeted bundles retain selected issues and cohort evidence
+  ahead of rejected pairs. Bundle and brief results report what a budget
+  omitted and the compact minimum. MCP 2026-07-28 clients can send a budget for
+  brief, bundle, search or related. CLI projections can opt into diagnostics.
+
 ## [0.9.0]
 
 Revision-safe MCP inventories on schema v14. The 22-tool registry digest

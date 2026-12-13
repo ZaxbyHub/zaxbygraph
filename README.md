@@ -272,6 +272,7 @@ Every command accepts:
 | `--repo OWNER/REPO` | Which repo to act on. Defaults to the `origin` remote of the current git repo — for real, on every command (issue #2). Pass `--repo ''` for an explicit no-filter across the whole DB. Exception: `export-corpus` and the derived reads (all seven of `similar`/`explain`/`coupling`/`eval`/`triage`/`bundle`/`brief`) refuse `--repo ''` (`repo_required`) — results are defined per repo. |
 | `--format json\|compact\|jsonl\|text` | Output format. Defaults to `text` on a TTY and `json` when piped. `json` and `compact` always carry the envelope; `jsonl` prints list payloads one object per line (any `head -n` prefix parses; rows only — no envelope, so no identity fields on that surface); `text` is a light flattening of the payload only and the only format with the stderr identity line — **prefer `json` for anything parsed**. |
 | `--fields a,b` | Project rows to those keys (unknown keys are omitted). Applies to list payloads (including the row lists inside dict payloads — search items, related nodes, similar candidates, triage rows, bundle bundles; sibling keys such as `total_matches` are dropped on those commands), `item` (single object or multi-number rows), and `sql` rows in both row modes; not to other nested arrays. |
+| `--projection-diagnostics` | Show which collections support projection and which requested keys were missing from returned rows. JSON and compact include a `projection` envelope field. JSONL reports diagnostics as a separate JSON line on stderr and keeps stdout as the usual rows. An empty collection reports zero rows. The `changes` command reports projection unsupported and retains its cursor. |
 | `--rows objects\|array`, `--limit N` | `sql` only: row shape (objects by default) and row cap (default 200). |
 | `--max-body-chars N` | `item` only: truncate bodies to N chars and mark them `truncated: true`. `0` is the explicit uncapped override (the default 20 KiB body bound does not apply); a negative value is a usage error. The MCP `get_item` `max_body_chars` argument follows the same contract. |
 | `--max-comments K` | `item` only: cap the comment list to K entries (first, last, and maintainer comments preferred, survivors chronological) and report `comments_omitted`. Maintainer means the repo owner's login. |
@@ -440,11 +441,21 @@ Each bundle payload carries members, per-pair rationale (with the
 content-hashed `bundle_id`; the top-level payload reports the `gated`
 block and `closeable_trackers` alongside the pool. `--as-of T` answers
 from the same temp-table snapshot view `triage --as-of` uses.
-`--budget-tokens` (a positive integer; `0`/negative values are
-`bad_request`) caps the whole serialized payload (chars/4): bundles drop
-first, then the tails of `merge_candidates`/`related_not_bundleable`,
-then the `pool` echo and the `unbundled`/`gated` audit tails, with
-`truncated: true` marking any payload that needed it.
+`--budget-tokens` takes a positive integer. Budgeted results keep selected
+bundles in order, preserving member IDs, gates, scores, collisions and
+representative file evidence ahead of lower-priority detail. Each bundle
+lists its `workstreams` and `areas` from member label prefixes.
+
+Budgets estimate one token for every four characters of compact ASCII JSON,
+rounded up. The estimate covers `data`, including the omission ledger. JSON
+escaping affects this estimate, and presentation whitespace and the outer
+envelope are outside it. `data.omissions` shows the estimate, the minimum
+for the compact response, and which sections lost content. A budgeted
+bundle also reports selected, emitted and omitted bundle counts there.
+Both the packet and its envelope signal truncation. A CLI budget below the
+minimum returns the compact response with that floor and truncation marked.
+For `triage`, the existing inner `truncated` and `next_cursor` still
+describe ranked rows available on a later page.
 
 `brief N --also M [--also K ...]` returns several work packets in one read.
 The first positional number and repeated `--also` values keep the requested
@@ -457,6 +468,24 @@ Batch mode cannot be combined with `--live`. MCP `brief` accepts the equivalent
 boolean `truncated` field that is true if any packet was truncated. Calls
 without `also` return a single packet. The MCP array is capped at nine
 entries because `number` is the first packet.
+When a batch has budget omissions, its ledger sums section counts across
+positions and gives the maximum per-packet estimate and minimum. The
+allowance applies separately at each position, including duplicates.
+
+On MCP 2026-07-28, `brief`, `bundle`, `related`, and `search` accept the
+positive integer `_meta["zaxbygraph/budgetTokens"]`. An explicit
+`arguments.budget_tokens` takes precedence. A malformed supplied budget
+returns `bad_request`. If an explicit modern budget cannot fit the
+minimum, the tool returns `bad_request` with the required estimate. For
+a batch, it reports the largest required minimum and the whole call fails.
+Legacy protocol requests ignore this metadata.
+
+A budgeted MCP search can omit items from a page while still exposing its
+regular next-page cursor. Keep the input cursor and retry the same query at
+a higher budget to recover items from that page. For page one, retry
+without a cursor. If sync changed the inventory epoch, the retained
+cursor returns `restart_required`. Start again at page one. In related
+results, the seed is retained and edge details are shed before other nodes.
 
 `brief N` is the work packet: the triage row for N, the body truncated
 under `--budget-tokens` (chars/4, a positive integer — `0`/negative values
@@ -470,12 +499,10 @@ analog with its fix diffstat,
 and linked PRs, plus the `[triage]` echo every derived payload carries
 (weights, `config_source`, `formula_version`). The budget bound holds
 whenever `--budget-tokens` is at or above the packet's skeleton floor.
-That floor is title-dependent — roughly 470-650 tokens for a bare issue
-with the default `[triage]` echo, ~480 for a short title — because the
-title rides in the skeleton untruncated; the exact bound is per-packet,
-so a long-titled issue sits near the top of the range. Smaller budgets
-return the skeleton with `truncated: true`, and the
-envelope covers the complete packet, `--live` content included. Issue/PR
+The floor depends on the retained evidence and includes the omission
+ledger when the budget binds. Smaller CLI budgets return the skeleton
+with `truncated: true` and its measured minimum. Size accounting includes
+`--live` packet content. Issue/PR
 titles, item body text, comment bodies, and live gh output travel inside
 `{"untrusted_text": ...}`
 (author logins and metadata fields are not wrapped) and the packet

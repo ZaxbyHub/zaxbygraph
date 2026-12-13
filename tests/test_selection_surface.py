@@ -806,30 +806,16 @@ class OneCallBundleTests(_StoreTestCase):
             "a 200-token one-call payload must be cut and flagged"
             f" truncated=true (got {env_tiny['data'].get('truncated')!r})",
         )
-        # (round 7) the 200-token envelope must be within its OWN budget:
-        # a cut payload that still exceeds its budget has not been cut to
-        # the budget.
-        self.assertLessEqual(
-            len(json.dumps(env_tiny).encode("utf-8")),
-            200 * 4,
-            "the 200-token one-call payload exceeds its own budget"
-            " (chars/4 convention)",
-        )
-        # hard budget assertions (plan-critic R1): the 4000-token payload
-        # must be WITHIN budget (chars/4) and cutting must actually reduce
-        # the payload.
-        self.assertLessEqual(
-            len(json.dumps(env).encode("utf-8")),
-            4000 * 4,
-            "the 4000-token one-call payload exceeds its own budget"
-            " (chars/4 convention)",
-        )
-        self.assertLess(
-            len(json.dumps(env_tiny).encode("utf-8")),
-            len(json.dumps(env).encode("utf-8")),
-            "the 200-token payload must be strictly shorter than the"
-            " 4000-token one (cutting must have occurred)",
-        )
+        # #155 defines the estimate over compact ASCII JSON data, including
+        # its ledger. The outer envelope and formatting have variable width.
+        sizes = []
+        for requested, result in ((200, env_tiny), (4000, env)):
+            data = result["data"]
+            chars = len(json.dumps(data, ensure_ascii=True, separators=(",", ":")))
+            self.assertLessEqual(chars, requested * 4)
+            self.assertEqual(data["omissions"]["estimated_tokens"], (chars + 3) // 4)
+            sizes.append(chars)
+        self.assertLess(*sizes)
 
     def test_bundle_budget_sheds_brief_fields_before_bundles(self) -> None:
         """RED at the pre-fix implementation head 5fc2404, GREEN after the
