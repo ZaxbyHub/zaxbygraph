@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "created_utc": "2026-12-13T15:25:39Z",
+  "cutoff": "2026-12-12T23:59:59Z",
+  "repo": "fixture/zaxbygraph-search-d1",
+  "corpus": {
+    "items": [
+      {"number": 101, "kind": "issue", "title": "Report-first search hides original bug", "body": "The query tokenizer splits the exact phrase report_first_search and ranks incidental discussion above the original report.", "updated_at": "2026-12-01T12:00:00Z"},
+      {"number": 102, "kind": "pr", "title": "Fix transaction rollback on retry", "body": "The transaction rollback restores the watermark after a retry.", "updated_at": "2026-12-02T12:00:00Z"},
+      {"number": 103, "kind": "issue", "title": "Review cursor retry behavior", "body": "A review asks whether cursor retry is safe after a timeout.", "updated_at": "2026-12-03T12:00:00Z"},
+      {"number": 104, "kind": "issue", "title": "Path lookup misses changed files", "body": "The failure occurs while indexing src/zaxbygraph/query.py after repeated incremental sync.", "updated_at": "2026-12-04T12:00:00Z"},
+      {"number": 105, "kind": "issue", "title": "SQLite locked during database recovery", "body": "OperationalError: database is locked while reopening the history database after interruption.", "updated_at": "2026-12-05T12:00:00Z"},
+      {"number": 106, "kind": "issue", "title": "Shared transaction handling for two stores", "body": "The shared transaction updates each store watermark atomically.", "updated_at": "2026-12-06T12:00:00Z"},
+      {"number": 107, "kind": "issue", "title": "Shared transaction handling for cache", "body": "The shared transaction commits the cache row after the store watermark.", "updated_at": "2026-12-06T13:00:00Z"},
+      {"number": 108, "kind": "issue", "title": "Network retry budget is exhausted", "body": "The request loop reaches its retry budget when the network is unavailable.", "updated_at": "2026-12-07T12:00:00Z"},
+      {"number": 109, "kind": "issue", "title": "Cache timeout causes stale reads", "body": "A timeout can return stale cache data. The timeout cache test is intermittent.", "updated_at": "2026-12-08T12:00:00Z"},
+      {"number": 110, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-01T12:00:00Z"},
+      {"number": 111, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-02T12:00:00Z"},
+      {"number": 112, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-03T12:00:00Z"},
+      {"number": 113, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-04T12:00:00Z"},
+      {"number": 114, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-05T12:00:00Z"},
+      {"number": 115, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-06T12:00:00Z"},
+      {"number": 116, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-07T12:00:00Z"},
+      {"number": 117, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-08T12:00:00Z"},
+      {"number": 118, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-09T12:00:00Z"},
+      {"number": 119, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-10T12:00:00Z"},
+      {"number": 120, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-11T12:00:00Z"},
+      {"number": 121, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-12T12:00:00Z"},
+      {"number": 122, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-13T12:00:00Z"},
+      {"number": 123, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-14T12:00:00Z"},
+      {"number": 124, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-15T12:00:00Z"},
+      {"number": 125, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-16T12:00:00Z"},
+      {"number": 126, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-17T12:00:00Z"},
+      {"number": 127, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-18T12:00:00Z"},
+      {"number": 128, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-19T12:00:00Z"},
+      {"number": 129, "kind": "issue", "title": "Timeout cache timeout cache timeout cache", "body": "timeout cache timeout cache timeout cache timeout cache", "updated_at": "2026-11-20T12:00:00Z"},
+      {"number": 130, "kind": "issue", "title": "Future report about expired lease", "body": "report expired lease cleanup", "updated_at": "2026-12-13T00:00:00Z"}
+    ],
+    "comments": [
+      {"id": 1, "number": 101, "body": "report first search exact identifier report_first_search", "created_at": "2026-12-01T13:00:00Z"},
+      {"id": 2, "number": 103, "body": "cursor retry after timeout in the review thread", "created_at": "2026-12-03T13:00:00Z"}
+    ],
+    "reviews": [
+      {"id": 1, "number": 102, "body": "review transaction rollback safety on retry", "created_at": "2026-12-02T13:00:00Z"},
+      {"id": 2, "number": 103, "body": "cursor retry should preserve the review discussion", "created_at": "2026-12-03T14:00:00Z"}
+    ]
+  },
+  "cases": [
+    {"id": "report_single", "intent": "report", "query": "report first search", "positive": [101], "uncertainty": "low"},
+    {"id": "pr_transaction", "intent": "pr", "query": "transaction rollback retry", "positive": [102], "uncertainty": "low"},
+    {"id": "review_discussion", "intent": "discussion", "query": "cursor retry review", "positive": [103], "uncertainty": "medium"},
+    {"id": "path_lookup", "intent": "path", "query": "src/zaxbygraph/query.py incremental sync", "positive": [104], "uncertainty": "medium"},
+    {"id": "error_fragment", "intent": "report", "query": "OperationalError database is locked", "positive": [105], "uncertainty": "low"},
+    {"id": "multi_positive", "intent": "report", "query": "shared transaction watermark", "positive": [106, 107], "uncertainty": "medium"},
+    {"id": "candidate_miss", "intent": "report", "query": "transport saturation", "positive": [108], "uncertainty": "high"},
+    {"id": "ranking_miss", "intent": "report", "query": "timeout cache", "positive": [109], "uncertainty": "medium"},
+    {"id": "zero_lexical", "intent": "report", "query": "claimlesslyabsent", "positive": [], "uncertainty": "high"},
+    {"id": "future_excluded", "intent": "report", "query": "report expired lease", "positive": [], "uncertainty": "high"}
+  ]
+}

@@ -1,0 +1,47 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from benchmark_search_factorial import D1_KEY, D1_KEY_SHA256, run_factorial
+
+
+class SearchHoldoutGuardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.receipt = run_factorial(D1_KEY, expected_sha256=D1_KEY_SHA256)
+        cls.cases = {case["case_id"]: case for case in cls.receipt["cases"]}
+
+    def test_candidate_miss_is_distinguished_from_ranking_miss(self):
+        candidate_miss = self.cases["candidate_miss"]["variants"]["issue_prefilter"]
+        self.assertIn(108, candidate_miss["candidate_misses"])
+        self.assertNotIn(108, candidate_miss["candidates"])
+
+        ranking_miss = self.cases["ranking_miss"]["variants"]["issue_prefilter"]
+        self.assertIn(109, ranking_miss["candidates"])
+        self.assertIn(109, ranking_miss["ranking_misses"])
+        self.assertNotIn(109, ranking_miss["ranked"][:20])
+
+    def test_zero_lexical_hits_and_no_answer_are_counted_as_abstentions(self):
+        result = self.cases["zero_lexical"]["variants"]["issue_prefilter"]
+        self.assertTrue(result["zero_lexical_hits"])
+        self.assertTrue(result["abstained"])
+
+        negative = self.cases["future_excluded"]["variants"]["issue_prefilter"]
+        self.assertTrue(negative["abstained"])
+
+    def test_case_key_digest_mismatch_is_rejected_before_evaluation(self):
+        raw = Path(D1_KEY).read_bytes()
+        with tempfile.TemporaryDirectory() as folder:
+            altered = Path(folder) / "tampered.json"
+            altered.write_bytes(raw + b" ")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                run_factorial(altered, expected_sha256=D1_KEY_SHA256)
+
+    def test_receipt_binds_the_frozen_case_key_and_cutoff(self):
+        self.assertEqual(self.receipt["key_sha256"], D1_KEY_SHA256)
+        self.assertEqual(self.receipt["corpus_id"], "fixture/zaxbygraph-search-d1")
+        self.assertEqual(self.receipt["cutoff"], "2026-12-12T23:59:59Z")
+
+
+if __name__ == "__main__":
+    unittest.main()
