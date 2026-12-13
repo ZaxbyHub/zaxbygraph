@@ -1,8 +1,12 @@
+import contextlib
+import hashlib
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from benchmark_search_factorial import D1_KEY, D1_KEY_SHA256, run_factorial
+from benchmark_search_factorial import D1_KEY, D1_KEY_SHA256, main, run_factorial
 
 
 class SearchHoldoutGuardTests(unittest.TestCase):
@@ -38,6 +42,37 @@ class SearchHoldoutGuardTests(unittest.TestCase):
             altered.write_bytes(raw + b" ")
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 run_factorial(altered, expected_sha256=D1_KEY_SHA256)
+
+    def test_matching_digest_does_not_bypass_fixture_shape_checks(self):
+        mutations = (
+            ("comments", "id", None),
+            ("reviews", "id", None),
+            ("comments", "id", 1 << 63),
+            ("items", "number", 1 << 63),
+            ("items", "kind", []),
+            ("cases", "intent", []),
+            ("cases", "uncertainty", []),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            malformed = Path(folder) / "malformed.json"
+            for collection, field, value in mutations:
+                with self.subTest(collection=collection, field=field, value=value):
+                    key = json.loads(D1_KEY.read_bytes())
+                    rows = key["cases"] if collection == "cases" else key["corpus"][collection]
+                    if value is None:
+                        del rows[0][field]
+                    else:
+                        rows[0][field] = value
+                    raw = json.dumps(key).encode("utf-8")
+                    malformed.write_bytes(raw)
+                    stdout = io.StringIO()
+                    with contextlib.redirect_stdout(stdout):
+                        exit_code = main([
+                            "--cases", str(malformed),
+                            "--expected-sha256", hashlib.sha256(raw).hexdigest(),
+                        ])
+                    self.assertEqual(exit_code, 2)
+                    self.assertIn(field, json.loads(stdout.getvalue())["error"])
 
     def test_receipt_binds_the_frozen_case_key_and_cutoff(self):
         self.assertEqual(self.receipt["key_sha256"], D1_KEY_SHA256)

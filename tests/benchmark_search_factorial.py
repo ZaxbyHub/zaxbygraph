@@ -34,6 +34,7 @@ MAX_ITEMS = 500
 MAX_CHILD_ROWS = 1000
 MAX_TEXT_BYTES = 8192
 RRF_K = 60
+MAX_SQLITE_ID = (1 << 63) - 1
 ROUTE_NAMES = (
     "stock",
     "stock_postfilter",
@@ -68,6 +69,10 @@ def _parse_time(value: str, field: str) -> datetime:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"{field} must include a UTC offset")
     return parsed.astimezone(timezone.utc)
+
+
+def _valid_sqlite_id(value: Any) -> bool:
+    return type(value) is int and 0 < value <= MAX_SQLITE_ID
 
 
 def _load_key(path: str | Path, expected_sha256: str) -> tuple[dict[str, Any], str]:
@@ -108,9 +113,9 @@ def _validate_key(key: dict[str, Any]) -> tuple[list[dict[str, Any]], datetime]:
     for index, row in enumerate(items):
         if not isinstance(row, dict):
             raise ValueError(f"item {index} must be an object")
-        if type(row.get("number")) is not int or row["number"] <= 0:
-            raise ValueError(f"item {index} requires a positive number")
-        if row.get("kind") not in {"issue", "pr"}:
+        if not _valid_sqlite_id(row.get("number")):
+            raise ValueError(f"item {index} requires a positive SQLite number")
+        if row.get("kind") not in ("issue", "pr"):
             raise ValueError(f"item {index} kind must be issue or pr")
         if not isinstance(row.get("title"), str) or not isinstance(
             row.get("body"), str
@@ -126,8 +131,10 @@ def _validate_key(key: dict[str, Any]) -> tuple[list[dict[str, Any]], datetime]:
         for index, row in enumerate(family):
             if not isinstance(row, dict):
                 raise ValueError(f"child row {index} must be an object")
-            if type(row.get("number")) is not int or row["number"] <= 0:
-                raise ValueError(f"child row {index} requires a positive number")
+            if not _valid_sqlite_id(row.get("id")):
+                raise ValueError(f"child row {index} requires a positive SQLite id")
+            if not _valid_sqlite_id(row.get("number")):
+                raise ValueError(f"child row {index} requires a positive SQLite number")
             if not isinstance(row.get("body"), str):
                 raise ValueError(f"child row {index} requires a string body")
             if len(row["body"].encode("utf-8")) > MAX_TEXT_BYTES:
@@ -145,7 +152,7 @@ def _validate_key(key: dict[str, Any]) -> tuple[list[dict[str, Any]], datetime]:
         if not isinstance(case_id, str) or not case_id or case_id in seen_ids:
             raise ValueError(f"case {index} requires a unique non-empty id")
         seen_ids.add(case_id)
-        if case.get("intent") not in {"report", "pr", "discussion", "path"}:
+        if case.get("intent") not in ("report", "pr", "discussion", "path"):
             raise ValueError(f"case {case_id} has an unsupported intent")
         if not isinstance(case.get("query"), str) or not case["query"].strip():
             raise ValueError(f"case {case_id} requires a non-empty query")
@@ -153,14 +160,14 @@ def _validate_key(key: dict[str, Any]) -> tuple[list[dict[str, Any]], datetime]:
             raise ValueError(f"case {case_id} query exceeds 512 characters")
         positive = case.get("positive")
         if not isinstance(positive, list) or any(
-            type(number) is not int or number <= 0 for number in positive
+            not _valid_sqlite_id(number) for number in positive
         ):
             raise ValueError(
                 f"case {case_id} positive must be a list of positive integers"
             )
         if len(set(positive)) != len(positive):
             raise ValueError(f"case {case_id} positive contains duplicate item numbers")
-        if case.get("uncertainty") not in {"low", "medium", "high"}:
+        if case.get("uncertainty") not in ("low", "medium", "high"):
             raise ValueError(
                 f"case {case_id} requires a low, medium, or high uncertainty"
             )
