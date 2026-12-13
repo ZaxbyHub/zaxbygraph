@@ -486,6 +486,9 @@ a higher budget to recover items from that page. For page one, retry
 without a cursor. If sync changed the inventory epoch, the retained
 cursor returns `restart_required`. Start again at page one. In related
 results, the seed is retained and edge details are shed before other nodes.
+Budgeted related results report either the graph's node cap or budget
+clipping in both truncation flags. The budget ledger lists cuts caused by
+the packet budget.
 
 `brief N` is the work packet: the triage row for N, the body truncated
 under `--budget-tokens` (chars/4, a positive integer — `0`/negative values

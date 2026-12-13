@@ -353,15 +353,9 @@ def _projection_report(
         rows = data["rows"]
         columns = data.get("columns")
         if rows and isinstance(rows[0], list) and isinstance(columns, list):
-            missing = {
-                field for field in fields
-                if field not in columns
-                or any(
-                    columns.index(field) >= len(row)
-                    for row in rows
-                    if isinstance(row, list) and field in columns
-                )
-            }
+            common_width = min(len(row) for row in rows if isinstance(row, list))
+            available = set(columns[:common_width])
+            missing = set(fields) - available
             return {
                 "supported": True,
                 "collections": [{

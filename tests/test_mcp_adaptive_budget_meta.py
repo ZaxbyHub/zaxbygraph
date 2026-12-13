@@ -278,7 +278,13 @@ class McpAdaptiveBudgetMetaTests(unittest.TestCase):
         )
         self.assertFalse(result.get("isError", False), {"tool": "related", "error": envelope.get("error")})
         self.assertTrue(envelope.get("truncated"), {"tool": "related", "truncated": envelope.get("truncated")})
-        self.assertFalse(envelope["data"].get("truncated"), {"tool": "related", "data_truncated": envelope["data"].get("truncated")})
+        self.assertTrue(envelope["data"]["truncated"])
+        self.assertNotIn("omissions", envelope["data"])
+        _, unbudgeted = self._result_and_envelope(
+            self.session.call_tool("related", {"number": 1, "max_nodes": 1})
+        )
+        self.assertTrue(unbudgeted["truncated"])
+        self.assertNotIn("truncated", unbudgeted["data"])
 
 if __name__ == "__main__":
     unittest.main()

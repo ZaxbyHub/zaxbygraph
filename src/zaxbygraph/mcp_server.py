@@ -1167,10 +1167,10 @@ def _budget_search_data(
 
 def _budget_related_data(
     data: dict, budget_tokens: int, *, modern: bool, seed_number: int,
-    slug: str, db_path: Path,
+    slug: str, db_path: Path, source_truncated: bool,
 ) -> bool:
     """Fit a related graph while keeping its seed and dropping dangling edges."""
-    data["truncated"] = False
+    data["truncated"] = source_truncated
     if _packet_estimate(data) <= budget_tokens:
         return False
 
@@ -1518,7 +1518,7 @@ def _tool_related(arguments: dict, ctx) -> dict:
         if budget_tokens is not None:
             budget_cut = _budget_related_data(
                 data, budget_tokens, modern=ctx.modern, seed_number=number,
-                slug=slug, db_path=db_path,
+                slug=slug, db_path=db_path, source_truncated=source_truncated,
             )
         truncated = source_truncated or budget_cut
         return _read_envelope(conn, slug, db_path, data, truncated, ctx)
@@ -2042,7 +2042,11 @@ def _tool_bundle(arguments: dict, ctx) -> dict:
             allow_shared_files, max_files, budget_tokens, None, as_of,
             True,
         )
-        return _read_envelope(conn, slug, db_path, data, False, ctx)
+        _enforce_packet_minimum(
+            data, arguments.get("budget_tokens"), modern=getattr(ctx, "modern", False),
+            tool="bundle", slug=slug, db_path=db_path,
+        )
+        return _read_envelope(conn, slug, db_path, data, bool(data.get("truncated")), ctx)
     finally:
         conn.close()
 
@@ -2074,10 +2078,11 @@ def _tool_brief(arguments: dict, ctx) -> dict:
                 _brief_query, conn, slug, db_path, number, budget_tokens, live,
                 exclude_bots, None, view,
             )
-        return _read_envelope(
-            conn, slug, db_path, data,
-            (bool(also) or view == "decision") and bool(data.get("truncated")), ctx,
+        _enforce_packet_minimum(
+            data, arguments.get("budget_tokens"), modern=getattr(ctx, "modern", False),
+            tool="brief", slug=slug, db_path=db_path,
         )
+        return _read_envelope(conn, slug, db_path, data, bool(data.get("truncated")), ctx)
     finally:
         conn.close()
 
@@ -4379,11 +4384,6 @@ def _dispatch(msg: dict, method: str, has_id: bool, req_id, ctx: _Context) -> No
                 arguments = dict(arguments)
                 arguments["budget_tokens"] = budget_tokens
             env = handler(arguments, ctx)
-            if isinstance(env, dict) and isinstance(env.get("data"), dict):
-                _enforce_packet_minimum(
-                    env["data"], budget_tokens, modern=modern, tool=name,
-                    slug=env.get("repo"), db_path=env.get("db"),
-                )
         except _InputRequired as required:
             # The modern era resolves without Roots: a repo-less, un-pinned
             # call asks the client for `repo` instead of round-tripping.

@@ -125,6 +125,44 @@ class ProjectionDiagnosticsTests(unittest.TestCase):
         projection = self._projection(diagnosed)
         self.assertEqual(projection, {"supported": False, "collections": []})
 
+    def test_empty_sql_array_names_fields_without_claiming_missing_values(self) -> None:
+        code, envelope, stderr = self._call(
+            "sql", "SELECT 1 AS known WHERE 0", *self.base,
+            "--rows", "array", "--fields", "known,unavailable", "--projection-diagnostics",
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(envelope["data"]["rows"], [])
+        self.assertEqual(self._projection(envelope)["collections"], [{
+            "path": "/rows",
+            "selected_fields": ["known", "unavailable"],
+            "missing_fields": [],
+            "rows": 0,
+        }])
+
+
+class SqlArrayProjectionCostTests(unittest.TestCase):
+    def test_wide_rows_do_not_repeat_column_lookups_per_cell(self) -> None:
+        from zaxbygraph.cli import _projection_report
+
+        class CountedColumns(list):
+            lookups = 0
+
+            def __contains__(self, value):
+                self.lookups += 1
+                return super().__contains__(value)
+
+            def index(self, value):
+                self.lookups += 1
+                return super().index(value)
+
+        fields = [f"column_{i}" for i in range(32)]
+        columns = CountedColumns(fields)
+        selected = [*fields, "unavailable"]
+        data = {"columns": columns, "rows": [list(range(32)) for _ in range(40)]}
+        report = _projection_report("sql", data, selected, error=None)
+        self.assertEqual(report["collections"][0]["missing_fields"], ["unavailable"])
+        self.assertLessEqual(columns.lookups, len(selected), "repeated SQL column lookups")
+
 
 if __name__ == "__main__":
     unittest.main()
