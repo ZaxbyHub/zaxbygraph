@@ -46,6 +46,18 @@ ROUTE_NAMES = (
 )
 
 
+class _CountingConnection(sqlite3.Connection):
+    """Count Python execute calls without tracing SQLite's internal steps."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.execute_calls = 0
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        self.execute_calls += 1
+        return super().execute(sql, parameters)
+
+
 def _parse_time(value: str, field: str) -> datetime:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{field} must be a non-empty ISO timestamp")
@@ -246,6 +258,7 @@ def score_ranking(
         "at": metrics,
         "candidate_misses": candidate_misses,
         "ranking_misses": ranking_misses,
+        "lexical_hits": len(lexical),
         "zero_lexical_hits": not lexical,
         "abstained": not metrics["20"]["returned"],
     }
@@ -259,22 +272,14 @@ def _search_route(
     *,
     kind: str | None = None,
 ) -> tuple[list[int], list[dict[str, Any]], int]:
-    count = 0
-
-    def trace(_statement: str) -> None:
-        nonlocal count
-        count += 1
-
-    conn.set_trace_callback(trace)
-    try:
-        if kind is None:
-            result = search(conn, query, limit=limit, repo=repo)
-        else:
-            result = _search(conn, query, limit=limit, repo=repo, kind=kind)
-    finally:
-        conn.set_trace_callback(None)
+    start_calls = conn.execute_calls  # type: ignore[attr-defined]
+    if kind is None:
+        result = search(conn, query, limit=limit, repo=repo)
+    else:
+        result = _search(conn, query, limit=limit, repo=repo, kind=kind)
     rows = result["items"]
-    return [row["number"] for row in rows], rows, count
+    call_count = conn.execute_calls - start_calls  # type: ignore[attr-defined]
+    return [row["number"] for row in rows], rows, call_count
 
 
 def _or_route(
@@ -284,25 +289,17 @@ def _or_route(
     match = broadened if broadened != strict else strict
     if match == '""':
         return [], 0
-    count = 0
-
-    def trace(_statement: str) -> None:
-        nonlocal count
-        count += 1
-
-    conn.set_trace_callback(trace)
-    try:
-        _total, hits = _run_search_pass(
-            conn,
-            match,
-            repo,
-            limit,
-            kind="issue",
-            phrase=build_phrase_query(query),
-        )
-    finally:
-        conn.set_trace_callback(None)
-    return [int(hit["number"]) for hit in hits], count
+    start_calls = conn.execute_calls  # type: ignore[attr-defined]
+    _total, hits = _run_search_pass(
+        conn,
+        match,
+        repo,
+        limit,
+        kind="issue",
+        phrase=build_phrase_query(query),
+    )
+    call_count = conn.execute_calls - start_calls  # type: ignore[attr-defined]
+    return [int(hit["number"]) for hit in hits], call_count
 
 
 def _title_or_route(
@@ -312,25 +309,17 @@ def _title_or_route(
     if broadened == '""':
         return [], 0
     match = f"title : ({broadened})"
-    count = 0
-
-    def trace(_statement: str) -> None:
-        nonlocal count
-        count += 1
-
-    conn.set_trace_callback(trace)
-    try:
-        rows = conn.execute(
-            """SELECT items.number
-               FROM items_fts JOIN items ON items.id = items_fts.rowid
-               WHERE items_fts MATCH ? AND items.repo = ? AND items.kind = 'issue'
-               ORDER BY bm25(items_fts, 10.0, 1.0, 3.0, 0.5) ASC,
-                        items.updated_at DESC, items.repo ASC, items.number ASC""",
-            (match, repo),
-        ).fetchall()
-    finally:
-        conn.set_trace_callback(None)
-    return [int(row[0]) for row in rows], count
+    start_calls = conn.execute_calls  # type: ignore[attr-defined]
+    rows = conn.execute(
+        """SELECT items.number
+           FROM items_fts JOIN items ON items.id = items_fts.rowid
+           WHERE items_fts MATCH ? AND items.repo = ? AND items.kind = 'issue'
+           ORDER BY bm25(items_fts, 10.0, 1.0, 3.0, 0.5) ASC,
+                    items.updated_at DESC, items.repo ASC, items.number ASC""",
+        (match, repo),
+    ).fetchall()
+    call_count = conn.execute_calls - start_calls  # type: ignore[attr-defined]
+    return [int(row[0]) for row in rows], call_count
 
 
 def _rrf(rankings: list[list[int]]) -> list[int]:
@@ -353,10 +342,19 @@ def _wilson(successes: int, trials: int) -> dict[str, float] | None:
     return {"low": max(0.0, center - margin), "high": min(1.0, center + margin)}
 
 
-def _summarize(cases: list[dict[str, Any]]) -> dict[str, Any]:
+def _summarize(
+    cases: list[dict[str, Any]], *, allow_subset: bool = False
+) -> dict[str, Any]:
     summary: dict[str, Any] = {}
+    observed_routes = {
+        route for case in cases for route in case["variants"]
+    }
+    if not allow_subset and observed_routes != set(ROUTE_NAMES):
+        raise ValueError("full summary requires every retrieval route")
     for route in ROUTE_NAMES:
         route_cases = [case for case in cases if route in case["variants"]]
+        if not route_cases:
+            continue
         positive_cases = [case for case in route_cases if case["positive"]]
         route_summary: dict[str, Any] = {"at": {}}
         for cutoff in ("1", "5", "20"):
@@ -389,8 +387,9 @@ def _summarize(cases: list[dict[str, Any]]) -> dict[str, Any]:
                     for case in route_cases if not case["positive"]
                 ),
                 "correct_abstentions": sum(
-                    case["variants"][route]["abstained"]
-                    for case in route_cases if not case["positive"]
+                    case["variants"][route]["at"][cutoff]["abstained"]
+                    for case in route_cases
+                    if not case["positive"]
                 ),
             }
         route_summary["precision_denominator"] = sum(
@@ -457,7 +456,7 @@ def run_factorial(
     """Evaluate fixed retrieval routes on the sealed, cutoff-bounded corpus."""
     key, digest = _load_key(case_path, expected_sha256)
     cases, cutoff = _validate_key(key)
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect(":memory:", factory=_CountingConnection)
     conn.row_factory = sqlite3.Row
     try:
         init_schema(conn)
@@ -544,27 +543,43 @@ def run_factorial(
             fused = _rrf([ranked_or, ranked_title])
             fusion_calls = or_calls + title_calls
 
+            stock_issue_candidates = [
+                row["number"] for row in stock_rows if row["kind"] == "issue"
+            ]
             ranked_by_route = {
-                "stock": (ranked_stock, ranked_stock, stock_calls),
-                "stock_postfilter": (ranked_stock, [n for n in ranked_stock if n in {
-                    row["number"] for row in stock_rows if row["kind"] == "issue"
-                }], stock_calls),
-                "issue_prefilter": (ranked_issue, ranked_issue, issue_calls),
-                "issue_or": (ranked_or, ranked_or, or_calls),
-                "issue_title_or": (ranked_title, ranked_title, title_calls),
-                "issue_fusion": (fused, fused, fusion_calls),
-                "pr_prefilter": (ranked_pr, ranked_pr, pr_calls),
+                "stock": (ranked_stock, ranked_stock, stock_calls, ranked_stock),
+                "stock_postfilter": (
+                    ranked_stock,
+                    stock_issue_candidates,
+                    stock_calls,
+                    ranked_stock,
+                ),
+                "issue_prefilter": (
+                    ranked_issue,
+                    ranked_issue,
+                    issue_calls,
+                    ranked_issue,
+                ),
+                "issue_or": (ranked_or, ranked_or, or_calls, ranked_or),
+                "issue_title_or": (
+                    ranked_title,
+                    ranked_title,
+                    title_calls,
+                    ranked_title,
+                ),
+                "issue_fusion": (fused, fused, fusion_calls, fused),
+                "pr_prefilter": (ranked_pr, ranked_pr, pr_calls, ranked_pr),
                 "discussion_prefilter": (
                     ranked_discussion,
                     discussion_candidates,
                     stock_calls,
+                    ranked_stock,
                 ),
             }
             variants: dict[str, Any] = {}
             candidate_union: set[int] = set()
             for route in ROUTE_NAMES:
-                ranked, candidates, calls = ranked_by_route[route]
-                lexical_candidates = candidates
+                ranked, candidates, calls, lexical_candidates = ranked_by_route[route]
                 score = score_ranking(
                     ranked, candidates, case["positive"], calls=calls,
                     lexical_candidates=lexical_candidates,
@@ -588,14 +603,21 @@ def run_factorial(
             "routes": route_meta,
             "cases": receipts,
             "summary": _summarize(receipts),
+            "summary_by_intent": {
+                intent: _summarize(
+                    [case for case in receipts if case["intent"] == intent],
+                    allow_subset=True,
+                )
+                for intent in sorted({case["intent"] for case in receipts})
+            },
             "comparisons": _comparisons(receipts),
             "candidate_union": {
                 case["case_id"]: case["candidate_union"] for case in receipts
             },
             "cost": {
                 "calls_unit": (
-                    "SQLite statements traced during each route; "
-                    "no network or GitHub calls"
+                    "Python sqlite3.Connection.execute calls, excluding SQLite "
+                    "internal virtual-table steps; no network or GitHub calls"
                 ),
                 "rrf_k": RRF_K,
                 "rrf_weights": {"issue_or": 1.0, "issue_title_or": 1.0},

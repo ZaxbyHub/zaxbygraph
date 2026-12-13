@@ -59,6 +59,12 @@ class SearchRankReceiptTests(unittest.TestCase):
         self.assertEqual(result["at"]["1"]["hits"], [])
         self.assertEqual(result["at"]["1"]["false_positives"], [])
 
+    def test_postfilter_abstention_records_preceding_lexical_match(self):
+        filtered = score_ranking([44], [], [], calls=1, lexical_candidates=[44])
+        self.assertTrue(filtered["abstained"])
+        self.assertFalse(filtered["zero_lexical_hits"])
+        self.assertEqual(filtered["at"]["20"]["returned"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

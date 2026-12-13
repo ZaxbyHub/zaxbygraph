@@ -35,6 +35,9 @@ class SearchFactorialTests(unittest.TestCase):
         self.assertIn(102, pr_case["pr_prefilter"]["ranked"])
         self.assertIn(102, pr_case["pr_prefilter"]["candidates"])
         self.assertIn(102, pr_case["issue_prefilter"]["candidate_misses"])
+        postfiltered = pr_case["stock_postfilter"]
+        self.assertNotIn(102, postfiltered["candidates"])
+        self.assertEqual(postfiltered["lexical_hits"], len(pr_case["stock"]["candidates"]))
 
         discussion_case = self.cases["review_discussion"]["variants"]
         self.assertIn(103, discussion_case["discussion_prefilter"]["ranked"])
@@ -70,6 +73,16 @@ class SearchFactorialTests(unittest.TestCase):
             self.assertGreaterEqual(top1["wilson95"]["high"], top1["hit_rate"])
             self.assertGreater(summary[route]["precision_denominator"], 0)
             self.assertGreater(summary[route]["recall_denominator"], 0)
+
+    def test_calls_count_application_statements_and_cohorts_have_own_denominators(self):
+        summary = self.receipt["summary"]
+        # Each nonempty query uses one application SELECT in the title route.
+        # The FTS engine can execute many internal statements for that SELECT.
+        self.assertEqual(summary["issue_title_or"]["calls"], len(self.cases))
+        self.assertEqual(summary["stock"]["calls"], summary["stock_postfilter"]["calls"])
+        report = self.receipt["summary_by_intent"]["report"]
+        self.assertEqual(report["issue_prefilter"]["at"]["5"]["positive_cases"], 5)
+        self.assertEqual(report["issue_prefilter"]["at"]["5"]["negative_cases"], 2)
 
     def test_single_factor_comparisons_and_candidate_union_are_explicit(self):
         expected_pairs = {
