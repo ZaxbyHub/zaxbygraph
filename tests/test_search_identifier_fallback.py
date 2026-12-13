@@ -21,6 +21,21 @@ class SearchIdentifierFallbackTests(TempDBTest):
         self.assertEqual(code, 0, stderr.getvalue())
         return json.loads(stdout.getvalue())["data"]
 
+    def test_explicit_default_match_policy_matches_omitted_option(self) -> None:
+        self.src.add_issue(issue(
+            18, title="Packet dispatch route", body="The route is flaky.",
+        ))
+        self.sync()
+
+        implicit = self._search("packet dispatch", "--intent", "report")
+        self.assertEqual([row["number"] for row in implicit["items"]], [18])
+        explicit = self._search(
+            "packet dispatch", "--intent", "report", "--match", "default",
+        )
+        self.assertEqual(explicit["match_policy"], "default")
+        self.assertEqual(explicit["items"], implicit["items"])
+        self.assertEqual(explicit["total_matches"], implicit["total_matches"])
+
     def test_missing_underscore_identifier_abstains_in_literal_mode(self) -> None:
         self.src.add_issue(issue(
             1, title="Packet dispatch route", body="The packet dispatch route is flaky.",

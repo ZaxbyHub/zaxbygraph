@@ -4251,9 +4251,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--match",
         dest="match_policy",
-        choices=("literal", "broad"),
+        choices=("default", "literal", "broad"),
         default="default",
-        help="literal verifies one exact identifier in stored text; broad labels lexical expansion",
+        help="default keeps standard search; literal verifies one exact identifier in stored text; broad labels lexical expansion",
     )
     sp.add_argument(
         "--limit",
