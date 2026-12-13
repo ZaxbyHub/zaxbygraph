@@ -815,6 +815,41 @@ corresponding snippets. Each is null or an object with `repo`, `kind`, `id`,
 and the stored `url` (null when unavailable). The top-level `html_url`
 still points to the parent issue or pull request.
 
+#### Report intent and literal identifiers
+
+```sh
+zaxbygraph search --intent report 'cache reconnect' --format json
+zaxbygraph search --intent report --match literal 'cache_reconnect' --format json
+zaxbygraph search --match broad 'cache_reconnect timeout' --format json
+```
+
+`--intent report` searches issues and their discussions. It scopes eligible
+items before counting and paging. Within each strict or expanded pass, the
+existing evidence and phrase tiers come first. A matching issue title, body,
+or label supplies that issue's BM25 score. Report ranking uses the existing
+index statistics, rounds scores to two significant digits, and orders each
+bucket by most recent update, then repository and issue number.
+`--intent all` searches issues and PRs.
+
+`--match literal` accepts a single ASCII identifier of up to 128 characters,
+starting with a letter or underscore. It compares raw text case-insensitively
+for ASCII letters. Letters, numbers, underscores and combining marks prevent
+a partial word match. It searches stored titles, bodies, comments and supported
+review bodies, including PR discussion when the intent is `all`. Each excerpt
+comes from a verified occurrence. The scan costs time proportional to the stored
+text in scope. `--match broad` uses the strict-first lexical search and labels
+any expanded rows. Either match option combines with either intent.
+
+JSON and compact output for these opt-ins include `intent`, `match_policy`,
+`strict_hits` and `expanded_hits` for the current page, and `expanded_matches`
+for the disjoint expanded portion of the full result set. A literal hit counts
+toward `strict_hits`. Each result carries `match_kind` (`literal`, `strict` or
+`expanded`) and `matched_sources` (`item`, `comment`, or `review`). JSONL
+streams the rows with those per-row fields. Offsets are relative to the store
+at query time, so sync can change where a later page starts.
+These options are available through the CLI. MCP search uses the existing
+lexical policy.
+
 ```json
 {
   "items": [{

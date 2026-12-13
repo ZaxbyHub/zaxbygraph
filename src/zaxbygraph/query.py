@@ -5,7 +5,9 @@ import os
 import re
 import sqlite3
 import time
+import unicodedata
 from collections import defaultdict, deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from zaxbygraph import __version__
@@ -326,6 +328,7 @@ _SEARCH_MERGED = """
     SELECT hit.repo AS repo, hit.number AS number,
            hit.repo || '#' || hit.number AS hit_key,
            MIN(hit.score) AS score,
+           MIN(CASE WHEN hit.src = 1 THEN hit.score END) AS item_score,
            MAX(CASE WHEN hit.src = 1 THEN 1 ELSE 0 END) AS has_item_hit,
            SUM(CASE WHEN hit.src = 0 THEN 1 ELSE 0 END) AS matching_comments,
            SUM(CASE WHEN hit.src = 2 THEN 1 ELSE 0 END) AS matching_reviews,
@@ -335,18 +338,16 @@ _SEARCH_MERGED = """
                {item_bm25} AS score,
                1 AS src,
                items.updated_at AS upd
-        FROM items_fts
-        JOIN items ON items.id = items_fts.rowid
-        WHERE items_fts MATCH :match{item_repo}{item_bots}
+        FROM {item_from}
+        WHERE {item_match}{kind_filter}{item_repo}{item_bots}
         UNION ALL
         SELECT comments.repo AS repo, comments.number AS number,
-               bm25(comments_fts) AS score,
+               {comment_score} AS score,
                0 AS src,
                items.updated_at AS upd
-        FROM comments_fts
-        JOIN comments ON comments.pk = comments_fts.rowid
+        FROM {comment_from}
         JOIN items ON items.repo = comments.repo AND items.number = comments.number
-        WHERE comments_fts MATCH :match{comment_repo}{comment_bots}{comment_item_bots}{reviews_arm}
+        WHERE {comment_match}{kind_filter}{comment_repo}{comment_bots}{comment_item_bots}{reviews_arm}
     ) AS hit
     GROUP BY hit.repo, hit.number
 """
@@ -360,15 +361,80 @@ _SEARCH_MERGED = """
 _REVIEWS_ARM = """
         UNION ALL
         SELECT reviews.repo AS repo, reviews.number AS number,
-               bm25(reviews_fts) AS score,
+               {review_score} AS score,
                2 AS src,
                items.updated_at AS upd
-        FROM reviews_fts
-        JOIN reviews ON reviews.id = reviews_fts.rowid
+        FROM {review_from}
         JOIN items ON items.repo = reviews.repo AND items.number = reviews.number
-        WHERE reviews_fts MATCH :match{review_repo}
-          AND items.repo = reviews.repo AND items.number = reviews.number{review_bots}{review_item_bots}
+        WHERE {review_match}{kind_filter}{review_repo}{review_bots}{review_item_bots}
 """
+
+_ITEM_KIND_FILTER = " AND items.kind = :kind"
+_LITERAL_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+
+
+@dataclass(frozen=True)
+class _SearchSource:
+    from_sql: str
+    match: str
+    score: str
+    snippet: str
+
+
+def _literal_predicate(column: str) -> str:
+    # Invoke the boundary verifier only for text containing the ASCII needle.
+    return (
+        f"(CASE WHEN instr(lower({column}), :match) > 0 "
+        f"THEN zg_literal_snippet({column}) IS NOT NULL ELSE 0 END)"
+    )
+
+
+def _search_source(
+    table: str, *, literal: bool, legacy: bool = False
+) -> _SearchSource:
+    if literal:
+        body = _literal_predicate(f"{table}.body")
+        snippet = f"zg_literal_snippet({table}.body)"
+        if table == "items":
+            return _SearchSource(
+                table, f"({_literal_predicate('items.title')} OR {body})", "0",
+                f"coalesce(zg_literal_snippet(items.title), {snippet})",
+            )
+        return _SearchSource(table, body, "0", snippet)
+
+    fts = f"{table}_fts"
+    pk = "pk" if table == "comments" else "id"
+    score = f"bm25({fts})"
+    if table == "items":
+        score = _ITEM_BM25_LEGACY if legacy else _ITEM_BM25
+    return _SearchSource(
+        f"{fts} JOIN {table} ON {table}.{pk} = {fts}.rowid",
+        f"{fts} MATCH :match",
+        score,
+        f"snippet({fts}, -1, '«', '»', '…', 12)",
+    )
+
+
+def _literal_snippet(pattern: re.Pattern, text: str | None) -> str | None:
+    if not isinstance(text, str):
+        return None
+    for found in pattern.finditer(text):
+        start, end = found.span()
+        if (start and unicodedata.category(text[start - 1]).startswith("M")) or (
+            end < len(text) and unicodedata.category(text[end]).startswith("M")
+        ):
+            continue
+        before, after = max(0, start - 60), min(len(text), end + 60)
+        return (
+            ("…" if before else "") + text[before:start] + "«" + found[0] + "»"
+            + text[end:after] + ("…" if after < len(text) else "")
+        )
+    return None
+
+
+def _report_score_bucket(score: float) -> float:
+    # The width follows the magnitude of the score in this index snapshot.
+    return float(format(score, ".2g"))
 
 #: Bot-exclusion semi-joins (issue #71 C6 / plan CF-D), spliced into every
 #: search arm IN THE SQL — pre-ranking, so counts, snippets and pagination
@@ -434,21 +500,37 @@ def _merged_search_sql(
     *,
     legacy: bool = False,
     exclude_bots: bool = False,
+    kind: str | None = None,
+    literal: bool = False,
 ) -> str:
     """The formatted _SEARCH_MERGED pass SQL (repo/number-grouped, bot
     semi-joins spliced in when exclude_bots)."""
     item_repo = " AND items.repo = :repo" if repo else ""
     comment_repo = " AND comments.repo = :repo" if repo else ""
     review_repo = " AND reviews.repo = :repo" if repo else ""
+    kind_filter = _ITEM_KIND_FILTER if kind else ""
+    item = _search_source("items", literal=literal, legacy=legacy)
+    comment = _search_source("comments", literal=literal)
+    review = _search_source("reviews", literal=literal)
     return _SEARCH_MERGED.format(
-        item_bm25=_ITEM_BM25_LEGACY if legacy else _ITEM_BM25,
+        item_bm25=item.score,
+        item_from=item.from_sql,
+        item_match=item.match,
+        kind_filter=kind_filter,
         item_repo=item_repo,
         item_bots=_ITEM_BOT_FILTER if exclude_bots else "",
         comment_bots=_COMMENT_BOT_FILTER if exclude_bots else "",
         comment_item_bots=_ITEM_BOT_FILTER if exclude_bots else "",
         comment_repo=comment_repo,
+        comment_from=comment.from_sql,
+        comment_match=comment.match,
+        comment_score=comment.score,
         reviews_arm="" if legacy else _REVIEWS_ARM.format(
+            kind_filter=kind_filter,
             review_repo=review_repo,
+            review_from=review.from_sql,
+            review_match=review.match,
+            review_score=review.score,
             review_bots=_REVIEW_BOT_FILTER if exclude_bots else "",
             review_item_bots=_ITEM_BOT_FILTER if exclude_bots else "",
         ),
@@ -462,13 +544,15 @@ def _search_pass_total(
     *,
     legacy: bool = False,
     exclude_bots: bool = False,
+    kind: str | None = None,
+    literal: bool = False,
 ) -> int:
     """The pass's distinct-item COUNT, independent of any page limit (issue
     #72 C14): the count queries materialize no rows."""
-    merged = _merged_search_sql(repo, legacy=legacy, exclude_bots=exclude_bots)
-    params: dict[str, object] = {"match": match}
-    if repo:
-        params["repo"] = repo
+    merged = _merged_search_sql(
+        repo, legacy=legacy, exclude_bots=exclude_bots, kind=kind, literal=literal
+    )
+    params = {"match": match, "repo": repo, "kind": kind}
     return int(conn.execute(f"SELECT COUNT(*) FROM ({merged})", params).fetchone()[0])
 
 
@@ -482,6 +566,9 @@ def _run_search_pass(
     exclude_bots: bool = False,
     phrase: str | None = None,
     known_total: int | None = None,
+    kind: str | None = None,
+    literal: bool = False,
+    report_rank: bool = False,
 ) -> tuple[int, list[sqlite3.Row]]:
     """One MATCH pass over items+comments (+reviews on v7 stores): returns
     (total distinct items, top-`limit` rows). Total is computed pre-limit so
@@ -493,10 +580,11 @@ def _run_search_pass(
     within the item-text tier, then bm25, recency, and (repo, number) as the
     stable tie-breaks. The tier flags ride every row so hydration and the
     caller never re-derive them."""
-    merged = _merged_search_sql(repo, legacy=legacy, exclude_bots=exclude_bots)
-    params: dict[str, object] = {"match": match}
-    if repo:
-        params["repo"] = repo
+    merged = _merged_search_sql(
+        repo, legacy=legacy, exclude_bots=exclude_bots, kind=kind, literal=literal
+    )
+    params = {"match": match, "repo": repo, "kind": kind}
+    rank = "zg_report_bucket(coalesce(item_score, score))" if report_rank else "score"
     # A caller that just computed the pass total (the fallback's broadened
     # COUNT) hands it in: re-running the identical COUNT re-evaluated the
     # whole merged FTS pass a second time for a discarded value (FB-018).
@@ -507,7 +595,7 @@ def _run_search_pass(
     if phrase is None:
         page_sql = (
             f"SELECT * FROM ({merged}) "
-            "ORDER BY has_item_hit DESC, score ASC, updated_at DESC, "
+            f"ORDER BY has_item_hit DESC, {rank} ASC, updated_at DESC, "
             "repo ASC, number ASC LIMIT :limit"
         )
         page = conn.execute(page_sql, {**params, "limit": limit}).fetchall()
@@ -524,7 +612,7 @@ def _run_search_pass(
         f"SELECT m.*, CASE WHEN p.repo IS NULL THEN 0 ELSE 1 END AS phrase_hit "
         f"FROM ({merged}) AS m "
         "LEFT JOIN phrase_hits p ON p.repo = m.repo AND p.number = m.number "
-        "ORDER BY m.has_item_hit DESC, phrase_hit DESC, m.score ASC, "
+        f"ORDER BY m.has_item_hit DESC, phrase_hit DESC, {rank} ASC, "
         "m.updated_at DESC, m.repo ASC, m.number ASC LIMIT :limit"
     )
     page = conn.execute(
@@ -539,6 +627,8 @@ def _search_bots_omitted(
     repo: str | None,
     *,
     legacy: bool = False,
+    kind: str | None = None,
+    literal: bool = False,
 ) -> int:
     """Count the bot-authored matches the exclusion filter removes (issue #71
     C6, amended by the 08b review): DISTINCT matched ITEMS whose own author
@@ -546,31 +636,29 @@ def _search_bots_omitted(
     comment, a human review) — plus matching comment and review rows
     authored by bots, under the widest (broadened) match. Bounded COUNTs, no
     row materialization."""
-    comment_repo = " AND comments.repo = :repo" if repo else ""
-    review_repo = " AND reviews.repo = :repo" if repo else ""
     # One row per matched item (the merged pass GROUPs by repo+number), so
     # COUNT(*) over the bot-author join is the distinct omitted-item count.
-    merged = _merged_search_sql(repo, legacy=legacy, exclude_bots=False)
+    merged = _merged_search_sql(repo, legacy=legacy, kind=kind, literal=literal)
     arms = [
         f"SELECT COUNT(*) FROM ({merged}) AS m "
         "JOIN items ON items.repo = m.repo AND items.number = m.number "
         "JOIN actors ON actors.login = items.author "
-        "WHERE actors.is_bot = 1",
-        "SELECT COUNT(*) FROM comments_fts "
-        "JOIN comments ON comments.pk = comments_fts.rowid "
-        "JOIN actors ON actors.login = comments.author "
-        f"WHERE comments_fts MATCH :match AND actors.is_bot = 1{comment_repo}",
+        "WHERE actors.is_bot = 1"
     ]
-    if not legacy:
-        arms.append(
-            "SELECT COUNT(*) FROM reviews_fts "
-            "JOIN reviews ON reviews.id = reviews_fts.rowid "
-            "JOIN actors ON actors.login = reviews.author "
-            f"WHERE reviews_fts MATCH :match AND actors.is_bot = 1{review_repo}"
+    for table in ("comments",) if legacy else ("comments", "reviews"):
+        source = _search_source(table, literal=literal)
+        owner = (
+            f"JOIN items ON items.repo = {table}.repo AND items.number = {table}.number "
+            if kind or literal else ""
         )
-    params: dict[str, object] = {"match": match}
-    if repo:
-        params["repo"] = repo
+        repo_filter = f" AND {table}.repo = :repo" if repo else ""
+        kind_filter = _ITEM_KIND_FILTER if kind else ""
+        arms.append(
+            f"SELECT COUNT(*) FROM {source.from_sql} {owner}"
+            f"JOIN actors ON actors.login = {table}.author "
+            f"WHERE {source.match} AND actors.is_bot = 1{repo_filter}{kind_filter}"
+        )
+    params = {"match": match, "repo": repo, "kind": kind}
     row = conn.execute(
         "SELECT " + " + ".join(f"({arm})" for arm in arms), params
     ).fetchone()
@@ -583,6 +671,7 @@ def _hydrate_search_hit(
     hit: sqlite3.Row,
     *,
     exclude_bots: bool = False,
+    literal: bool = False,
 ) -> dict | None:
     """Materialize one merged hit: item columns, an item-text snippet when the
     item text matched, the exact matching-comment count, and the best
@@ -604,29 +693,30 @@ def _hydrate_search_hit(
     if row is None:
         return None
     rec = _row_to_dict(row)
+    params = {"match": match, "repo": repo, "number": number}
     snippet: str = ""
     if hit["has_item_hit"]:
+        source = _search_source("items", literal=literal)
         found = conn.execute(
-            "SELECT snippet(items_fts, -1, '«', '»', '…', 12) "
-            "FROM items_fts JOIN items ON items.id = items_fts.rowid "
-            "WHERE items_fts MATCH ? AND items.repo = ? AND items.number = ? "
-            "LIMIT 1",
-            (match, repo, number),
+            f"SELECT {source.snippet} FROM {source.from_sql} "
+            f"WHERE {source.match} AND items.repo = :repo AND items.number = :number LIMIT 1",
+            params,
         ).fetchone()
         snippet = found[0] if found else ""
     rec["matching_comments"] = int(hit["matching_comments"] or 0)
     comment_snippet: str = ""
     rec["comment_match"] = None
     if rec["matching_comments"]:
+        source = _search_source("comments", literal=literal)
         comment_bots = _COMMENT_BOT_FILTER if exclude_bots else ""
+        order = "" if literal else f"{source.score}, "
         found = conn.execute(
-            "SELECT snippet(comments_fts, -1, '«', '»', '…', 12), "
-            "comments.kind, comments.github_id, comments.html_url "
-            "FROM comments_fts JOIN comments ON comments.pk = comments_fts.rowid "
-            "WHERE comments_fts MATCH ? AND comments.repo = ? AND comments.number = ?"
+            f"SELECT {source.snippet}, comments.kind, comments.github_id, comments.html_url "
+            f"FROM {source.from_sql} "
+            f"WHERE {source.match} AND comments.repo = :repo AND comments.number = :number"
             f"{comment_bots} "
-            "ORDER BY bm25(comments_fts), comments.kind, comments.github_id LIMIT 1",
-            (match, repo, number),
+            f"ORDER BY {order}comments.kind, comments.github_id LIMIT 1",
+            params,
         ).fetchone()
         if found is not None:
             comment_snippet, kind, source_id, url = found
@@ -638,15 +728,16 @@ def _hydrate_search_hit(
     review_snippet: str = ""
     rec["review_match"] = None
     if rec["matching_reviews"]:
+        source = _search_source("reviews", literal=literal)
         review_bots = _REVIEW_BOT_FILTER if exclude_bots else ""
+        order = "" if literal else f"{source.score}, "
         found = conn.execute(
-            "SELECT snippet(reviews_fts, -1, '«', '»', '…', 12), "
-            "'review', reviews.id, reviews.html_url "
-            "FROM reviews_fts JOIN reviews ON reviews.id = reviews_fts.rowid "
-            "WHERE reviews_fts MATCH ? AND reviews.repo = ? AND reviews.number = ?"
+            f"SELECT {source.snippet}, 'review', reviews.id, reviews.html_url "
+            f"FROM {source.from_sql} "
+            f"WHERE {source.match} AND reviews.repo = :repo AND reviews.number = :number"
             f"{review_bots} "
-            "ORDER BY bm25(reviews_fts), reviews.id LIMIT 1",
-            (match, repo, number),
+            f"ORDER BY {order}reviews.id LIMIT 1",
+            params,
         ).fetchone()
         if found is not None:
             review_snippet, kind, source_id, url = found
@@ -691,6 +782,65 @@ def search(
     *,
     offset: int = 0,
     exclude_bots: bool = False,
+    intent: str = "all",
+    match_policy: str = "default",
+) -> dict:
+    """Search stored reports and discussions with optional CLI search policies."""
+    if intent not in ("all", "report"):
+        raise ValueError("unknown search intent")
+    if match_policy not in ("default", "literal", "broad"):
+        raise ValueError("unknown search match policy")
+
+    literal = match_policy == "literal"
+    report_rank = intent == "report" and not literal
+    explain = intent == "report" or match_policy != "default"
+    if literal:
+        if not _LITERAL_IDENTIFIER.fullmatch(query):
+            raise ValueError("--match literal requires one ASCII identifier of up to 128 characters")
+        # Limit ASCII case folding to the needle. Boundaries retain Unicode
+        # word semantics, with combining marks checked separately.
+        pattern = re.compile(r"(?<!\w)(?ai:" + re.escape(query) + r")(?!\w)")
+        conn.create_function(
+            "zg_literal_snippet", 1, lambda text: _literal_snippet(pattern, text),
+            deterministic=True,
+        )
+    if report_rank:
+        conn.create_function("zg_report_bucket", 1, _report_score_bucket, deterministic=True)
+    try:
+        result = _search(
+            conn, query, limit, repo, offset=offset, exclude_bots=exclude_bots,
+            kind="issue" if intent == "report" else None,
+            literal=literal, report_rank=report_rank, explain=explain,
+        )
+    finally:
+        if literal:
+            conn.create_function("zg_literal_snippet", 1, None)
+        if report_rank:
+            conn.create_function("zg_report_bucket", 1, None)
+    if explain:
+        expanded = sum(row["match_kind"] == "expanded" for row in result["items"])
+        result.update(
+            intent=intent,
+            match_policy=match_policy,
+            strict_hits=len(result["items"]) - expanded,
+            expanded_hits=expanded,
+            expanded_matches=result["broadened_matches"] - result["strict_matches"],
+        )
+    return result
+
+
+def _search(
+    conn: sqlite3.Connection,
+    query: str,
+    limit: int = 20,
+    repo: str | None = None,
+    *,
+    offset: int = 0,
+    exclude_bots: bool = False,
+    kind: str | None = None,
+    literal: bool = False,
+    report_rank: bool = False,
+    explain: bool = False,
 ) -> dict:
     """Natural-language search over items and comments (issue #4).
 
@@ -731,11 +881,19 @@ def search(
     if exclude_bots:
         _require_bot_flags(conn)
     index_stale = user_version < CURRENT_USER_VERSION
+    scope = []
+    if repo:
+        scope.append("repo = :repo")
+    if kind:
+        scope.append("kind = :kind")
     corpus_items = conn.execute(
-        "SELECT COUNT(*) FROM items" + (" WHERE repo = ?" if repo else ""),
-        (repo,) if repo else (),
+        "SELECT COUNT(*) FROM items" + (" WHERE " + " AND ".join(scope) if scope else ""),
+        {"repo": repo, "kind": kind},
     ).fetchone()[0]
-    all_query, any_query = build_match_queries(query)
+    if literal:
+        all_query = any_query = query.lower()
+    else:
+        all_query, any_query = build_match_queries(query)
     if all_query == '""':
         return {
             "items": [],
@@ -754,21 +912,22 @@ def search(
     # after the build moves to v8. `index_stale` above keeps its own
     # current-schema meaning and stays a separate signal.
     legacy = user_version < _V7_USER_VERSION
-    phrase = build_phrase_query(query)
+    phrase = None if literal else build_phrase_query(query)
     # The stream must cover offset+limit rows; every strict hit precedes the
     # broadened non-duplicates, so the strict pass fetches the whole window
     # and the broadened pass fills only what the strict set cannot.
     window = offset + limit
     strict_total, strict_rows = _run_search_pass(
         conn, all_query, repo, window, legacy=legacy,
-        exclude_bots=exclude_bots, phrase=phrase,
+        exclude_bots=exclude_bots, phrase=phrase, kind=kind,
+        literal=literal, report_rank=report_rank,
     )
     if any_query != all_query:
         # The broadened COUNT runs whenever the strict pass ran, even when
         # the strict rows already fill the page (issue #72 C14): counts are
         # limit-independent by construction.
         broadened_total = _search_pass_total(
-            conn, any_query, repo, legacy=legacy, exclude_bots=exclude_bots
+            conn, any_query, repo, legacy=legacy, exclude_bots=exclude_bots, kind=kind
         )
     else:
         broadened_total = strict_total
@@ -788,6 +947,7 @@ def search(
         _b_total, or_rows = _run_search_pass(
             conn, any_query, repo, strict_total + need, legacy=legacy,
             exclude_bots=exclude_bots, phrase=phrase, known_total=broadened_total,
+            kind=kind, report_rank=report_rank,
         )
         seen = {(row["repo"], int(row["number"])) for row in strict_rows}
         extra = [
@@ -798,11 +958,19 @@ def search(
         stream.extend((any_query, row, False) for row in extra)
     page = stream[offset : offset + limit]
     items = []
-    for block_match, hit, _strict in page:
+    for block_match, hit, strict in page:
         rec = _hydrate_search_hit(
-            conn, block_match, hit, exclude_bots=exclude_bots
+            conn, block_match, hit, exclude_bots=exclude_bots, literal=literal
         )
         if rec is not None:
+            if explain:
+                sources = (
+                    ("item", hit["has_item_hit"]),
+                    ("comment", hit["matching_comments"]),
+                    ("review", hit["matching_reviews"]),
+                )
+                rec["matched_sources"] = [source for source, matches in sources if matches]
+                rec["match_kind"] = "literal" if literal else ("strict" if strict else "expanded")
             items.append(rec)
     result: dict = {
         "items": items,
@@ -818,7 +986,7 @@ def search(
     if exclude_bots:
         widest = any_query if any_query != all_query else all_query
         result["bots_omitted"] = _search_bots_omitted(
-            conn, widest, repo, legacy=legacy
+            conn, widest, repo, legacy=legacy, kind=kind, literal=literal
         )
     return result
 

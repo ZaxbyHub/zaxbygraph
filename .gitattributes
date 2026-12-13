@@ -1,0 +1,2 @@
+# Preserve the byte-sealed benchmark key on every checkout.
+tests/heldout_search_cases_d1.json -text
