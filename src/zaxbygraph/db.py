@@ -12,13 +12,13 @@ from zaxbygraph.extract import (
 )
 
 SCHEMA_NAME = "schema.sql"
-SCHEMA_VERSION = "13"
+SCHEMA_VERSION = "14"
 
 #: `PRAGMA user_version` is the authoritative schema state. Databases created
 #: before this framework (v1) carry 0 with the tables already present and are
 #: migrated in place; fresh databases are created at the current shape. The
 #: `meta.schema_version` row is informational only.
-CURRENT_USER_VERSION = 13
+CURRENT_USER_VERSION = 14
 
 #: Feature gates compare against the slot that INTRODUCED a capability, never
 #: against CURRENT_USER_VERSION: a read-only store several slots behind must
@@ -2155,6 +2155,15 @@ def migrate_v12_to_v13(conn: sqlite3.Connection) -> None:
     migrate_v13(conn)
 
 
+def migrate_v13_to_v14(conn: sqlite3.Connection) -> None:
+    from .inventory_epoch import ensure_inventory_epoch
+
+    ensure_inventory_epoch(conn)
+    # A prior interrupted upgrade may have created and seeded the table
+    # before an older migration rebuilt an FTS index without base-row writes.
+    conn.execute("UPDATE inventory_epoch SET token = randomblob(16) WHERE id = 1")
+
+
 #: Forward-only, ordered. Each entry runs in its own transaction that ends by
 #: stamping `PRAGMA user_version` (the pragma is transactional).
 MIGRATIONS = [
@@ -2170,6 +2179,7 @@ MIGRATIONS = [
     (11, migrate_v10_to_v11),
     (12, migrate_v11_to_v12),
     (13, migrate_v12_to_v13),
+    (14, migrate_v13_to_v14),
 ]
 
 
@@ -2194,6 +2204,7 @@ _TABLE_INTRODUCED_VERSION = {
     "sync_pending": 12,
     "change_repos": 13,
     "change_events": 13,
+    "inventory_epoch": 14,
 }
 
 

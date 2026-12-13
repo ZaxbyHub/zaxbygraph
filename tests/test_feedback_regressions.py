@@ -293,19 +293,33 @@ class FeedbackRegressionTests(unittest.TestCase):
             c.close()
 
     # ------------------------------------------------------------- ROOT-010/012
-    def test_int_cursor_and_triage_totals(self) -> None:
-        for raw, want, label in (
-            ("-5", "ToolError", "negative -> bad_request"),
-            ("0", 0, "zero -> page 1"),
-            ("99999999999", mcp_server._MAX_CURSOR, "huge -> clamped to the ceiling"),
-        ):
-            with self.subTest(raw=raw):
+    def test_inventory_cursor_and_triage_totals(self) -> None:
+        db_path = self.root / "cursors.db"
+        conn = connect(db_path)
+        try:
+            init_schema(conn)
+            for raw, code in (("-5", "bad_request"), ("99999999999", "restart_required")):
+                with self.subTest(raw=raw):
+                    try:
+                        with self.assertRaises(mcp_server.ToolError) as cm:
+                            mcp_server._inventory_page(
+                                conn, raw, db_path, mcp_server._inventory_identity(db_path),
+                                (REPO, "search", "needle", False, 20),
+                            )
+                        self.assertEqual(cm.exception.code_key, code)
+                    finally:
+                        conn.rollback()
+            for raw in (None, 0, "0"):
                 try:
-                    got = mcp_server._int_cursor(raw, "search")
-                    self.assertEqual(got, want, label)
-                except mcp_server.ToolError as exc:
-                    self.assertEqual(want, "ToolError")
-                    self.assertEqual(exc.code_key, "bad_request")
+                    page = mcp_server._inventory_page(
+                        conn, raw, db_path, mcp_server._inventory_identity(db_path),
+                        (REPO, "search", "needle", False, 20),
+                    )
+                    self.assertEqual(page.offset, 0)
+                finally:
+                    conn.rollback()
+        finally:
+            conn.close()
 
         for cur in ("nan:5", "inf:5", "-inf:5"):
             with self.subTest(cur=cur):
@@ -321,10 +335,10 @@ class FeedbackRegressionTests(unittest.TestCase):
         conn.executemany(
             "INSERT INTO items (id, repo, number, kind, title, body, state, raw_json)"
             " VALUES (?, ?, ?, 'issue', 'massneedle pad', 'filler text', 'open', '{}')",
-            [(10000 + n, REPO, n) for n in range(1, 10051)],
+            [(10000 + n, REPO, n) for n in range(1, 81)],
         )
         conn.execute(
-            "INSERT INTO sync_state (repo, last_full_sync_at, item_count) VALUES (?, '2026-01-01T00:00:00Z', 10050)",
+            "INSERT INTO sync_state (repo, last_full_sync_at, item_count) VALUES (?, '2026-01-01T00:00:00Z', 80)",
             (REPO,),
         )
         conn.commit()
@@ -335,20 +349,20 @@ class FeedbackRegressionTests(unittest.TestCase):
         ctx.root = str(self.root)
         ctx.sync_runner = mcp_server._default_sync_runner
 
-        def page(cursor: str) -> tuple[dict, dict]:
-            r = mcp_server._tool_search({"repo": REPO, "query": "massneedle", "limit": 50, "cursor": cursor}, ctx)
-            return r.get("data") or r, r
+        def page(cursor=None) -> dict:
+            args = {"repo": REPO, "query": "massneedle", "limit": 20}
+            if cursor is not None:
+                args["cursor"] = cursor
+            return mcp_server._tool_search(args, ctx)
 
-        d_mid, _ = page("9900")
-        self.assertEqual(d_mid.get("next_cursor"), "9950", "a cursor under the ceiling still mints")
-        d_past, r_past = page("9990")
-        self.assertEqual(len(d_past.get("items") or []), 50)
-        self.assertIs(r_past.get("truncated"), True, "9990+50 > 10000: an overshoot page is terminal")
-        self.assertNotIn("next_cursor", d_past, "no next_cursor past the ceiling: str(offset) would self-loop")
-        d_at, r_at = page("10000")
-        self.assertEqual(len(d_at.get("items") or []), 50)
-        self.assertIs(r_at.get("truncated"), True)
-        self.assertNotIn("next_cursor", d_at)
+        with mock.patch.object(mcp_server, "_MAX_CURSOR", 40):
+            first = page()
+            second = page(first["data"]["next_cursor"])
+            third = page(second["data"]["next_cursor"])
+        self.assertEqual([a["data"]["offset"] for a in (first, second, third)], [0, 20, 40])
+        self.assertEqual(len(third["data"]["items"]), 20)
+        self.assertTrue(third["truncated"], "there are more rows beyond the bound")
+        self.assertNotIn("next_cursor", third["data"])
 
     # ------------------------------------------------------------- ROOT-013 + X-1
     def test_brief_excludes_bot_pr_once_and_never_fans_it(self) -> None:

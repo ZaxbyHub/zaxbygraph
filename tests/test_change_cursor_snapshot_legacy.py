@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from change_cursor_support import ChangeCursorSupport
 from fixtures import REPO
-from zaxbygraph.db import connect, init_schema
+from zaxbygraph.db import CURRENT_USER_VERSION, connect, init_schema
 from zaxbygraph.snapshot import _corpus_digest, publish, pull
 
 
@@ -63,7 +63,7 @@ class LegacySnapshotIdentityTests(ChangeCursorSupport, unittest.TestCase):
 
         conn = connect(self.db)
         try:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], CURRENT_USER_VERSION)
             identity = conn.execute(
                 "SELECT epoch, head_seq, horizon_seq FROM change_repos WHERE repo = ?",
                 (REPO,),

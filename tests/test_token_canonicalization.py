@@ -7,9 +7,9 @@ pinned here and wired into CI.
 1. `--numbers`/`--pool`/`--exclude`: whitespace is allowed AROUND a list entry
    but never INSIDE one. A blanket space strip turned `1 0` into issue 10 -- a
    silent re-target -- while `1, 2` must keep working.
-2. MCP cursor: the producer mints `str(offset)`, which never carries a leading
-   zero beyond `"0"` itself, so `"00"`/`"01"` are aliases `int()` would
-   silently normalize.
+2. MCP inventory cursors: leading-zero aliases stay invalid, decimal
+   continuations require a restart, and server-issued continuations page
+   through the same inventory.
 """
 from __future__ import annotations
 
@@ -116,12 +116,28 @@ def test_cursor_rejects_leading_zero_aliases() -> None:
                     f"cursor {bad!r} must answer the coded bad_request; got"
                     f" {code!r} ({text[:400]!r})"
                 )
-            for good in ("0", "10"):
-                result = (session.call_tool("search", {"query": "issue", "cursor": good})
-                          .get("result") or {})
-                assert result.get("isError", False) is False, (
-                    f"producer-minted cursor {good!r} must keep working; got"
-                    f" {str(result)[:300]}"
-                )
+            def search(**options: object) -> tuple[bool, dict]:
+                result = session.call_tool("search", {"query": "issue", **options})["result"]
+                return result.get("isError", False), json.loads(result["content"][0]["text"])
+
+            failed, legacy = search(cursor="10")
+            assert failed is True
+            assert legacy["error"]["code"] == "restart_required"
+            assert legacy["data"] is None
+
+            failed, complete = search(limit=3)
+            assert failed is False
+            expected = [row["number"] for row in complete["data"]["items"]]
+            assert sorted(expected) == [1, 2, 3]
+
+            failed, first = search(cursor="0", limit=2)
+            assert failed is False
+            assert first["truncated"] is True
+            cursor = first["data"]["next_cursor"]
+            failed, last = search(cursor=cursor, limit=2)
+            assert failed is False
+            assert [row["number"] for row in first["data"]["items"] + last["data"]["items"]] == expected
+            assert last["truncated"] is False
+            assert "next_cursor" not in last["data"]
         finally:
             session.stop()

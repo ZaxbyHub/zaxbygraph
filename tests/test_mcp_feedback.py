@@ -74,7 +74,7 @@ class McpCursorTests(TempDBTest):
         self.assertEqual(len(items), 20, "FB1: page 1 is limited to 20")
         cursor = env["data"].get("next_cursor")
         self.assertIsInstance(cursor, str, "FB1: a truncated page must carry next_cursor")
-        self.assertEqual(cursor, "20")
+        self.assertTrue(cursor.startswith("iv1."))
 
         response = session.call_tool("search", {"query": "needle", "cursor": cursor, "repo": REPO})
         _result, env = tool_envelope(self, response, "FB1")
@@ -117,7 +117,7 @@ class McpCursorTests(TempDBTest):
         self.assertEqual([e["number"] for e in entries], [23, 22], "FB1: newest first")
         self.assertIs(env.get("truncated"), True, "FB1: page 1 is truncated")
         cursor = env["data"].get("next_cursor")
-        self.assertEqual(cursor, "2", "FB1: cursor names the next offset")
+        self.assertRegex(cursor, r"^iv1\.", "FB1: cursor is an opaque inventory continuation")
 
         response = session.call_tool(
             "file_history",
@@ -475,7 +475,8 @@ class FeedbackRound2Tests(TempDBTest):
             "search", {"repo": REPO, "query": "needle", "cursor": "1000000000"}
         )
         _result, env = tool_envelope(self, response, "F1")
-        self.assertIs(env.get("ok"), True, f"F1: a huge cursor must stay bounded: {env}")
+        self.assertIs(env.get("ok"), False, f"F1: a legacy offset must never be executed: {env}")
+        self.assertEqual(env["error"]["code"], "restart_required")
         response = session.call_tool(
             "search", {"repo": REPO, "query": "needle", "limit": 100000}
         )

@@ -1,4 +1,4 @@
-# Schema reference (schema version 13, `PRAGMA user_version` = 13)
+# Schema reference (schema version 14, `PRAGMA user_version` = 14)
 
 Canonical column reference for `zaxbygraph sql`. Everything here was read from a
 live database with `PRAGMA table_info`; if you change `src/zaxbygraph/schema.sql`,
@@ -658,7 +658,7 @@ can disagree with its live `counts[]` for the same reason.
 
 ### Schema versions and migrations
 
-`PRAGMA user_version` is the authoritative schema state (currently `13`). The
+`PRAGMA user_version` is the authoritative schema state (currently `14`). The
 `meta.schema_version` row is informational only. `init_schema` (which runs
 the migration chain) executes only on a WRITABLE open: a `sync`, an
 MCP-triggered sync, or `doctor --consolidate` (adoption migrates its temp
@@ -802,6 +802,15 @@ repository and sequence. Existing repositories receive a fresh epoch and a
 genesis head/horizon anchor; the migration does not fabricate historical
 events. The migration is transactional and idempotent, and a reset rotates
 the affected repository's epoch while pruning its journal.
+
+Migration 13→14 adds `inventory_epoch`, a store-wide singleton with `id = 1`
+and a non-null 16-byte BLOB `token`. The token is an equality-only observation
+identity, not a counter or timestamp. Insert, update, and delete triggers on
+`actors`, `items`, `labels`, `assignees`, `comments`, `reviews`, `pr_files`,
+and `edges` replace the token in the same transaction as each write. Rollback
+restores the previous token. FTS indexes derive from these source rows; sync
+freshness metadata is outside the inventory identity. A re-ingest can change
+the token even if the resulting inventory is unchanged.
 
 The v13 feed tables are deliberately omitted from snapshots and exports: an
 adopted copy reinitializes its feed identity rather than presenting imported

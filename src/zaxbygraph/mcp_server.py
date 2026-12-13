@@ -70,6 +70,7 @@ from zaxbygraph.claims import ConfigError as ClaimsConfigError
 from zaxbygraph.github import GhApiSource as GhRestSource
 from zaxbygraph.graphql import GraphQLSource as GhApiSource
 from zaxbygraph.paths import resolve_db, store_db_path
+from zaxbygraph.inventory_cursor import InventoryCursorError, InventoryPage
 from zaxbygraph.resolve import (
     NoCorpusError,
     _source_repo,
@@ -973,50 +974,53 @@ def _bool_arg(arguments: dict, key: str) -> bool:
     )
 
 
-def _int_cursor(raw, tool: str) -> int:
-    """A paging tool's opaque cursor, validated symmetrically with the
-    producer: search/file_history/open_items mint next_cursor as
-    str(offset) — a decimal integer string — and consume it as int(). A
-    cursor that is not a string, or a string that does not decode as
-    that integer shape, is a structured bad_request — never a silent
-    page-1 reset (issue #71 C12). A huge-but-valid offset stays clamped
-    to _MAX_CURSOR."""
-    if raw is None:
-        return 0
-    if not isinstance(raw, str):
-        raise ToolError(
-            "bad_request",
-            f"{tool} cursor must be a string",
-            hint="pass the next_cursor value from the previous page verbatim",
-        )
-    # Producer-symmetric shape: the producer mints str(offset), so only plain
-    # ASCII decimal is a cursor. int() would also accept "1_0", "+5", " 5" and
-    # non-ASCII numerics -- representations the producer never mints -- and
-    # silently normalize them (issue #89). A negative cursor is hand-crafted
-    # input for the same reason (FB-010); the digit-only match rejects it
-    # instead of resetting to page 1, which this function's docstring forbids.
-    if re.fullmatch(r"[0-9]+", raw) is None or (len(raw) > 1 and raw[0] == "0"):
-        # Producer-symmetric: str(offset) never mints a leading zero beyond
-        # "0" itself, so "00"/"01" are hand-crafted aliases that int() would
-        # silently normalize (issue #89 review).
-        raise ToolError(
-            "bad_request",
-            f"{tool} cursor is malformed: {raw!r}",
-            hint="pass the next_cursor value from the previous page verbatim",
-        )
+def _inventory_identity(path):
     try:
-        value = int(raw)
-    except ValueError:
-        # An oversized digit run (CPython's int-string limit): still the coded
-        # refusal, never a traceback.
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def _inventory_unreadable(exc, slug, db_path):
+    return ToolError(
+        "store_unreadable", f"store unreadable: {exc}",
+        hint="check access to the selected database and run doctor",
+        slug=slug, db_path=db_path,
+    )
+
+
+def _open_inventory(slug, db_path, raw):
+    try:
+        identity = _inventory_identity(db_path)
+    except OSError as exc:
+        raise _inventory_unreadable(exc, slug, db_path) from exc
+    try:
+        return _open_corpus(slug, db_path), identity
+    except ToolError as exc:
+        if (isinstance(raw, str) and raw.startswith("iv1.")
+                and exc.code_key in {"bad_request", "no_corpus"}):
+            raise ToolError(
+                "restart_required", "Inventory continuation: store_changed",
+                hint="resolve the original store or restart from the first page",
+                slug=slug, db_path=db_path,
+            ) from exc
+        raise
+
+
+def _inventory_page(conn, raw, db_path, identity, scope):
+    try:
+        return InventoryPage(conn, raw, db_path, identity, scope, _MAX_CURSOR)
+    except InventoryCursorError as exc:
         raise ToolError(
-            "bad_request",
-            f"{tool} cursor is malformed: {raw!r}",
-            hint="pass the next_cursor value from the previous page verbatim",
-        ) from None
-    if value == 0:
-        return 0
-    return min(value, _MAX_CURSOR)
+            "bad_request" if exc.malformed else "restart_required",
+            f"Inventory continuation: {exc}",
+            hint=("pass the next_cursor verbatim" if exc.malformed
+                  else "restart the inventory from the first page"),
+            slug=scope[0], db_path=db_path,
+        ) from exc
+    except (OSError, sqlite3.DatabaseError) as exc:
+        raise _inventory_unreadable(exc, scope[0], db_path) from exc
 
 
 def _item_number(arguments: dict, tool: str) -> int:
@@ -1062,10 +1066,12 @@ def _tool_search(arguments: dict, ctx) -> dict:
         raise ToolError("bad_request", "search needs a non-empty query", hint='try search {"query": "watermark"}')
     exclude_bots = _bool_arg(arguments, "exclude_bots")
     slug, db_path = _resolve_target(arguments, ctx)
-    conn = _open_corpus(slug, db_path)
+    conn, identity = _open_inventory(slug, db_path, arguments.get("cursor"))
     try:
         limit = _clamp_limit(min(_int_arg(arguments, "limit", 20), _MAX_PAGE))
-        offset = _int_cursor(arguments.get("cursor"), "search")
+        page = _inventory_page(conn, arguments.get("cursor"), db_path, identity,
+                               (slug, "search", query, exclude_bots, limit))
+        offset = page.offset
         # offset rides INTO the query (FB-006): search() stamps
         # data.offset/matched_mode/bots_omitted against the page it
         # computed, so cursor pages must ask for their own window — the
@@ -1084,29 +1090,11 @@ def _tool_search(arguments: dict, ctx) -> dict:
                 hint="run: zaxbygraph sync --repo <repo> to upgrade the store",
                 slug=slug, db_path=db_path,
             ) from None
-        total = result.get("total_matches")
-        # The query layer's own limit-independent truncation evidence (page
-        # < matched, issue #72 C14) promotes into the envelope flag here.
-        data_truncated = bool(result.pop("truncated", False))
-        # Truncation is judged against the source's own match count, not
-        # the capped fetch — via the same honest page_truncated formula the
-        # CLI search uses (08b review Q3: an offset PAST the end skipped
-        # matches the caller never saw and must not read as "everything
-        # shown") — AND a full page always offers a cursor: the AND-to-OR
-        # fallback can reveal more matches at a wider window, so "page
-        # length == limit" alone must not read as "the end" (review F10).
-        truncated = page_truncated(offset, len(result["items"]), limit, total)
-        if len(result["items"]) == limit:
-            truncated = True
-        truncated = truncated or data_truncated
-        if truncated and result["items"] and offset + len(result["items"]) <= _MAX_CURSOR:
-            # An overshoot page (offset past the end) reports truncated:true
-            # with NO next_cursor: repeating str(offset) would trap any
-            # while-truncated cursor follower in a self-loop (08b r2). A
-            # mint past the _MAX_CURSOR clamp is the same live-loop at the
-            # boundary — the follower would clamp back to the same window
-            # forever (FB-011) — so the ceiling page is terminal too.
-            result["next_cursor"] = str(offset + len(result["items"]))
+        total = result["total_matches"]
+        count = len(result["items"])
+        truncated = page_truncated(offset, count, limit, total)
+        result.pop("truncated", None)
+        page.continuation(result, truncated, count)
         return _read_envelope(conn, slug, db_path, result, truncated, ctx)
     finally:
         conn.close()
@@ -1381,10 +1369,12 @@ def _tool_file_history(arguments: dict, ctx) -> dict:
     if not isinstance(path, str) or not path:
         raise ToolError("bad_request", "file_history needs a path", hint='try file_history {"path": "src/cli.py"}')
     slug, db_path = _resolve_target(arguments, ctx)
-    conn = _open_corpus(slug, db_path)
+    conn, identity = _open_inventory(slug, db_path, arguments.get("cursor"))
     try:
         limit = _clamp_limit(min(_int_arg(arguments, "limit", 30), _MAX_PAGE))
-        offset = _int_cursor(arguments.get("cursor"), "file_history")
+        page = _inventory_page(conn, arguments.get("cursor"), db_path, identity,
+                               (slug, "file_history", path.replace(chr(92), "/"), limit))
+        offset = page.offset
         # AC2 gate shared with the CLI (08b review finding 3): backslashes
         # normalize, then the lookup is EXACT-CASE against the stored
         # pr_files vocabulary. A miss is unknown_path with the suggestion
@@ -1406,10 +1396,7 @@ def _tool_file_history(arguments: dict, ctx) -> dict:
         # truncated flag is the post-offset more-exist evidence. Promote
         # (and remove) it for shape parity with the file-history command.
         truncated = bool(result.pop("truncated", False))
-        if truncated and offset + len(result["entries"]) <= _MAX_CURSOR:
-            # A mint past the _MAX_CURSOR clamp live-loops the follower
-            # (FB-011, same boundary shape as search's) — terminal page.
-            result["next_cursor"] = str(offset + len(result["entries"]))
+        page.continuation(result, truncated, len(result["entries"]))
         return _read_envelope(conn, slug, db_path, result, truncated, ctx)
     finally:
         conn.close()
@@ -1430,18 +1417,18 @@ def _tool_what_closed(arguments: dict, ctx) -> dict:
 
 def _tool_open_items(arguments: dict, ctx) -> dict:
     slug, db_path = _resolve_target(arguments, ctx)
-    conn = _open_corpus(slug, db_path)
+    conn, identity = _open_inventory(slug, db_path, arguments.get("cursor"))
     try:
         limit = _clamp_limit(min(_int_arg(arguments, "limit", 50), _MAX_PAGE))
-        offset = _int_cursor(arguments.get("cursor"), "open_items")
+        inventory = _inventory_page(conn, arguments.get("cursor"), db_path, identity,
+                                    (slug, "open_items", limit))
+        offset = inventory.offset
         # SQL-level paging: the fetch is bounded where the cost is (F1).
         rows = open_items(conn, repo=slug, limit=limit + 1, offset=offset)
         truncated = len(rows) > limit
         page = rows[:limit]
         data: dict = {"items": page}
-        if truncated and offset + len(page) <= _MAX_CURSOR:
-            # Terminal at the clamp ceiling (FB-011, same as search).
-            data["next_cursor"] = str(offset + len(page))
+        inventory.continuation(data, truncated, len(page))
         return _read_envelope(conn, slug, db_path, data, truncated, ctx)
     finally:
         conn.close()
@@ -2225,6 +2212,15 @@ _LIMIT = {
     "description": f"Maximum rows to return (capped at {_MAX_PAGE})",
 }
 _CURSOR = {"type": "string", "description": "Opaque cursor from a previous truncated page"}
+_INVENTORY_CURSOR = {
+    "type": ["string", "integer"],
+    "description": "Omit or pass 0 for the first page. Repeat the same arguments "
+                   "with next_cursor, and start over on restart_required.",
+}
+_CONTINUATION_STATUS = {
+    "type": "string",
+    "description": "upgrade_required when an older store cannot continue a partial inventory",
+}
 
 # ---------------------------------------------------------------------------
 # Result shape registry (issue #72 C17/C23, plan CF-I/CF-L): ONE table
@@ -2389,9 +2385,9 @@ _TOOL_SHAPES: dict[str, dict] = {
                 "index_stale": _BOOL,
                 "next_cursor": {
                     "type": "string",
-                    "description": "present when the page is truncated"
-                    " (MCP; the CLI pages with --offset)",
+                    "description": "opaque continuation for the same query and store revision",
                 },
+                "continuation_status": _CONTINUATION_STATUS,
                 "bots_omitted": {
                     "type": "integer",
                     "description": "present under exclude_bots/--no-bots",
@@ -2604,10 +2600,9 @@ _TOOL_SHAPES: dict[str, dict] = {
                 "index_stale": _BOOL,
                 "next_cursor": {
                     "type": "string",
-                    "description": "present when the page is truncated"
-                    " (MCP-only paging; the file-history CLI returns the"
-                    " whole list)",
+                    "description": "opaque continuation for the same path and store revision",
                 },
+                "continuation_status": _CONTINUATION_STATUS,
             },
             ("entries", "index_stale"),
         ),
@@ -2653,8 +2648,9 @@ _TOOL_SHAPES: dict[str, dict] = {
                 ),
                 "next_cursor": {
                     "type": "string",
-                    "description": "present when the page is truncated",
+                    "description": "opaque continuation for the same open inventory and store revision",
                 },
+                "continuation_status": _CONTINUATION_STATUS,
             },
             ("items",),
         ),
@@ -3422,7 +3418,7 @@ _TOOLS: list[dict] = [
             {
                 "query": {"type": "string"},
                 "limit": _LIMIT,
-                "cursor": _CURSOR,
+                "cursor": _INVENTORY_CURSOR,
                 "exclude_bots": {
                     "type": "boolean",
                     "description": "Omit bot-authored matches (items, comments, reviews filtered out of the match SQL pre-ranking; reports bots_omitted, the excluded bot-authored matches)",
@@ -3499,7 +3495,7 @@ _TOOLS: list[dict] = [
     {
         "name": "file_history",
         "description": "PRs that touched a path, newest first, each entry carrying closed_issues (GitHub-reported) and keyword_closes (keyword-derived)",
-        "inputSchema": _schema({"path": {"type": "string"}, "limit": _LIMIT, "cursor": _CURSOR, **_REPO_DB}, ["path"]),
+        "inputSchema": _schema({"path": {"type": "string"}, "limit": _LIMIT, "cursor": _INVENTORY_CURSOR, **_REPO_DB}, ["path"]),
     },
     {
         "name": "what_closed",
@@ -3509,7 +3505,7 @@ _TOOLS: list[dict] = [
     {
         "name": "open_items",
         "description": "Open issues and pull requests, each row enriched with labels (name-ordered), assignees (logins), and linked_open_prs (open PRs linked per the linked_pr/open-closer rule; numbers only)",
-        "inputSchema": _schema({"limit": _LIMIT, "cursor": _CURSOR, **_REPO_DB}),
+        "inputSchema": _schema({"limit": _LIMIT, "cursor": _INVENTORY_CURSOR, **_REPO_DB}),
     },
     {
         "name": "sql",
