@@ -9,6 +9,7 @@ import sqlite3
 
 # Stateless between requests. New server processes cannot accept old cursors.
 _KEY = secrets.token_bytes(32)
+_EPOCH_SCHEMA_VERSION = 14
 _FORMAT = re.compile(r"iv1\.([1-9][0-9]{0,9})\.([0-9a-f]{32})\.([0-9a-f]{64})\.([0-9a-f]{64})")
 
 
@@ -21,13 +22,16 @@ class InventoryCursorError(ValueError):
 class InventoryPage:
     def __init__(self, conn, raw, db_path, identity, scope, maximum):
         conn.execute("BEGIN DEFERRED")
-        try:
-            row = conn.execute("SELECT token FROM inventory_epoch WHERE id=1").fetchone()
-        except sqlite3.OperationalError as exc:
-            if str(exc) != "no such table: inventory_epoch":
-                raise
-            row = None
-        self.epoch = row[0].hex() if row else None
+        schema_version = conn.execute("PRAGMA main.user_version").fetchone()[0]
+        self.epoch = None
+        if schema_version >= _EPOCH_SCHEMA_VERSION:
+            row = conn.execute("SELECT token FROM main.inventory_epoch WHERE id=1").fetchone()
+            if row is None:
+                raise sqlite3.DatabaseError("inventory epoch is missing")
+            token = row[0]
+            if not isinstance(token, bytes) or len(token) != 16:
+                raise sqlite3.DatabaseError("inventory epoch must be a 16-byte blob")
+            self.epoch = token.hex()
         try:
             stat = db_path.stat()
         except FileNotFoundError as exc:

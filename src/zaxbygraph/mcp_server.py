@@ -982,8 +982,19 @@ def _inventory_identity(path):
     return (info.st_dev, info.st_ino)
 
 
+def _inventory_unreadable(exc, slug, db_path):
+    return ToolError(
+        "store_unreadable", f"store unreadable: {exc}",
+        hint="check access to the selected database and run doctor",
+        slug=slug, db_path=db_path,
+    )
+
+
 def _open_inventory(slug, db_path, raw):
-    identity = _inventory_identity(db_path)
+    try:
+        identity = _inventory_identity(db_path)
+    except OSError as exc:
+        raise _inventory_unreadable(exc, slug, db_path) from exc
     try:
         return _open_corpus(slug, db_path), identity
     except ToolError as exc:
@@ -1008,6 +1019,8 @@ def _inventory_page(conn, raw, db_path, identity, scope):
                   else "restart the inventory from the first page"),
             slug=scope[0], db_path=db_path,
         ) from exc
+    except (OSError, sqlite3.DatabaseError) as exc:
+        raise _inventory_unreadable(exc, scope[0], db_path) from exc
 
 
 def _item_number(arguments: dict, tool: str) -> int:

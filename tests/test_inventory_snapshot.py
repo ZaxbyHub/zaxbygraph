@@ -105,6 +105,75 @@ class InventorySnapshotTests(unittest.TestCase):
                     self.assertNotIn("next_cursor", page["data"])
                     self.assertEqual(page["data"]["continuation_status"], "upgrade_required")
 
+    def test_missing_epoch_on_current_schema_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "inventory.db"
+            source = FakeGitHubSource()
+            add_inventory(source)
+            sync_store(path, source)
+            writer = sqlite3.connect(path)
+            try:
+                with writer:
+                    writer.execute("DROP TABLE inventory_epoch")
+            finally:
+                writer.close()
+            ctx, output = make_context(path, root)
+            response = call_tool(ctx, output, "open_items", {"limit": 2})["envelope"]
+            self.assertFalse(response["ok"], response)
+            self.assertEqual(response["error"]["code"], "store_unreadable")
+
+    def test_invalid_epoch_tokens_are_store_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "inventory.db"
+            source = FakeGitHubSource()
+            add_inventory(source)
+            sync_store(path, source)
+            ctx, output = make_context(path, root)
+            writer = sqlite3.connect(path)
+            try:
+                writer.execute("PRAGMA ignore_check_constraints = ON")
+                for token in ("invalid text", b"wrong length"):
+                    with self.subTest(token=token):
+                        writer.execute("UPDATE inventory_epoch SET token = ?", (token,))
+                        writer.commit()
+                        response = call_tool(ctx, output, "open_items", {"limit": 2})["envelope"]
+                        self.assertFalse(response["ok"], response)
+                        self.assertEqual(response["error"]["code"], "store_unreadable")
+                        self.assertIsNone(response["data"])
+            finally:
+                writer.close()
+
+    def test_identity_permission_errors_are_store_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "inventory.db"
+            source = FakeGitHubSource()
+            add_inventory(source)
+            sync_store(path, source)
+            ctx, output = make_context(path, root)
+
+            def deny_stat(*args, **kwargs):
+                raise PermissionError("stat blocked by fixture")
+
+            inventory_page = mcp_server.InventoryPage
+
+            def page_with_denied_stat(*args):
+                with patch.object(Path, "stat", side_effect=deny_stat):
+                    return inventory_page(*args)
+
+            for target, fault in (
+                ("_inventory_identity", deny_stat),
+                ("InventoryPage", page_with_denied_stat),
+            ):
+                with self.subTest(target=target), patch.object(mcp_server, target, side_effect=fault):
+                    response = call_tool(ctx, output, "open_items", {"limit": 2})["envelope"]
+                    self.assertFalse(response["ok"], response)
+                    self.assertEqual(response["error"]["code"], "store_unreadable")
+                    self.assertIsNone(response["data"])
+                    self.assertTrue(response["error"]["hint"], response)
+
     def test_read_tables_match_triggers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
