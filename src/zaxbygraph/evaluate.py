@@ -50,6 +50,8 @@ from zaxbygraph.derive import _parse_instant, load_weights
 # Public module aliases retained as patch seams for the eval harness.
 derive_triage = derive.triage
 derive_bundle = derive.bundle
+derive_similar = derive.similar
+localize_files = derive.localize_files
 
 #: Modes and their contract metrics: similar -> recall@5 + MRR; localize ->
 #: Acc@5 + precision@5; bundle -> pair recall/precision (per-fix-PR
@@ -1503,7 +1505,7 @@ def _eval_similar(
             frozenset((target, partner)) for partner in partners
         } | {frozenset((target, pr)) for pr in closing}
         try:
-            out = derive.similar(
+            out = derive_similar(
                 conn,
                 repo,
                 target,
@@ -1633,7 +1635,7 @@ def _eval_localize(
         comment_cutoff = min((t for t in fix_created if t), default=None)
         if comment_cutoff is None:
             leakage.setdefault(target, []).append("fix_pr_created_at_unknown")
-        out = derive.localize_files(
+        out = localize_files(
             conn,
             repo,
             target,
