@@ -17,8 +17,9 @@ RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' | Out-Null; \
     python -m venv C:\venv; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PATH="C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\bin;C:\Tools\MinGit\usr\bin;${PATH}"
+ENV PYTHONDONTWRITEBYTECODE=1
+RUN setx /M PATH "C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\bin;C:\Tools\MinGit\usr\bin;$env:PATH" | Out-Null; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 RUN C:\venv\Scripts\python.exe -m pip install --upgrade pip; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     C:\venv\Scripts\python.exe -m pip install -e . pytest; \
