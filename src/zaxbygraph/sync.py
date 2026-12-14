@@ -2916,6 +2916,18 @@ def acquire_sync_lock(
         return deadline is None or time.monotonic() < deadline
 
     path = lock_path_for(db_path)
+
+    def take_ownership(fd: int) -> SyncLock:
+        lock = SyncLock(path, fd)
+        try:
+            _write_payload_locked(
+                fd, {"pid": os.getpid(), "host": socket.gethostname(), "started_at": utcnow()}
+            )
+        except BaseException:
+            lock.abandon()
+            raise
+        return lock
+
     while True:
         fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
         try:
@@ -2943,29 +2955,29 @@ def acquire_sync_lock(
                 if not wait_for_retry():
                     return None
                 continue
-            # The re-probe ACQUIRED the range lock: the earlier failure was
-            # transient (and any prior holder died within the window, where
-            # our payload legitimately replaces theirs). Take ownership.
-            _write_payload_locked(
-                fd2, {"pid": os.getpid(), "host": socket.gethostname(), "started_at": utcnow()}
-            )
-            return SyncLock(path, fd2)
-        payload = _read_payload_locked(fd)
-        if payload is None:
-            _write_payload_locked(
-                fd, {"pid": os.getpid(), "host": socket.gethostname(), "started_at": utcnow()}
-            )
-            return SyncLock(path, fd)
-        holder_host = str(payload.get("host", ""))
+            except BaseException:
+                os.close(fd2)
+                raise
+            # The second probe acquired the range lock. A prior holder may
+            # have exited during the bounded re-probe window.
+            return take_ownership(fd2)
+        except BaseException:
+            os.close(fd)
+            raise
         try:
-            holder_pid = int(payload.get("pid", -1))
-        except (TypeError, ValueError):
-            holder_pid = -1
-        if holder_host == socket.gethostname() and not _pid_alive(holder_pid):
-            _write_payload_locked(
-                fd, {"pid": os.getpid(), "host": socket.gethostname(), "started_at": utcnow()}
-            )
-            return SyncLock(path, fd)
+            payload = _read_payload_locked(fd)
+            can_take = payload is None
+            if payload is not None and payload.get("host") == socket.gethostname():
+                try:
+                    holder_pid = int(payload.get("pid", -1))
+                except (TypeError, ValueError):
+                    holder_pid = -1
+                can_take = not _pid_alive(holder_pid)
+        except BaseException:
+            SyncLock(path, fd).abandon()
+            raise
+        if can_take:
+            return take_ownership(fd)
         SyncLock(path, fd).abandon()
         if not wait_for_retry():
             return None

@@ -1521,123 +1521,110 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     conn: sqlite3.Connection | None = None
     try:
-        conn = connect(db_path)
-        init_schema(conn)
-    except RuntimeError as exc:
-        # Environment guards (SQLite floor, database newer than this build)
-        # can never succeed on retry — README's exit-2 contract. The store's
-        # real freshness is captured while the connection is open (AC3), so
-        # the refusal still says what the store last synced.
-        fresh = (
-            _open_freshness(conn, slug)
-            if conn is not None else _readonly_freshness(db_path, slug)
-        )
         try:
-            if conn is not None:
-                conn.close()
-        finally:
-            lock.release_owned()
-        return emit_failure(
-            args, 2, str(exc), slug=slug, db_path=db_path, freshness=fresh
-        )
-    except Exception as exc:
-        # A storage fault before the sync starts is reported as the same
-        # result object, not a traceback (AGENTS.md: reported, not swallowed).
-        fresh = (
-            _open_freshness(conn, slug)
-            if conn is not None else _readonly_freshness(db_path, slug)
-        )
+            conn = connect(db_path)
+            init_schema(conn)
+        except RuntimeError as exc:
+            # Environment guards (SQLite floor, database newer than this build)
+            # can never succeed on retry — README's exit-2 contract. The store's
+            # real freshness is captured while the connection is open (AC3), so
+            # the refusal still says what the store last synced.
+            fresh = (
+                _open_freshness(conn, slug)
+                if conn is not None else _readonly_freshness(db_path, slug)
+            )
+            return emit_failure(
+                args, 2, str(exc), slug=slug, db_path=db_path, freshness=fresh
+            )
+        except Exception as exc:
+            # A storage fault before the sync starts is reported as the same
+            # result object, not a traceback (AGENTS.md: reported, not swallowed).
+            fresh = (
+                _open_freshness(conn, slug)
+                if conn is not None else _readonly_freshness(db_path, slug)
+            )
+            emit_result(
+                args,
+                None,
+                slug=slug,
+                db_path=db_path,
+                error=_error_for("runtime", str(exc)),
+                identity=False,
+                freshness=fresh,
+            )
+            return 1
+        # PR #98 review P6: the store is open and schema-checked — record the
+        # invocation context so an unexpected exception from the sync itself
+        # keeps the selected store identity and the freshness captured at open.
+        _note_open(conn, slug, db_path)
+        jsonl: Path | None = None
+        if args.jsonl:
+            jsonl = Path(args.jsonl)
+        elif args.jsonl_flag:
+            jsonl = default_jsonl_dir(db_path)
         try:
-            if conn is not None:
-                conn.close()
-        finally:
-            lock.release_owned()
-        emit_result(
-            args,
-            None,
-            slug=slug,
-            db_path=db_path,
-            error=_error_for("runtime", str(exc)),
-            identity=False,
-            freshness=fresh,
-        )
-        return 1
-    except BaseException:
-        try:
-            if conn is not None:
-                conn.close()
-        finally:
-            lock.release_owned()
-        raise
-    # PR #98 review P6: the store is open and schema-checked — record the
-    # invocation context so an unexpected exception from the sync itself
-    # keeps the selected store identity and the freshness captured at open.
-    _note_open(conn, slug, db_path)
-    jsonl: Path | None = None
-    if args.jsonl:
-        jsonl = Path(args.jsonl)
-    elif args.jsonl_flag:
-        jsonl = default_jsonl_dir(db_path)
-    try:
-        # Profile inheritance (issue #65 AC4): a run WITHOUT --source or
-        # --include-patches uses the store's recorded profile, read UNDER
-        # the sync lock so a concurrent writer cannot flip it mid-run
-        # (the PR #47 review race). An explicit flag still wins, and only
-        # an explicitly stated source is forwarded as the stamp (issue
-        # #48: an incidental default-source sync never rewrites the
-        # store's recorded profile). The default CONSTRUCTION source is
-        # the GraphQL bulk source (issue #5); `--source rest` keeps the
-        # plain REST source (now page-streaming). The call goes through
-        # the shared quiet core (issue #31) so the --max-age refresh path
-        # issues exactly the same one sync_repo call.
-        stored = conn.execute(
-            "SELECT include_patches, fetch_source FROM sync_state WHERE repo = ?",
-            (slug,),
-        ).fetchone()
-        stored_patches = bool(stored["include_patches"]) if stored else False
-        stored_source = (
-            stored["fetch_source"] if stored and stored["fetch_source"] else None
-        ) or "graphql"
-        effective_patches = (
-            args.include_patches if args.include_patches else stored_patches
-        )
-        effective_source = getattr(args, "source", None) or stored_source
-        result = _sync_core(
-            conn,
-            slug,
-            force=args.force,
-            include_patches=effective_patches,
-            jsonl_path=jsonl,
-            numbers=numbers,
-            source_name=effective_source,
-            stamp_source=getattr(args, "source", None),
-        )
-    except SyncError as exc:
-        emit_result(
-            args,
-            None,
-            conn=conn,
-            slug=slug,
-            db_path=db_path,
-            error=_error_for("runtime", str(exc)),
-            identity=False,
-        )
-        return 1
-    except Exception as exc:  # recorded by sync_repo; reported, not a traceback
-        emit_result(
-            args,
-            None,
-            conn=conn,
-            slug=slug,
-            db_path=db_path,
-            error=_error_for("runtime", str(exc)),
-            identity=False,
-        )
-        return 1
-    finally:
-        lock.release_owned()
+            # Profile inheritance (issue #65 AC4): a run WITHOUT --source or
+            # --include-patches uses the store's recorded profile, read UNDER
+            # the sync lock so a concurrent writer cannot flip it mid-run
+            # (the PR #47 review race). An explicit flag still wins, and only
+            # an explicitly stated source is forwarded as the stamp (issue
+            # #48: an incidental default-source sync never rewrites the
+            # store's recorded profile). The default CONSTRUCTION source is
+            # the GraphQL bulk source (issue #5); `--source rest` keeps the
+            # plain REST source (now page-streaming). The call goes through
+            # the shared quiet core (issue #31) so the --max-age refresh path
+            # issues exactly the same one sync_repo call.
+            stored = conn.execute(
+                "SELECT include_patches, fetch_source FROM sync_state WHERE repo = ?",
+                (slug,),
+            ).fetchone()
+            stored_patches = bool(stored["include_patches"]) if stored else False
+            stored_source = (
+                stored["fetch_source"] if stored and stored["fetch_source"] else None
+            ) or "graphql"
+            effective_patches = (
+                args.include_patches if args.include_patches else stored_patches
+            )
+            effective_source = getattr(args, "source", None) or stored_source
+            result = _sync_core(
+                conn,
+                slug,
+                force=args.force,
+                include_patches=effective_patches,
+                jsonl_path=jsonl,
+                numbers=numbers,
+                source_name=effective_source,
+                stamp_source=getattr(args, "source", None),
+            )
+        except SyncError as exc:
+            emit_result(
+                args,
+                None,
+                conn=conn,
+                slug=slug,
+                db_path=db_path,
+                error=_error_for("runtime", str(exc)),
+                identity=False,
+            )
+            return 1
+        except Exception as exc:  # recorded by sync_repo; reported, not a traceback
+            emit_result(
+                args,
+                None,
+                conn=conn,
+                slug=slug,
+                db_path=db_path,
+                error=_error_for("runtime", str(exc)),
+                identity=False,
+            )
+            return 1
         fresh = _freshness(conn, slug)
-        conn.close()
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        finally:
+            lock.release_owned()
     data = {k: v for k, v in result.items() if k not in ("repo", "db")}
     emit_result(
         args,

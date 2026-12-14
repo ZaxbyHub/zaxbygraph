@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 from fixtures import REPO, TempDBTest, issue
 from zaxbygraph.cli import main
-from zaxbygraph.sync import _lock_range, acquire_sync_lock, lock_path_for, read_lock_observer
+from zaxbygraph.db import connect
+from zaxbygraph.sync import SyncLock, _lock_range, acquire_sync_lock, lock_path_for, read_lock_observer
 
 
 class WaitStoreIdentityTests(TempDBTest):
@@ -105,3 +106,80 @@ class WaitStoreIdentityTests(TempDBTest):
             self.assertIsNone(read_lock_observer(self.db_path))
         finally:
             os.close(fd)
+
+    def test_sync_releases_ownership_after_pre_sync_exception(self):
+        for target, extra in (("_note_open", []), ("default_jsonl_dir", ["--jsonl"])):
+            with self.subTest(target=target):
+                acquired = []
+                released = []
+                connections = []
+                release_owned = SyncLock.release_owned
+
+                def remember(*args, **kwargs):
+                    lock = acquire_sync_lock(*args, **kwargs)
+                    if lock is not None:
+                        acquired.append(lock)
+                    return lock
+
+                def track_connection(path):
+                    result = connect(path)
+                    connections.append(result)
+                    return result
+
+                def release(lock):
+                    released.append(lock)
+                    release_owned(lock)
+
+                try:
+                    with (
+                        patch("zaxbygraph.cli.acquire_sync_lock", side_effect=remember),
+                        patch.object(SyncLock, "release_owned", release),
+                        patch("zaxbygraph.cli.connect", side_effect=track_connection),
+                        patch("zaxbygraph.cli." + target, side_effect=OSError("injected setup failure")),
+                        redirect_stdout(io.StringIO()),
+                        redirect_stderr(io.StringIO()),
+                    ):
+                        code = main(["sync", "--repo", REPO, "--db", str(self.db_path),
+                                     "--format", "json", *extra])
+                    self.assertNotEqual(code, 0)
+                    self.assertEqual(len(acquired), 1)
+                    replacement = remember(self.db_path)
+                    self.assertIsNotNone(replacement, "failed sync kept the lock")
+                finally:
+                    for connection in connections:
+                        connection.close()
+                    for lock in acquired:
+                        if lock not in released:
+                            release_owned(lock)
+
+    def test_lock_descriptor_closes_when_owner_setup_fails(self):
+        for target in ("_read_payload_locked", "_write_payload_locked"):
+            with self.subTest(target=target):
+                opened = []
+                real_open = os.open
+                replacement = None
+
+                def capture_open(*args, **kwargs):
+                    fd = real_open(*args, **kwargs)
+                    opened.append(fd)
+                    return fd
+
+                try:
+                    with (
+                        patch("zaxbygraph.sync.os.open", side_effect=capture_open),
+                        patch("zaxbygraph.sync." + target, side_effect=OSError("injected lock setup fault")),
+                        self.assertRaisesRegex(OSError, "injected lock setup fault"),
+                    ):
+                        acquire_sync_lock(self.db_path)
+                    replacement = acquire_sync_lock(self.db_path)
+                    if replacement is None:
+                        self.fail("failed lock setup kept its descriptor and ownership")
+                finally:
+                    if replacement is not None:
+                        replacement.release_owned()
+                    for fd in opened if replacement is None else ():
+                        try:
+                            os.close(fd)
+                        except OSError as exc:
+                            if exc.errno != errno.EBADF:
+                                raise
