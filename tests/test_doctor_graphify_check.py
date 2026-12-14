@@ -5,7 +5,6 @@ import builtins
 import io
 import json
 import os
-import shutil
 import tempfile
 import unittest
 from contextlib import chdir, redirect_stdout
@@ -21,8 +20,8 @@ import zaxbygraph.doctor as doctor_mod
 
 class DoctorGraphifyCheckTests(unittest.TestCase):
     def test_explicit_stale_graph_reports_provenance_without_default_cache_access(self) -> None:
-        td = Path(tempfile.mkdtemp(prefix="doctor-graphify-check_"))
-        try:
+        with tempfile.TemporaryDirectory(prefix="doctor-graphify-check_") as name:
+            td = Path(name)
             checkout = td / "checkout"
             checkout.mkdir()
             _git("init", "-b", "main", cwd=checkout, check=True)
@@ -60,7 +59,7 @@ class DoctorGraphifyCheckTests(unittest.TestCase):
             conn.close()
 
             isolated_home = td / "isolated-home"
-            default_graphify = isolated_home / ".graphify"
+            default_graphify = (isolated_home / ".graphify").resolve()
             before_db = selected_db.read_bytes()
             before_graph = graph_path.read_bytes()
             before_report = report_path.read_bytes()
@@ -86,6 +85,12 @@ class DoctorGraphifyCheckTests(unittest.TestCase):
             def guarded_path_open(path, *args, **kwargs):
                 reject_default_graphify(path)
                 return real_path_open(path, *args, **kwargs)
+
+            cache_alias = isolated_home / ".." / isolated_home.name / ".graphify" / "graph.json"
+            with self.assertRaisesRegex(AssertionError, "accessed default cache"):
+                guarded_path_open(cache_alias, "rb")
+            self.assertEqual(default_reads, [str(default_graphify / "graph.json")])
+            default_reads.clear()
 
             args = [
                 "doctor",
@@ -127,8 +132,6 @@ class DoctorGraphifyCheckTests(unittest.TestCase):
             self.assertEqual(selected_db.read_bytes(), before_db)
             self.assertEqual(graph_path.read_bytes(), before_graph)
             self.assertEqual(report_path.read_bytes(), before_report)
-        finally:
-            shutil.rmtree(td, ignore_errors=True)
 
 
 if __name__ == "__main__":
