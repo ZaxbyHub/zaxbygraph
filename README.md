@@ -403,8 +403,8 @@ unknown cursor (the ranking moved past it after a re-sync) simply
 restarts from the top. Scores are **candidates, not facts** — heuristics
 over stored evidence, never recorded anywhere.
 
-`bundle` builds greedy work bundles over the top-K ungated triage rows:
-the highest unused stage-1 total seeds (ties by number), then the member
+`bundle` builds greedy work bundles from the top-K ungated triage rows by
+default. The highest unused ungated stage-1 total seeds (ties by number), then the member
 maximizing MEAN PAIR AFFINITY alone joins (the triage total picked the
 seed; partners are chosen by how strongly the evidence binds them).
 Admission is per-pair: EVERY (member, candidate) pair must carry a
@@ -429,15 +429,20 @@ Pool members no bundle absorbs are reported in `unbundled:
 — every exclusion names its cause. Bundles respect the size range and the
 file-set cap (`max_files`) over each member's DIRECT resolved file set
 only (`linked`/`analog` evidence paths are reported but never constrain
-selection); `--exclude` removes numbers from the pool entirely,
-overriding `--pool` and the in-pool blocker relaxation; `--pool` members
-that cannot be used (unstored, PRs, closed) are reported in `dropped`.
+selection). `--exclude` removes numbers from the pool entirely.
+`--pool` limits the effective pool to the listed numbers, including any
+blocked-only members admitted by relaxation. Requested numbers that
+cannot enter the pool are reported in `dropped`. A relaxed member can
+appear in an actionable bundle only when all its open prerequisites
+appear earlier in that same bundle's `order`. Otherwise it cannot be
+returned as a bundle member. A member left in the pool is reported in
+`unbundled` with a reason.
 `--pool` and `--exclude` use the same canonical issue-number grammar as
 `--numbers`: ASCII digits only, at least 1.
 Each bundle payload carries members, per-pair rationale (with the
 `anchors` list), direct/linked/analog files, co-changed tests
-(`test_globs`-filtered coupling partners), open-PR collisions, the in-pool
-`blocked_by` order, a risk summary, cohesion, `why_not_bigger`, and a
+(`test_globs`-filtered coupling partners), open-PR collisions, the
+prerequisite-first order for that bundle, a risk summary, cohesion, `why_not_bigger`, and a
 content-hashed `bundle_id`; the top-level payload reports the `gated`
 block and `closeable_trackers` alongside the pool. `--as-of T` answers
 from the same temp-table snapshot view `triage --as-of` uses.

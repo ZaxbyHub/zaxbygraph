@@ -4473,7 +4473,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp, max_age=True)
     sp.add_argument("--size", default="2-3", metavar="N-M", help="Bundle size range (default 2-3)")
     sp.add_argument("--count", type=int, default=5, help="Maximum bundles (default 5)")
-    sp.add_argument("--pool", default=None, metavar="N,M", help="Explicit pool member numbers")
+    sp.add_argument(
+        "--pool", default=None, metavar="N,M",
+        help="Restrict the pool to these issue numbers, including relaxed members",
+    )
     sp.add_argument(
         "--exclude", default=None, metavar="N,M",
         help="Remove these numbers from the pool entirely",

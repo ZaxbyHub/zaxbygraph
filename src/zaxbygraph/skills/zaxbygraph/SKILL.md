@@ -236,8 +236,9 @@ For "what should we fix next, and in what order" over a synced store:
    expect the coded `no_ground_truth` error when a store carries no
    eligible ground truth.
 4. **bundle** — split the chosen work into bundles; work ONE bundle per
-   agent, in the bundle's `order` (in-pool blocked_by dependency order),
-   respecting `open_pr_collisions`.
+   agent, following `order` and respecting `open_pr_collisions`. A member
+   with a relaxed blocked gate has all open prerequisites earlier in the
+   same bundle. An explicit `--pool` limits selection to the listed numbers.
 5. **claim** — posting a work claim before starting work is REQUIRED (see the
    next section); it is what keeps a second session from duplicating yours.
    Claim AFTER selecting the bundle: `bundle` builds its pool from ungated
