@@ -1488,7 +1488,9 @@ def _eval_bundle(
                         f" at [triage] top_k={top_k_echo}"
                         f" ({ungated_count} ungated rows); the bundler's"
                         f" blocker-relaxation path may still admit"
-                        f" blocked-only rows beyond that cut"
+                        f" blocked-only rows beyond that cut;"
+                        f" a relaxed row needs all open prerequisites earlier"
+                        f" in its bundle to be emitted"
                     )
         finally:
             drop_snapshot(prepared)

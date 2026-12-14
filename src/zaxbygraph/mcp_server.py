@@ -3101,8 +3101,9 @@ _TOOL_SHAPES: dict[str, dict] = {
     "bundle": {
         "cli": "bundle",
         "description": "Evidence-backed 2-3-issue work bundles over the"
-        " triage pool, with dropped pool members named (derived,"
-        " read-only).",
+        " triage pool. An explicit pool includes only requested numbers."
+        " A relaxed member requires its open prerequisites earlier in the"
+        " same bundle (derived, read-only).",
         "data_keys": ("bundles", "claims_config", "closeable_trackers",
                       "config_source", "derived", "dropped", "excluded",
                       "formula_version", "gated", "merge_candidates", "pool",
@@ -3130,15 +3131,16 @@ _TOOL_SHAPES: dict[str, dict] = {
                 "pool": {
                     "type": "array",
                     "items": _INT,
-                    "description": "the numbers the bundles were built from",
+                    "description": "eligible candidate numbers within the"
+                    " requested pool when it is explicit",
                 },
                 "dropped": _open_objects(
                     "{number, reason} for pool members that could not be used"
                 ),
                 "unbundled": _open_objects(
                     "{number, reason} for pool members no bundle absorbed"
-                    " (below floor, no anchor, shared files, cohesion stop;"
-                    " issue #69 AC5)"
+                    " (for example, open prerequisites could not fit in the"
+                    " same bundle, below floor, shared files, or cohesion stop)"
                 ),
                 "gated": {
                     "type": "object",

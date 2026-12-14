@@ -1943,9 +1943,10 @@ def _triage_features(
     # already-excluded work above every other row without unblocking
     # anything the ranking could act on.
     blocking_open_edges: dict[int, int] = {}
-    blocked_by_out: dict[int, set[int]] = {}
+    open_blockers: dict[int, set[int]] = {}
     for src, dst in blocked_by_edges:
-        blocked_by_out.setdefault(src, set()).add(dst)
+        if states.get(dst, {}).get("state") == "open":
+            open_blockers.setdefault(src, set()).add(dst)
 
     linked_pr_dsts: dict[int, set[int]] = {}
     for row in conn.execute(
@@ -2110,10 +2111,7 @@ def _triage_features(
         if number in claims_gate:
             gates.append("claimed")
         if any_blocked_by:
-            is_blocked = any(
-                states.get(dst, {}).get("state") == "open"
-                for dst in blocked_by_out.get(number, set())
-            )
+            is_blocked = bool(open_blockers.get(number))
         else:
             dep_blocked = row["dependencies_blocked_by"]
             is_blocked = bool(dep_blocked and int(dep_blocked) > 0)
@@ -2291,7 +2289,7 @@ def _triage_features(
             else "dependencies_blocking" if has_dependencies
             else "absent (pre-v7 store)"
         ),
-        "blocked_by_out": blocked_by_out,
+        "open_blockers": open_blockers,
         "requires_notes": requires_notes,
         "closeable_trackers": sorted(closeable_trackers),
         "claims_gate": claims_gate,
@@ -2677,7 +2675,7 @@ def _triage_compute(
         "ungated": ungated,
         "asof": asof,
         "blocking_source": base["blocking_source"],
-        "blocked_by_out": base["blocked_by_out"],
+        "open_blockers": base["open_blockers"],
         "closeable_trackers": base["closeable_trackers"],
         "claims_gate": base["claims_gate"],
         "claims_config": base["claims_config"],
@@ -3068,9 +3066,11 @@ def bundle(
 ) -> dict:
     """Greedy work bundles over the triage pool (issue #30, 04-root-cause.md
     section 3). Pool = the top-K UNGATED triage rows (or the named
-    ``pool``) minus ``exclude``, with in-pool blocker relaxation
-    (blocked-only items whose blockers are all in the pool stay,
-    ``gate_relaxed: true``); ``--exclude`` wins over pool membership and the
+    ``pool``) minus ``exclude``. Relaxation can admit blocked-only items
+    with open blockers in the effective pool, within an explicit selection
+    if supplied. The final group must seat every open blocker before a
+    relaxed member (``gate_relaxed: true``).
+    ``--exclude`` wins over pool membership and the
     relaxation alike. Every explicitly named ``--pool`` member that does not
     survive into the pool is reported in ``dropped`` as ``{number, reason}``
     (``not_stored``/``pr``/``closed``/``excluded``/``gated``) — the echo of
@@ -3146,30 +3146,34 @@ def _bundle(
     )
     size_min, size_max = _parse_size(size)
     file_cap = max_files if max_files is not None else cfg["max_files"]
-    excluded = sorted({int(n) for n in (exclude or [])})
+    excluded_set = {int(n) for n in (exclude or [])}
+    excluded = sorted(excluded_set)
+    requested = None if pool is None else {int(n) for n in pool}
 
     ranked_map = {r["number"]: r for r in compute["ungated"]}
-    if pool is not None:
-        members = {int(n) for n in pool if int(n) in ranked_map}
+    if requested is not None:
+        members = requested & ranked_map.keys()
     else:
         members = {r["number"] for r in compute["ungated"][: cfg["top_k"]]}
-    members -= set(excluded)
+    members -= excluded_set
 
     # In-pool blocker relaxation (fixpoint: a relaxed member can unblock the
-    # next hop). Excluded blockers are already gone, so excluding the
-    # blocker collapses the relaxation behind it.
+    # next hop). Respect the explicit pool at every hop. Group construction
+    # checks prerequisites again before any relaxed member can be seated.
     relaxed: set[int] = set()
-    blocked_by_out = compute["blocked_by_out"]
+    open_blockers = compute["open_blockers"]
     all_rows = {r["number"]: r for r in compute["rows"]}
     changed = True
     while changed:
         changed = False
         for number, row in all_rows.items():
-            if number in members or number in excluded or row["ranked"]:
+            if number in members or number in excluded_set or row["ranked"]:
+                continue
+            if requested is not None and number not in requested:
                 continue
             if list(row["gates"]) != ["blocked"]:
                 continue
-            blockers = blocked_by_out.get(number, set())
+            blockers = open_blockers.get(number)
             if blockers and blockers <= members:
                 members.add(number)
                 relaxed.add(number)
@@ -3181,8 +3185,8 @@ def _bundle(
     # member is never reported dropped, and classified against the items
     # table so the reason names WHY the member is gone.
     dropped: list[dict] = []
-    if pool is not None:
-        pool_numbers = sorted({int(n) for n in pool})
+    if requested is not None:
+        pool_numbers = sorted(requested)
         stored_kind_state: dict[int, tuple[str, str]] = {}
         for start in range(0, len(pool_numbers), 400):
             chunk = pool_numbers[start : start + 400]
@@ -3193,7 +3197,6 @@ def _bundle(
                 [repo, *chunk],
             ):
                 stored_kind_state[int(row["number"])] = (row["kind"], row["state"])
-        excluded_set = set(excluded)
         for n in pool_numbers:
             if n in members:
                 continue
@@ -3330,6 +3333,8 @@ def _bundle(
     used_files: set[str] = set()
     bundles_payload: list[dict] = []
     unbundled_reason: dict[int, str] = {}
+    missing_prerequisites = "open prerequisites not in the same bundle"
+    membership_cap = "membership cap (reached target size)"
 
     def _nonhub(paths: set[str]) -> set[str]:
         # Hub files are exempt from cross-bundle disjointness (issue #69
@@ -3342,20 +3347,35 @@ def _bundle(
         and len(used) + len(skipped) < len(members)
     ):
         available = [n for n in order if n not in used and n not in skipped]
-        if not available:
+        current_seed = next((n for n in available if n not in relaxed), None)
+        if current_seed is None:
+            for n in available:
+                unbundled_reason.setdefault(n, missing_prerequisites)
             break
-        current_seed = available[0]
 
         group = [current_seed]
+        seated_numbers = {current_seed}
         group_files = _direct_paths(current_seed)
         why: str | None = None
         while len(group) < size_max:
-            candidates = [n for n in available if n not in group]
-            if not candidates:
+            waiting = [n for n in available if n not in seated_numbers]
+            if not waiting:
                 # No unused pool member remains to consider: the pool is
                 # exhausted under the group (this, not a normal size exit,
                 # is what "pool exhausted" names).
                 why = "pool exhausted"
+                break
+            candidates = []
+            for n in waiting:
+                if n in relaxed and not open_blockers[n] <= seated_numbers:
+                    # The previous group's size says nothing about eligibility
+                    # in this group.
+                    if unbundled_reason.get(n) in (None, membership_cap):
+                        unbundled_reason[n] = missing_prerequisites
+                else:
+                    candidates.append(n)
+            if not candidates:
+                why = missing_prerequisites
                 break
             best = None
             best_key = None
@@ -3389,6 +3409,8 @@ def _bundle(
                     sum(affinities) / len(affinities) if affinities else 0.0
                 )
                 if mean_affinity <= 0:
+                    if unbundled_reason.get(cand) == missing_prerequisites:
+                        unbundled_reason[cand] = "below affinity floor"
                     continue
                 # Cohesion stop (issue #69 AC4): growth stops when the next
                 # candidate's MEAN affinity falls below cohesion_fraction x
@@ -3450,12 +3472,13 @@ def _bundle(
             cand, cand_files = best
             unbundled_reason.pop(cand, None)
             group.append(cand)
+            seated_numbers.add(cand)
             group_files |= cand_files
         else:
             # Normal exit: the group grew to size_max — the common case —
             # and must not inherit a stale "pool exhausted" default
             # (pr45 review K06).
-            why = "membership cap (reached target size)"
+            why = membership_cap
         if why is None:  # pragma: no cover - the loop always sets or breaks
             why = "pool exhausted"
         if len(group) >= size_min:
@@ -3468,6 +3491,17 @@ def _bundle(
             )
             used |= set(group)
             used_files |= _nonhub(group_files)
+            if why == membership_cap:
+                # The last seat may have admitted a prerequisite without
+                # leaving an iteration to reconsider its dependent.
+                for n in available:
+                    if (
+                        n in relaxed
+                        and n not in seated_numbers
+                        and open_blockers[n] <= seated_numbers
+                        and unbundled_reason.get(n) in (None, missing_prerequisites)
+                    ):
+                        unbundled_reason[n] = membership_cap
         else:
             skipped.add(current_seed)
             # CSX-1 last-failure-wins, seed path: a seed that genuinely
@@ -3479,6 +3513,8 @@ def _bundle(
             # candidate-stage reason (e.g. the per-pair floor) stays the
             # more informative verdict; it is the fallback only.
             seed_why = why or "no qualifying partner"
+            if seed_why == missing_prerequisites:
+                seed_why = f"not enough eligible partners ({missing_prerequisites})"
             if seed_why == "pool exhausted":
                 unbundled_reason.setdefault(current_seed, seed_why)
             else:
@@ -3649,7 +3685,7 @@ def _bundle_payload(
     # blocked by another member sorts after its blocker.
     members_set = set(group)
     blockers_in = {
-        n: {b for b in compute["blocked_by_out"].get(n, set()) if b in members_set}
+        n: compute["open_blockers"].get(n, set()) & members_set
         for n in group
     }
     remaining = sorted(group)
