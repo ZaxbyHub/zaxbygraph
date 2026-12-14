@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import zaxbygraph
 from fixtures import REPO, FakeGitHubSource, issue, pr_file, pull
-from zaxbygraph import evaluate
+from zaxbygraph import derive, evaluate
 from zaxbygraph.db import connect, init_schema
 from zaxbygraph.derive import load_weights
 from zaxbygraph.sync import sync_repo
@@ -82,6 +82,54 @@ def _merged_pull(number: int, merged_at: str) -> dict:
     return result
 
 
+def _build_localize_route_store(conn) -> None:
+    """Build symmetric co-change targets plus unrelated eligible items."""
+    items = []
+    files = []
+
+    def add_item(number: int, *, kind: str, merged_at: str | None = None) -> None:
+        items.append(
+            (
+                200_000 + number, REPO, number, kind, f"route item {number}",
+                "closed", "2026-06-01T00:00:00Z", STAMP, merged_at, "{}",
+            )
+        )
+
+    def add_pr(number: int, paths: list[str]) -> None:
+        add_item(number, kind="pr", merged_at="2026-05-01T00:00:00Z")
+        files.extend((REPO, number, path, "modified", 1, 1, 2, "deadbeef", "") for path in paths)
+
+    add_item(1, kind="issue")
+    add_item(2, kind="issue")
+    add_pr(10, ["src/t0.py", "src/q0.py"])
+    add_pr(11, ["src/t0.py", "src/q0.py"])
+    add_pr(12, ["src/t1.py", "src/q1.py"])
+    add_pr(13, ["src/t1.py", "src/q1.py"])
+    for number in range(20, 28):
+        add_pr(number, [f"src/noise{number}a.py", f"src/noise{number}b.py"])
+    conn.executemany(
+        "INSERT INTO items (id, repo, number, kind, title, state, created_at,"
+        " updated_at, merged_at, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        items,
+    )
+    conn.executemany(
+        "INSERT INTO pr_files (repo, number, path, status, additions, deletions,"
+        " changes, sha, patch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        files,
+    )
+    refs = (
+        (REPO, 1, "body", "src/t0.py"),
+        (REPO, 1, "body", "src/t1.py"),
+        (REPO, 2, "body", "src/q0.py"),
+        (REPO, 2, "body", "src/q1.py"),
+    )
+    conn.executemany(
+        "INSERT INTO item_path_refs (repo, number, origin, path) VALUES (?, ?, ?, ?)",
+        refs,
+    )
+    conn.commit()
+
+
 def _build_triage_store(conn, *, invalid_bundle_case: bool = False) -> None:
     """Four replayable one-issue cases, plus an optional undated bundle case."""
     source = FakeGitHubSource()
@@ -149,6 +197,12 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         _build_triage_store(conn, invalid_bundle_case=True)
         conn.close()
 
+        cls.localize_db = Path(cls._td.name) / "localize-routes.db"
+        conn = connect(cls.localize_db)
+        init_schema(conn)
+        _build_localize_route_store(conn)
+        conn.close()
+
     @classmethod
     def tearDownClass(cls) -> None:
         cls._td.cleanup()
@@ -178,12 +232,61 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             self.assertNotIn("101:102", identities)
             controls = diagnostics["attribution"]["truth_controls"]
             self.assertEqual(
-                controls["similar"],
+                controls["similar"]["targets_without_parseable_created_at"],
+                1,
+            )
+            self.assertEqual(
+                controls["similar"]["partners_after_target_cutoff_or_unparseable"],
+                1,
+            )
+            self.assertEqual(
+                controls["similar"]["targets_without_parseable_created_at"],
+                len(controls["similar"]["excluded_pairs"]["targets_without_parseable_created_at"]),
+            )
+            self.assertEqual(
+                controls["similar"]["partners_after_target_cutoff_or_unparseable"],
+                len(controls["similar"]["excluded_pairs"]["partners_after_target_cutoff_or_unparseable"]),
+            )
+            self.assertEqual(
+                controls["similar"]["excluded_pairs"],
                 {
-                    "targets_without_parseable_created_at": 1,
-                    "partners_after_target_cutoff_or_unparseable": 1,
+                    "targets_without_parseable_created_at": ["100:100"],
+                    "partners_after_target_cutoff_or_unparseable": ["101:102"],
                 },
             )
+        finally:
+            conn.close()
+
+    def test_localize_reference_route_is_exhaustive_and_parity_preserving(self) -> None:
+        conn = connect(self.localize_db)
+        try:
+            optimized = derive.localize_files(conn, REPO, 1, cutoff="2026-06-01T00:00:00Z")
+            reference = derive.localize_files(
+                conn, REPO, 1, cutoff="2026-06-01T00:00:00Z", route="reference"
+            )
+            reverse = derive.localize_files(
+                conn, REPO, 2, cutoff="2026-06-01T00:00:00Z", route="reference"
+            )
+            optimized_reverse = derive.localize_files(
+                conn, REPO, 2, cutoff="2026-06-01T00:00:00Z"
+            )
+            self.assertEqual(reference["files"], optimized["files"])
+            self.assertEqual(reverse["files"], optimized_reverse["files"])
+            self.assertEqual(reference["scan_visits"]["route"], "reference")
+            self.assertEqual(optimized["scan_visits"]["route"], "optimized")
+            self.assertEqual(reference["scan_visits"]["items_scanned"], len(derive.build_context(conn, REPO, derive._Capabilities(conn))["items"]))
+            self.assertGreater(
+                reference["scan_visits"]["items_scanned"],
+                optimized["scan_visits"]["items_scanned"],
+            )
+        finally:
+            conn.close()
+
+    def test_localize_unknown_route_is_rejected(self) -> None:
+        conn = connect(self.localize_db)
+        try:
+            with self.assertRaisesRegex(ValueError, "unknown scoring route: 'mystery'"):
+                derive.localize_files(conn, REPO, 1, route="mystery")
         finally:
             conn.close()
 
@@ -228,6 +331,37 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_scoring_lock_blocks_unrelated_public_triage_callers(self) -> None:
+        lock = derive._SCORING_LOCK
+        self.assertIsInstance(lock, type(threading.RLock()))
+        self.assertIs(evaluate._PAIRED_REPLAY_LOCK, lock)
+        started = threading.Event()
+        completed = threading.Event()
+        errors: list[BaseException] = []
+
+        def run_triage() -> None:
+            conn = connect(self.sample_db)
+            started.set()
+            try:
+                derive.triage(conn, REPO, limit=5)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                conn.close()
+                completed.set()
+
+        lock.acquire()
+        worker = threading.Thread(target=run_triage, daemon=True)
+        worker.start()
+        self.assertTrue(started.wait(timeout=5), "worker did not start")
+        self.assertFalse(completed.wait(timeout=0.25), "triage entered while scoring lock was held")
+        lock.release()
+        worker.join(timeout=30)
+        self.assertFalse(worker.is_alive(), "triage worker exceeded 30 seconds")
+        self.assertTrue(completed.is_set())
+        self.assertFalse(errors, f"triage worker raised: {errors!r}")
+        self.assertIs(evaluate._PAIRED_REPLAY_LOCK, lock)
+
     def test_visibility_reports_measured_and_post_control_denominators(self) -> None:
         conn = connect(self.controls_db)
         try:
@@ -247,6 +381,14 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             self.assertTrue(
                 all(isinstance(value, int) for value in visibility["per_mode_denominators"].values())
             )
+            status = visibility["denominator_status"]
+            self.assertEqual(set(status), set(evaluate.EVAL_MODES))
+            self.assertEqual(status["triage"], {"kind": "measured", "for_executed_mode": True})
+            for mode in set(evaluate.EVAL_MODES) - {"triage"}:
+                self.assertEqual(
+                    status[mode],
+                    {"kind": "post_control_estimate", "for_executed_mode": False},
+                )
         finally:
             conn.close()
 
@@ -306,15 +448,28 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             payload = evaluate.run_eval(conn, REPO, "triage", pair_replay=True)
             block = payload["pair_replay"]
             seconds = block["selection_cost"]["seconds"]
-            for name in ("reverse_reference", "reverse_optimized"):
-                self.assertIn(name, seconds)
-                self.assertGreater(seconds[name], 0)
-                self.assertTrue(math.isfinite(seconds[name]))
-            self.assertFalse(block["enrichment_cost"]["timed"])
+            for route in ("reference", "optimized"):
+                self.assertIn(route, seconds)
+                self.assertGreater(seconds[route], 0)
+                self.assertTrue(math.isfinite(seconds[route]))
+            self.assertTrue(block["enrichment_cost"]["timed"])
             self.assertEqual(block["enrichment_cost"]["units"], "rows")
+            self.assertIsInstance(block["enrichment_cost"]["seconds"], dict)
+            self.assertTrue(
+                all(math.isfinite(value) for value in block["enrichment_cost"]["seconds"].values())
+            )
+            self.assertIn("capture_seconds", block["selection_cost"])
+            self.assertIn("reverse_seconds", block["selection_cost"])
             self.assertEqual(
-                block["selection_cost"]["timed_components"],
-                "instrumented replay (counters + candidate capture included)",
+                set(block["selection_cost"]["definitions"]),
+                {"selection", "capture", "reverse", "enrichment"},
+            )
+            for route in ("reference", "optimized"):
+                self.assertTrue(math.isfinite(block["selection_cost"]["reverse_seconds"][route]))
+                self.assertTrue(math.isfinite(block["selection_cost"]["capture_seconds"][route]))
+            self.assertEqual(
+                block["selection_cost"]["definitions"]["selection"],
+                "per-case derive.triage ranking replay (instrumented)",
             )
             replayed_cases = len(evaluate._fix_pr_cases(conn, REPO, 1))
             self.assertEqual(
@@ -329,8 +484,9 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             conn.close()
 
     def test_paired_replays_serialize_global_instrumentation(self) -> None:
-        lock = evaluate._PAIRED_REPLAY_LOCK
-        self.assertIsInstance(lock, type(threading.Lock()))
+        lock = derive._SCORING_LOCK
+        self.assertIsInstance(lock, type(threading.RLock()))
+        self.assertIs(evaluate._PAIRED_REPLAY_LOCK, lock)
         self.assertTrue(lock.acquire(blocking=False))
         lock.release()
 

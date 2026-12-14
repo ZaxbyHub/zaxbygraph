@@ -36,9 +36,12 @@ import json
 import math
 import re
 import sqlite3
+import threading
 import tomllib
 from collections import Counter
 from collections.abc import Iterable
+from contextlib import contextmanager
+from functools import wraps
 from itertools import groupby
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -68,6 +71,30 @@ DEFAULT_WEIGHTS = {
 ANCHOR_SIGNALS = frozenset({"signature", "files_direct", "structural", "cochange"})
 
 RAISE_SIGNALS = frozenset({"lexical", "title", "files_analog", "context"})
+
+#: Serialize public scoring calls with paired-replay instrumentation. A
+#: reentrant lock is required because the replay holds it while calling the
+#: public triage entry point; ordinary callers acquire it only at public
+#: entries, while internal helpers do not acquire it.
+_SCORING_LOCK = threading.RLock()
+
+
+def _serialized_scoring(function):
+    """Hold the scoring lock around a public derivation entry point."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        with _SCORING_LOCK:
+            return function(*args, **kwargs)
+
+    return wrapped
+
+
+@contextmanager
+def paired_scoring_replay():
+    """Serialize the replay's temporary scoring instrumentation."""
+    with _SCORING_LOCK:
+        yield
+
 
 DEFAULT_HUB_SHARE = 0.5
 DEFAULT_HUB_FLOOR = 0.25
@@ -1285,6 +1312,7 @@ def _rank_candidates(
     return candidates
 
 
+@_serialized_scoring
 def similar(
     conn: sqlite3.Connection,
     repo: str,
@@ -1365,6 +1393,7 @@ def similar(
     }
 
 
+@_serialized_scoring
 def explain(
     conn: sqlite3.Connection,
     repo: str,
@@ -1680,6 +1709,7 @@ def origin_timestamp(
     return None, False
 
 
+@_serialized_scoring
 def localize_files(
     conn: sqlite3.Connection,
     repo: str,
@@ -1693,8 +1723,11 @@ def localize_files(
 ) -> dict:
     """Rank candidate files for an issue (the ranked input eval scores).
 
-    Candidate pool: the path vocabulary from PRs merged at or before the
-    item-visibility cutoff (``cutoff``), minus ``excluded_prs`` (eval removes
+    ``route="optimized"`` uses the inverted-index candidate prefilter;
+    ``route="reference"`` scans every eligible item as the pre-optimization
+    control. Unknown routes are rejected. The candidate pool is the path
+    vocabulary from PRs merged at or before the item-visibility cutoff
+    (``cutoff``), minus ``excluded_prs`` (eval removes
     the target's closing PRs so their files cannot leak into the pool).
     Co-visibility (defined): item X is co-visible with the target when it
     shares at least one resolved path with it, or a coupling edge with
@@ -1711,6 +1744,8 @@ def localize_files(
     ``[derive]`` configuration is loaded here (an invalid weights file must
     not abort a weight-free command — pr43 review PRR-025).
     """
+    if route not in {"optimized", "reference"}:
+        raise ValueError(f"unknown scoring route: {route!r}")
     caps = _Capabilities(conn)
     ctx = build_context(conn, repo, caps)
     ctx["route"] = route
@@ -1832,23 +1867,11 @@ def localize_files(
 
     for path in target_paths:
         _offer(path, 1.0, file_support.get(path, 0))
-    if target_paths:
-        path_to_items: dict[str, set[int]] = {}
-        for item_number, paths in eligible.items():
-            for path in paths:
-                path_to_items.setdefault(path, set()).add(item_number)
-        linked_partners: dict[str, set[str]] = {}
-        for (first, second), support_count in pair_support.items():
-            if support_count >= 2:
-                linked_partners.setdefault(first, set()).add(second)
-                linked_partners.setdefault(second, set()).add(first)
-        possible_others: set[int] = set()
-        for path in target_paths:
-            possible_others.update(path_to_items.get(path, ()))
-            for partner in linked_partners.get(path, ()):
-                possible_others.update(path_to_items.get(partner, ()))
-        for other_num in sorted(possible_others):
-            other_paths = eligible.get(other_num, set())
+
+    def _scan_candidate_items(candidate_items) -> int:
+        items_scanned = 0
+        for other_num, other_paths in candidate_items:
+            items_scanned += 1
             if other_num == number or not other_paths:
                 continue
             shares = target_paths & other_paths
@@ -1881,6 +1904,38 @@ def localize_files(
                     _offer(path, 1.0, max(file_support.get(path, 0), other_support))
                 else:
                     _offer(path, other_score, other_support)
+        return items_scanned
+
+    possible_others: set[int] = set()
+    if target_paths and route == "optimized":
+        path_to_items: dict[str, set[int]] = {}
+        for item_number, paths in eligible.items():
+            for path in paths:
+                path_to_items.setdefault(path, set()).add(item_number)
+        linked_partners: dict[str, set[str]] = {}
+        for (first, second), support_count in pair_support.items():
+            if support_count >= 2:
+                linked_partners.setdefault(first, set()).add(second)
+                linked_partners.setdefault(second, set()).add(first)
+        for path in target_paths:
+            possible_others.update(path_to_items.get(path, ()))
+            for partner in linked_partners.get(path, ()):
+                possible_others.update(path_to_items.get(partner, ()))
+
+    if target_paths and route == "reference":
+        # The exhaustive loop below is the pre-optimization control scan.
+        localize_items_scanned = _scan_candidate_items(eligible.items())
+    elif target_paths and route == "optimized":
+        localize_items_scanned = _scan_candidate_items(
+            (other_num, eligible.get(other_num, set()))
+            for other_num in sorted(possible_others)
+        )
+    else:
+        localize_items_scanned = 0
+    ctx["localize_scan_visits"] = {
+        "route": route,
+        "items_scanned": localize_items_scanned,
+    }
     ranked = sorted(
         (
             (p, sc, sup)
@@ -1899,6 +1954,7 @@ def localize_files(
         ],
         "pool_size": len(pool),
         "leakage_notes": sorted(set(leakage_notes)),
+        "scan_visits": ctx["localize_scan_visits"],
         "derived": True,
     }
 
@@ -3239,6 +3295,7 @@ def _cursor_key(total: float, number: int) -> str:
     return f"{round(total, 9):.9f}:{number}"
 
 
+@_serialized_scoring
 def triage(
     conn: sqlite3.Connection,
     repo: str,
@@ -3469,6 +3526,7 @@ def _has_dup_edge(conn: sqlite3.Connection, repo: str, a: int, b: int, rel: str)
     return row is not None
 
 
+@_serialized_scoring
 def bundle(
     conn: sqlite3.Connection,
     repo: str,
