@@ -1023,13 +1023,14 @@ def insert_pr_files(
             previous_path = None
         conn.execute(
             """
-            INSERT INTO pr_files(repo, number, path, status, additions, deletions, changes, sha, patch, previous_path)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO pr_files(repo, number, path, status, additions, deletions, changes, sha, patch, previous_path, previous_path_retained)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(repo, number, path) DO UPDATE SET
                 status=excluded.status, additions=excluded.additions,
                 deletions=excluded.deletions, changes=excluded.changes,
                 sha=excluded.sha, patch=excluded.patch,
-                previous_path=excluded.previous_path
+                previous_path=excluded.previous_path,
+                previous_path_retained=excluded.previous_path_retained
             """,
             (
                 repo,
@@ -1042,6 +1043,7 @@ def insert_pr_files(
                 rec.get("sha"),
                 rec.get("patch") if include_patches else None,
                 previous_path,
+                int(previous_path is not None and rec.get("_rename_origin_retained") is True),
             ),
         )
 
@@ -1778,6 +1780,7 @@ def ingest_item(
         if prior_file is not None and rec.get("_change_type_unknown"):
             rec["status"] = prior_file["status"]
             rec["previous_filename"] = prior_file["previous_path"]
+            rec["_rename_origin_retained"] = True
         if (
             prior_file is not None
             and rec.get("status") == "renamed"
@@ -1788,6 +1791,10 @@ def ingest_item(
             )
         ):
             rec["previous_filename"] = prior_file["previous_path"]
+            rec["_rename_origin_retained"] = True
+        if is_replay and rec.get("status") == "renamed" and rec.get("previous_filename"):
+            # Replayed evidence does not establish a fresh observation.
+            rec["_rename_origin_retained"] = True
         reconciled_files.append(rec)
     if not inventory_complete:
         for path, row in prior_renames.items():
@@ -1801,6 +1808,7 @@ def ingest_item(
                     "sha": row["sha"],
                     "patch": row["patch"],
                     "previous_filename": row["previous_path"],
+                    "_rename_origin_retained": True,
                 })
     files[:] = reconciled_files
     replace_item_children(conn, repo, number)

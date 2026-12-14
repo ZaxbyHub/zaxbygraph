@@ -634,6 +634,7 @@ def _resolve_children(
         elif (
             name == "files"
             and name not in list_raw
+            and not include_patches
             and isinstance(provided_section, list)
             and any(
                 isinstance(rec, dict)

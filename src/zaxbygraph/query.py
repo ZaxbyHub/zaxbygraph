@@ -1104,7 +1104,7 @@ def item(
             (r, n, r, n),
         ).fetchone()[0]
         rec["bots_omitted"] = int(omitted)
-    previous_path = ", previous_path" if has_previous_path(conn) else ""
+    previous_path = ", previous_path, previous_path_retained" if has_previous_path(conn) else ""
     rec["files"] = [
         _row_to_dict(x)
         for x in conn.execute(
@@ -1114,8 +1114,11 @@ def item(
         ).fetchall()
     ]
     for file in rec["files"]:
+        retained = file.pop("previous_path_retained", False)
         if file["status"] != "renamed":
             file.pop("previous_path", None)
+        elif retained:
+            file["previous_path_retained"] = True
     source_available = _edges_source_available(conn)
     rec["edges"] = [
         _row_to_dict(x) for x in _item_edge_rows(conn, r, n, source_available)

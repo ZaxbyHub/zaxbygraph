@@ -35,6 +35,7 @@ class Renames:
     def __init__(self, conn: sqlite3.Connection, repo: str | None) -> None:
         self.paths: set[str] = set()
         self.unresolved: set[str] = set()
+        self.retained: set[str] = set()
         self.limited = False
         self._ambiguous: set[Identity] = set()
         self._events: dict[tuple[str, str], list[Boundary]] = {}
@@ -43,7 +44,8 @@ class Renames:
             return
 
         rows = conn.execute(
-            "SELECT f.path, f.previous_path, i.base_ref, i.merged_at, i.number"
+            "SELECT f.path, f.previous_path, i.base_ref, i.merged_at, i.number,"
+            " f.previous_path_retained"
             " FROM pr_files f JOIN items i ON i.repo=f.repo AND i.number=f.number"
             " WHERE f.repo=? AND f.status='renamed' AND i.kind='pr'"
             " LIMIT ?",
@@ -52,7 +54,15 @@ class Renames:
         if len(rows) > _MAX_RENAMES:
             self.limited = True
             return
-        for path, previous, branch, time, number in rows:
+        for path, previous, branch, time, number, retained in rows:
+            if retained:
+                self.retained.add(path)
+                if previous:
+                    self.retained.add(previous)
+                    self.unresolved.add(previous)
+                # An older observation cannot establish the PR's latest
+                # origin after a refresh that did not answer it.
+                previous = None
             if not branch or not time or not previous:
                 self.unresolved.add(path)
             if not branch or not time:
@@ -203,5 +213,9 @@ class Renames:
             "witnesses": witnesses[:32],
             "unresolved": unresolved,
             "ambiguous": not self._ambiguous.isdisjoint(identities),
+            "retained": path in self.retained or any(
+                witness["from"] in self.retained or witness["to"] in self.retained
+                for witness in witnesses
+            ),
             "limited": self.limited or len(witnesses) > 32,
         }

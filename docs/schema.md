@@ -193,6 +193,7 @@ Files touched by a pull request. Source of `touches` edges and of `churn`.
 | `sha` | TEXT | Blob sha. |
 | `patch` | TEXT | Unified diff — **only** when synced with `--include-patches`, else `NULL`. |
 | `previous_path` | TEXT | v15. The GitHub REST former path for a witnessed rename. NULL when unknown. |
+| `previous_path_retained` | INTEGER | v15. 1 when the former path comes from retained evidence. Defaults to 0. |
 
 ## labels
 
@@ -817,7 +818,10 @@ Migration 14→15 adds `pr_files.previous_path`. Existing rows start with
 `NULL`. A subsequent sync can populate a path from GitHub REST. GraphQL
 reports rename destinations and uses a targeted PR-file lookup for missing
 origins. A degraded refresh retains prior rename evidence; a complete file
-inventory can prove that a row disappeared. `path` and the primary key stay
+inventory can prove that a row disappeared. `previous_path_retained`
+distinguishes retained from newly confirmed origins on each file. A retained
+value remains available as evidence and cannot extend a current rename chain.
+Both columns participate in the change feed’s `files` facet. `path` and the primary key stay
 unchanged. `previous_path` records a fact from a particular PR and does not
 create inferred `edges` rows.
 

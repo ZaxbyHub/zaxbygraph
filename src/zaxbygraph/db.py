@@ -2168,6 +2168,10 @@ def migrate_v14_to_v15(conn: sqlite3.Connection) -> None:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(pr_files)")}
     if "previous_path" not in columns:
         conn.execute("ALTER TABLE pr_files ADD COLUMN previous_path TEXT")
+    if "previous_path_retained" not in columns:
+        conn.execute(
+            "ALTER TABLE pr_files ADD COLUMN previous_path_retained INTEGER NOT NULL DEFAULT 0"
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_pr_files_renames"
         " ON pr_files(repo, previous_path) WHERE status = 'renamed'"

@@ -408,7 +408,7 @@ def _item_content(
     """The full content object for one item line, WITHOUT content_hash.
     Column set mirrors the items table (schema v10) minus raw_json, which
     rides the include flag."""
-    previous_paths = has_previous_path(conn)
+    previous_paths = row["kind"] == "pr" and has_previous_path(conn)
     content = {
         "type": "item",
         "repo": row["repo"],
@@ -508,10 +508,12 @@ def _item_content(
                 **({"patch": r["patch"]} if "patches" in include else {}),
                 **({"previous_path": r["previous_path"]}
                    if previous_paths and r["status"] == "renamed" else {}),
+                **({"previous_path_retained": True}
+                   if previous_paths and r["previous_path_retained"] else {}),
             }
             for r in conn.execute(
                 "SELECT path, status, additions, deletions, changes, sha,"
-                " patch" + (", previous_path" if previous_paths else "") +
+                " patch" + (", previous_path, previous_path_retained" if previous_paths else "") +
                 " FROM pr_files WHERE repo = ? AND number = ?"
                 " ORDER BY path",
                 (repo, row["number"]),
