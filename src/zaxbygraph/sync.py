@@ -548,6 +548,23 @@ def _connection_complete(
     return True
 
 
+def _valid_file_inventory(files: list[dict]) -> bool:
+    """Whether the carried records can establish an exact path inventory."""
+    paths = set()
+    for rec in files:
+        if not isinstance(rec, dict):
+            return False
+        path = rec.get("filename")
+        if not isinstance(path, str) or not path.strip() or "\x00" in path or path in paths:
+            return False
+        if rec.get("status") is not None and not isinstance(rec["status"], str):
+            return False
+        if rec.get("_change_type_unknown"):
+            return False
+        paths.add(path)
+    return True
+
+
 def _resolve_children(
     source: GitHubSource,
     list_raw: dict,
@@ -606,7 +623,81 @@ def _resolve_children(
     for name, fallback_name in _CHILD_FALLBACK.items():
         provided_section = provided.get(name) if provided is not None else None
         provided_flagged = bool(provided.get(f"{name}_incomplete")) if provided is not None else False
-        if name in list_raw:
+        if name == "files" and has_recording:
+            # Replay reproduces the recorded file inventory without fetching.
+            recorded_files = list_raw[name] if name in list_raw else provided_section
+            sections[name] = list(recorded_files or [])
+            complete[name] = bool(recorded_complete.get(name, False))
+            complete["files_inventory"] = bool(
+                recorded_complete.get("files_inventory", complete[name])
+            )
+        elif (
+            name == "files"
+            and name not in list_raw
+            and isinstance(provided_section, list)
+            and any(
+                isinstance(rec, dict)
+                and rec.get("status") == "renamed"
+                and not rec.get("previous_filename")
+                for rec in provided_section
+            )
+        ):
+            # GraphQL identifies the destination and status but does not
+            # supply the source path. Ask REST once for this PR and merge only
+            # exact destination matches. A short or unavailable answer must
+            # not turn carried GraphQL rows into removals.
+            carried = list(provided_section)
+            carried_valid = _valid_file_inventory(carried)
+            try:
+                rest_files = list(source.list_pr_files(number))
+            except GitHubError as exc:
+                if not isinstance(exc, GitHubTransportError) and exc.status not in (
+                    404, 410, 500, 502, 503, 504
+                ):
+                    raise
+                rest_files = []
+            rest_valid = _valid_file_inventory(rest_files)
+            rest_by_path = {
+                rec["filename"]: rec
+                for rec in rest_files
+                if isinstance(rec, dict) and isinstance(rec.get("filename"), str)
+            }
+            files = []
+            for rec in carried:
+                if not isinstance(rec, dict):
+                    files.append(rec)
+                    continue
+                merged_file = dict(rec)
+                match = rest_by_path.get(rec.get("filename"))
+                if match is not None and match.get("status") == rec.get("status"):
+                    # REST also carries patches and other exact-file fields.
+                    merged_file.update(match)
+                files.append(merged_file)
+            if provided_flagged:
+                known = {
+                    rec.get("filename") for rec in carried
+                    if isinstance(rec, dict) and isinstance(rec.get("filename"), str)
+                }
+                files.extend(
+                    rec for rec in rest_files
+                    if isinstance(rec, dict) and rec.get("filename") not in known
+                )
+            changed = pull_raw.get("changed_files") if isinstance(pull_raw, dict) else None
+            complete_rest = (
+                rest_valid and len(rest_files) < 3000
+                and isinstance(changed, int) and not isinstance(changed, bool)
+                and changed >= 0 and len(rest_files) == changed
+                and all(
+                    isinstance(rec, dict) and rec.get("filename") in rest_by_path
+                    for rec in carried
+                )
+            )
+            sections[name] = files
+            complete[name] = False
+            complete["files_inventory"] = (
+                (carried_valid and not provided_flagged) or complete_rest
+            )
+        elif name in list_raw:
             if include_patches and name == "files":
                 sections[name] = list(source.list_pr_files(number))
                 complete[name] = False
@@ -657,6 +748,15 @@ def _resolve_children(
             # structurally-N/A sections and drowned the real degradation
             # signals (PR #37 review).
             complete[name] = True
+    if "files_inventory" not in complete:
+        files = sections["files"]
+        changed = pull_raw.get("changed_files") if isinstance(pull_raw, dict) else None
+        complete["files_inventory"] = _valid_file_inventory(files) and (
+            complete["files"] or (
+                isinstance(changed, int) and not isinstance(changed, bool)
+                and changed >= 0 and changed == len(files) and len(files) < 3000
+            )
+        )
     # Timeline events ride only the GraphQL bulk payload (issue #6): there is
     # deliberately NO per-item REST fallback, so a plain REST source yields
     # none and previously stored timeline edges survive via the delete-owned
@@ -750,6 +850,7 @@ def _resolve_children(
         # overridden here.
         for name in (
             *_CHILD_FALLBACK,
+            "files_inventory",
             "pull",
             "timeline",
             "links_blocked_by",
@@ -760,6 +861,11 @@ def _resolve_children(
         ):
             if name in recorded_complete:
                 complete[name] = bool(recorded_complete[name])
+    # A malformed recorded payload cannot prove a complete inventory, even
+    # when its accompanying replay metadata claims completeness.
+    complete["files_inventory"] = (
+        complete["files_inventory"] and _valid_file_inventory(sections["files"])
+    )
     return (
         pull_raw,
         sections["issue_comments"],

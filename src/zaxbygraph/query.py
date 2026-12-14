@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from zaxbygraph import __version__, observations
 from zaxbygraph.db import CURRENT_USER_VERSION, _V7_USER_VERSION, _V8_USER_VERSION
 from zaxbygraph.repo import validate_slug
+from zaxbygraph.renames import Identity, Renames, has_previous_path
 
 _FIRST_KW = re.compile(r"\s*([A-Za-z]+)", re.I)
 
@@ -1103,14 +1104,18 @@ def item(
             (r, n, r, n),
         ).fetchone()[0]
         rec["bots_omitted"] = int(omitted)
+    previous_path = ", previous_path" if has_previous_path(conn) else ""
     rec["files"] = [
         _row_to_dict(x)
         for x in conn.execute(
-            "SELECT path, status, additions, deletions, changes "
+            f"SELECT path, status, additions, deletions, changes{previous_path} "
             "FROM pr_files WHERE repo = ? AND number = ? ORDER BY path",
             (r, n),
         ).fetchall()
     ]
+    for file in rec["files"]:
+        if file["status"] != "renamed":
+            file.pop("previous_path", None)
     source_available = _edges_source_available(conn)
     rec["edges"] = [
         _row_to_dict(x) for x in _item_edge_rows(conn, r, n, source_available)
@@ -1659,9 +1664,63 @@ def churn(
         clauses.append("i.merged_at IS NOT NULL")
     if clauses:
         sql += " WHERE " + " AND ".join(clauses)
+    renames = Renames(conn, repo)
+    if renames.paths:
+        places = ",".join("?" for _ in renames.paths)
+        sql += f" AND pf.path NOT IN ({places})"
+        params.extend(sorted(renames.paths))
     sql += " GROUP BY pf.path ORDER BY prs DESC, path ASC LIMIT ?"
     params.append(_clamp_limit(limit))
-    return [_row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
+    rows = [_row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
+    if renames.paths:
+        ranked = _rename_churn(conn, repo, renames, merged_only=merged_only)
+        ranked.extend((row, None) for row in rows)
+        ranked.sort(key=lambda entry: (-entry[0]["prs"], entry[0]["path"], entry[1] or ()))
+        rows = []
+        for row, identity in ranked[:_clamp_limit(limit)]:
+            if identity is not None:
+                row["rename_lineage"] = renames.evidence(row["path"], {identity})
+                row["rename_lineage"]["base"] = identity[1] or None
+                row["rename_lineage"]["ends_before"] = identity[2] or None
+            rows.append(row)
+    elif renames.limited:
+        for row in rows:
+            row["rename_lineage"] = {"limited": True}
+    return rows
+
+
+def _rename_churn(
+    conn: sqlite3.Connection, repo: str | None, renames: Renames, *, merged_only: bool,
+) -> list[tuple[dict, Identity]]:
+    paths = sorted(renames.paths)
+    placeholders = ",".join("?" for _ in paths)
+    sql = (
+        "SELECT f.path, f.number, CAST(f.additions AS NUMERIC),"
+        " CAST(f.deletions AS NUMERIC), i.base_ref, i.merged_at"
+        " FROM pr_files f LEFT JOIN items i ON i.repo=f.repo AND i.number=f.number"
+        f" WHERE f.repo=? AND f.path IN ({placeholders})"
+    )
+    if merged_only:
+        sql += " AND i.merged_at IS NOT NULL"
+    sql += " ORDER BY f.number"
+    counts: dict[Identity, dict] = {}
+    prev_number = None
+    visited: set[Identity] = set()
+    for path, number, additions, deletions, branch, stamp in conn.execute(sql, (repo, *paths)):
+        if number != prev_number:
+            visited.clear()
+            prev_number = number
+        identity = renames.identity(path, branch, stamp, number)
+        entry = counts.setdefault(
+            identity, {"path": identity[0], "prs": 0, "additions": None, "deletions": None},
+        )
+        if identity not in visited:
+            visited.add(identity)
+            entry["prs"] += 1
+        for name, change in (("additions", additions), ("deletions", deletions)):
+            if change is not None:
+                entry[name] = (entry[name] or 0) + change
+    return [(row, identity) for identity, row in counts.items()]
 
 
 def _linked_open_pr_numbers(
@@ -2784,6 +2843,11 @@ def resolve_file_history_path(
         )
     )
     if normalized not in set(stored):
+        if has_previous_path(conn) and conn.execute(
+            "SELECT 1 FROM pr_files WHERE repo=? AND status='renamed'"
+            " AND previous_path=? LIMIT 1", (repo, normalized),
+        ).fetchone() is not None:
+            return normalized
         suggestions = file_path_suggestions(normalized, stored)
         hint = (
             "stored paths that look similar: " + ", ".join(suggestions)
@@ -2815,23 +2879,38 @@ def file_history(
         raise ValueError(
             "a repo is required for this query; pass --repo OWNER/REPO"
         )
-    if repo:
-        cur = conn.execute(
-            "SELECT i.number, i.title, i.state, i.updated_at, i.html_url "
-            "FROM pr_files f JOIN items i ON i.repo = f.repo AND i.number = f.number "
-            "WHERE f.repo = ? AND f.path = ? AND i.kind = 'pr' "
-            "ORDER BY i.updated_at DESC, i.number DESC",
-            (repo, path),
-        )
+    renames = Renames(conn, repo)
+    targets = renames.targets(conn, repo, path)
+    target_ids = set(targets.values())
+    paths = sorted(renames.paths | {path}) if targets else [path]
+    placeholders = ",".join("?" for _ in paths)
+    cur = conn.execute(
+        "SELECT i.number, i.title, i.state, i.updated_at, i.html_url,"
+        " i.merged_at, i.base_ref, f.path"
+        " FROM pr_files f JOIN items i ON i.repo=f.repo AND i.number=f.number"
+        f" WHERE f.repo=? AND i.kind='pr' AND f.path IN ({placeholders})"
+        " ORDER BY i.updated_at DESC, i.number DESC",
+        (repo, *paths),
+    )
+    if not targets:
+        fetched = cur.fetchmany(limit + 1)
     else:
-        cur = conn.execute(
-            "SELECT i.number, i.title, i.state, i.updated_at, i.html_url "
-            "FROM pr_files f JOIN items i ON i.repo = f.repo AND i.number = f.number "
-            "WHERE f.path = ? AND i.kind = 'pr' "
-            "ORDER BY i.updated_at DESC, i.number DESC",
-            (path,),
-        )
-    fetched = cur.fetchmany(limit + 1)
+        fetched = []
+        seen = set()
+        for row in cur:
+            number = row["number"]
+            if number in seen:
+                continue
+            branch, stamp, actual = row["base_ref"], row["merged_at"], row["path"]
+            if not stamp or branch not in targets:
+                eligible = actual == path
+            else:
+                eligible = renames.identity(actual, branch, stamp, number) == targets[branch]
+            if eligible:
+                seen.add(number)
+                fetched.append(row)
+                if len(fetched) > limit:
+                    break
     source_available = _edges_source_available(conn)
     source_col = ", source" if source_available else ""
     entries = []
@@ -2874,11 +2953,14 @@ def file_history(
                 "keyword_closes": sorted({int(c["dst_id"]) for c in kw_closes}),
             }
         )
-    return {
+    result = {
         "entries": entries,
         "truncated": len(fetched) > limit,
         "index_stale": not source_available,
     }
+    if targets or path in renames.unresolved or renames.limited:
+        result["rename_lineage"] = renames.evidence(path, target_ids)
+    return result
 
 
 def what_closed(conn: sqlite3.Connection, number: int, repo: str | None = None) -> dict:

@@ -1435,6 +1435,7 @@ class GraphQLSource(GhApiSource):
                 {
                     "filename": f.get("path"),
                     "status": _CHANGE_TYPE_TO_STATUS.get(f.get("changeType"), "changed"),
+                    **({"_change_type_unknown": True} if f.get("changeType") not in _CHANGE_TYPE_TO_STATUS else {}),
                     "additions": _int_or_none(f.get("additions")),
                     "deletions": _int_or_none(f.get("deletions")),
                     "changes": (

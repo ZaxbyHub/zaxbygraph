@@ -1063,8 +1063,8 @@ productized so nobody has to guess the join (issue #7).
 zaxbygraph file-history PATH [--limit N]
 ```
 
-The PRs whose `pr_files` include `path` (exact match — a directory or a
-typo'd path is a normal empty answer), newest first (`data.entries`, with
+The PRs that touched the exact path or its verified rename history, newest
+first (`data.entries`, with
 `title`, `state`, `updated_at`, `html_url`), each entry carrying
 `closed_issues`: the deduplicated numbers of the issues that PR closed
 (`closes` edges, any `source` provenance), and `keyword_closes`: the
@@ -1075,6 +1075,15 @@ On a pre-v5 database the entries omit `source` and the payload carries
 `index_stale: true`. The
 riskiest-file question from `churn`, per path, with the "what did it fix"
 answers attached.
+
+The path lookup is exact-case. An unknown spelling returns `unknown_path`.
+With schema 15 evidence, `file-history`, `churn`, and `coupling` can follow
+GitHub-reported renames in merged PR order within one repository and base
+branch. They stop at known path reuse or ambiguous ordering. `rename_lineage`
+shows available rename PR witnesses and reports unknown origins,
+ambiguous transitions, or query limits where applicable. `churn` can show distinct generations of a reused
+path. Unmerged file touches stay literal. Existing rows keep unknown former
+names until those PRs are synced again. Use `sync --numbers N` for known PRs.
 
 ### `what-closed` — what closed issue N
 

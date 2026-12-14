@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS pr_files (
     changes   INTEGER,
     sha       TEXT,
     patch     TEXT,
+    previous_path TEXT,
     PRIMARY KEY (repo, number, path)
 );
 

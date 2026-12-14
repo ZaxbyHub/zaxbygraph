@@ -12,13 +12,13 @@ from zaxbygraph.extract import (
 )
 
 SCHEMA_NAME = "schema.sql"
-SCHEMA_VERSION = "14"
+SCHEMA_VERSION = "15"
 
 #: `PRAGMA user_version` is the authoritative schema state. Databases created
 #: before this framework (v1) carry 0 with the tables already present and are
 #: migrated in place; fresh databases are created at the current shape. The
 #: `meta.schema_version` row is informational only.
-CURRENT_USER_VERSION = 14
+CURRENT_USER_VERSION = 15
 
 #: Feature gates compare against the slot that INTRODUCED a capability, never
 #: against CURRENT_USER_VERSION: a read-only store several slots behind must
@@ -2164,6 +2164,16 @@ def migrate_v13_to_v14(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE inventory_epoch SET token = randomblob(16) WHERE id = 1")
 
 
+def migrate_v14_to_v15(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(pr_files)")}
+    if "previous_path" not in columns:
+        conn.execute("ALTER TABLE pr_files ADD COLUMN previous_path TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pr_files_renames"
+        " ON pr_files(repo, previous_path) WHERE status = 'renamed'"
+    )
+
+
 #: Forward-only, ordered. Each entry runs in its own transaction that ends by
 #: stamping `PRAGMA user_version` (the pragma is transactional).
 MIGRATIONS = [
@@ -2180,6 +2190,7 @@ MIGRATIONS = [
     (12, migrate_v11_to_v12),
     (13, migrate_v12_to_v13),
     (14, migrate_v13_to_v14),
+    (15, migrate_v14_to_v15),
 ]
 
 

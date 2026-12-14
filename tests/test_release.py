@@ -126,6 +126,10 @@ RELEASE_PINS: dict[str, tuple[int, str]] = {
         14,
         "eaea70c3f7908cb56ae4b527fdf5f41b26bb10fd2c5d902b2701a46e245c787b",
     ),
+    "0.10.0": (
+        15,
+        "eaea70c3f7908cb56ae4b527fdf5f41b26bb10fd2c5d902b2701a46e245c787b",
+    ),
 }
 #: Back-compat alias for the digest-only membership check.
 TOOLSET_DIGESTS: dict[str, str] = {
