@@ -41,6 +41,7 @@ import hashlib
 import json
 import random
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -61,6 +62,7 @@ EVAL_MODES = ("similar", "localize", "bundle", "triage")
 #: Baseline RNG seed (issue #68 AC3): the random baselines are part of the
 #: measured contract, so they must be reproducible run over run.
 _BASELINE_SEED = 0
+_PAIRED_REPLAY_LOCK = threading.Lock()
 
 
 class NoGroundTruthError(ValueError):
@@ -994,7 +996,60 @@ def _truth_adapters(conn: sqlite3.Connection, repo: str) -> dict[str, list[tuple
     return {"triage": triage, "similar": similar, "localize": localize, "bundle": bundle}
 
 
-def _visibility_diagnostics(conn: sqlite3.Connection, repo: str, cases: list[dict]) -> dict:
+def _truth_control_counts(conn: sqlite3.Connection, repo: str) -> dict[str, dict[str, int]]:
+    """Count native truth instances excluded by their controlling timestamps."""
+    duplicate_pairs = _duplicate_pairs(conn, repo)
+    targets_without_created_at = sum(
+        1 for target in duplicate_pairs
+        if _parse_instant(_item_created(conn, repo, target)) is None
+    )
+    partners_excluded = 0
+    for target, partners in duplicate_pairs.items():
+        cutoff = _parse_instant(_item_created(conn, repo, target))
+        if cutoff is None:
+            continue
+        partners_excluded += sum(
+            1 for partner in partners
+            if (partner_at := _parse_instant(_item_created(conn, repo, partner))) is None
+            or partner_at > cutoff
+        )
+    triage_cases = _fix_pr_cases(conn, repo, 1)
+    localize_prs = {pr for pr, _path in _truth_adapters(conn, repo)["localize"]}
+    bundle_cases = _fix_pr_cases(conn, repo, 2)
+    return {
+        "similar": {
+            "targets_without_parseable_created_at": targets_without_created_at,
+            "partners_after_target_cutoff_or_unparseable": partners_excluded,
+        },
+        "triage": {
+            "cases_without_parseable_created_at": sum(
+                1 for case in triage_cases if _parse_instant(case.get("created_at")) is None
+            )
+        },
+        "localize": {
+            "cases_without_parseable_created_at": sum(
+                1 for case in triage_cases
+                if case["pr"] in localize_prs
+                and _parse_instant(case.get("created_at")) is None
+            )
+        },
+        "bundle": {
+            "cases_without_parseable_created_at": sum(
+                1 for case in bundle_cases if _parse_instant(case.get("created_at")) is None
+            )
+        },
+    }
+
+
+def _visibility_diagnostics(
+    conn: sqlite3.Connection,
+    repo: str,
+    cases: list[dict],
+    *,
+    mode: str,
+    result: dict,
+) -> dict:
+    """Report visible evidence and the denominators used after the controls ran."""
     visible_files: dict[str, list[str]] = {}
     held_out: list[dict] = []
     seen_held: set[tuple] = set()
@@ -1090,8 +1145,36 @@ def _visibility_diagnostics(conn: sqlite3.Connection, repo: str, cases: list[dic
                         seen_held.add(key)
                         held_out.append({"pr": pr, "kind": "closing_link", "id": f"{source_pr}:{row['dst_id']}:{row['rel']}", "created_at": stamp, "unverifiable": False})
         visible_files[str(pr)] = sorted(visible)
-    denominators = {name: len(instances) for name, instances in _truth_adapters(conn, repo).items()}
-    return {"visible_files": visible_files, "held_out_identities": held_out, "per_mode_denominators": denominators}
+
+    adapters = _truth_adapters(conn, repo)
+    store_truth_counts = {name: len(instances) for name, instances in adapters.items()}
+    per_mode_denominators = dict(store_truth_counts)
+    controlled_modes = {"triage": 1, "localize": 1, "bundle": 2}
+    for controlled_mode, threshold in controlled_modes.items():
+        invalid_prs = {
+            case["pr"]
+            for case in _fix_pr_cases(conn, repo, threshold)
+            if _parse_instant(case.get("created_at")) is None
+        }
+        per_mode_denominators[controlled_mode] -= sum(
+            1 for instance in adapters[controlled_mode] if instance[0] in invalid_prs
+        )
+    metric_name = {
+        "triage": "eligible_targets",
+        "similar": "eligible_targets",
+        "localize": "eligible_targets",
+        "bundle": "truth_case_total",
+    }[mode]
+    metrics = result.get("metrics") or {}
+    per_mode_denominators[mode] = metrics.get(metric_name, 0)
+    if not isinstance(per_mode_denominators[mode], int):
+        per_mode_denominators[mode] = 0
+    return {
+        "visible_files": visible_files,
+        "held_out_identities": held_out,
+        "per_mode_denominators": per_mode_denominators,
+        "store_truth_counts": store_truth_counts,
+    }
 
 
 def _anchorless(conn: sqlite3.Connection, repo: str, number: int, cutoff: str | None = None) -> bool:
@@ -1122,20 +1205,36 @@ def _anchorless(conn: sqlite3.Connection, repo: str, number: int, cutoff: str | 
     return True
 
 
-def replay_reconciliation(conn: sqlite3.Connection, repo: str, *, mode: str, result: dict | None = None, leakage: dict[int, list[str]] | None = None) -> dict:
+def replay_reconciliation(
+    conn: sqlite3.Connection,
+    repo: str,
+    *,
+    mode: str,
+    result: dict | None = None,
+    leakage: dict[int, list[str]] | None = None,
+    replayed_prs: set[int] | None = None,
+) -> dict:
     """Reconcile each mode's complete truth set with replay outcomes."""
     result = result or {}
     adapters = _truth_adapters(conn, repo)
     stages: list[dict] = []
+    not_replayed: list[dict] = []
     cases_by_pr = {case["pr"]: case for case in _fix_pr_cases(conn, repo, 1)}
-    per_fix = {entry.get("pr"): entry for entry in result.get("per_fix_pr", [])}
+    per_pr_entries: dict[int, list[dict]] = {}
+    for entry in result.get("per_fix_pr", []):
+        per_pr_entries.setdefault(entry.get("pr"), []).append(entry)
+    per_fix = {pr: entries[-1] for pr, entries in per_pr_entries.items()}
     per_target = {entry.get("target"): entry for entry in result.get("per_target", [])}
-    localize_target_by_pr = {}
-    if mode == "localize":
-        for case in _fix_pr_cases(conn, repo, 1):
-            for issue_number in case["closed"]:
-                localize_target_by_pr.setdefault(case["pr"], issue_number)
     for identity in adapters[mode]:
+        if mode == "triage" and replayed_prs is not None and identity[0] not in replayed_prs:
+            pr, issue = identity
+            not_replayed.append({
+                "instance": f"{pr}:{issue}",
+                "pr": pr,
+                "issue": issue,
+                "reason": "not_replayed (case not selected by sample)",
+            })
+            continue
         if mode in ("triage", "bundle"):
             pr, issue = identity[:2]
             case = cases_by_pr.get(pr)
@@ -1184,19 +1283,30 @@ def replay_reconciliation(conn: sqlite3.Connection, repo: str, *, mode: str, res
             else:
                 stage = "unassigned"
             pr, issue = target, partner
-        else:
+        elif mode == "localize":
             pr, path = identity
-            entry = per_fix.get(pr, {})
-            visible = set(entry.get("pool", ()))
-            ranked = set(entry.get("ranked", ()))
-            issue = localize_target_by_pr.get(pr)
-            if path in ranked:
+            entries = per_pr_entries.get(pr, [])
+            ranked_any = any(path in set(entry.get("ranked", ())) for entry in entries)
+            missing = not entries or all(
+                _parse_instant(entry.get("created_at")) is None for entry in entries
+            )
+            issue_entries = {
+                entry.get("issue"): entry
+                for entry in entries
+                if entry.get("issue") is not None
+            }
+            anchorless = bool(issue_entries) and len(issue_entries) == len(entries) and all(
+                _anchorless(conn, repo, issue_number, entry.get("created_at"))
+                for issue_number, entry in issue_entries.items()
+            )
+            pool_any = any(path in set(entry.get("pool", ())) for entry in entries)
+            if ranked_any:
                 stage = "hit"
-            elif entry and _parse_instant(entry.get("created_at")) is None:
+            elif missing:
                 stage = "missing"
-            elif issue is not None and _anchorless(conn, repo, issue, entry.get("created_at")):
+            elif anchorless:
                 stage = "anchorless"
-            elif path in visible:
+            elif pool_any:
                 stage = "ranked_out"
             else:
                 stage = "unassigned"
@@ -1234,15 +1344,42 @@ def replay_reconciliation(conn: sqlite3.Connection, repo: str, *, mode: str, res
     if not stages:
         for stage in _ATTRIBUTION_STAGES:
             counts[stage] = 0
+    attribution = {
+        "stages": stages,
+        "counts": counts,
+        "exactly_once": len(stages) == len(set(record["instance"] for record in stages)),
+        "truth_controls": _truth_control_counts(conn, repo),
+        "not_replayed": not_replayed,
+        "sampling": {
+            "sampled": replayed_prs is not None,
+            "replayed_cases": len(replayed_prs) if replayed_prs is not None else None,
+            "not_replayed_instances": len(not_replayed),
+        },
+    }
     return {
-        "attribution": {"stages": stages, "counts": counts, "exactly_once": len(stages) == len(set(record["instance"] for record in stages))},
-        "visibility": _visibility_diagnostics(conn, repo, _fix_pr_cases(conn, repo, 1)),
+        "attribution": attribution,
+        "visibility": _visibility_diagnostics(
+            conn, repo, _fix_pr_cases(conn, repo, 1), mode=mode, result=result
+        ),
         "disclosures": {"empty_denominators": {name: ({"denominator": count, "reason": f"{name} has no store-derived truth"} if count == 0 else count) for name, count in denominators.items()}, "baselines": disclosed_baselines, "candidate_ceilings": ceilings},
     }
 
 
 def _paired_route_replay(conn: sqlite3.Connection, repo: str, weights: dict, cases: list[dict], corpus_sha256: str | None) -> dict:
-    """Run each route on fresh case snapshots and compare complete rows."""
+    """Run each route on fresh snapshots and compare complete rows.
+
+    Timings are instrumented diagnostics; no quality claim is made from
+    warm-vs-cold order. ``cache_state`` is ``fresh`` and ``config_digest``
+    binds the workload; forward+reverse dual ordering controls route order.
+    The paired replay serializes module-global instrumentation process-wide;
+    concurrent callers block until both routes restore their snapshots.
+    """
+    with _PAIRED_REPLAY_LOCK:
+        return _paired_route_replay_locked(conn, repo, weights, cases, corpus_sha256)
+
+
+def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: dict, cases: list[dict], corpus_sha256: str | None) -> dict:
+    """Run both instrumented passes while holding the process-wide lock."""
     operation_counts: dict[str, int] = {}
     route_timings: dict[str, float] = {}
     identity_diff = []
@@ -1340,6 +1477,7 @@ def _paired_route_replay(conn: sqlite3.Connection, repo: str, weights: dict, cas
     equivalent = not identity_diff
     reverse_results: dict[str, dict[int, list[dict]]] = {"reference": {}, "optimized": {}}
     for route in ("optimized", "reference"):
+        reverse_started = time.perf_counter()
         for case in cases:
             stamp = case.get("created_at")
             if _parse_instant(stamp) is None:
@@ -1353,6 +1491,7 @@ def _paired_route_replay(conn: sqlite3.Connection, repo: str, weights: dict, cas
                 reverse_results[route][int(case["pr"])] = replayed.get("rows", [])
             finally:
                 drop_snapshot(prepared)
+        route_timings[f"reverse_{route}"] = time.perf_counter() - reverse_started
     reverse_equivalent = all(
         route_results[route].get(pr) == reverse_results[route].get(pr)
         for route in route_order
@@ -1361,8 +1500,19 @@ def _paired_route_replay(conn: sqlite3.Connection, repo: str, weights: dict, cas
     out = {
         "identity_diff": identity_diff,
         "operation_counts": operation_counts,
-        "selection_cost": {"reference_cases": len(route_results["reference"]), "optimized_cases": len(route_results["optimized"]), "seconds": route_timings},
-        "enrichment_cost": {"reference_rows": sum(map(len, route_results["reference"].values())), "optimized_rows": sum(map(len, route_results["optimized"].values()))},
+        "selection_cost": {
+            "reference_cases": len(route_results["reference"]),
+            "optimized_cases": len(route_results["optimized"]),
+            "reverse_cases": {route: len(reverse_results[route]) for route in reverse_results},
+            "seconds": route_timings,
+            "timed_components": "instrumented replay (counters + candidate capture included)",
+        },
+        "enrichment_cost": {
+            "reference_rows": sum(map(len, route_results["reference"].values())),
+            "optimized_rows": sum(map(len, route_results["optimized"].values())),
+            "units": "rows",
+            "timed": False,
+        },
         "diagnostic_route_order": ["optimized", "reference"],
         "reverse_equivalence": reverse_equivalent,
         "equivalence": equivalent,
@@ -1438,7 +1588,11 @@ def run_eval(
                 exc.payload["disclosures"] = prior_payload["disclosures"]
             raise
         result.update(replay_reconciliation(
-            conn, repo, mode=mode, result=result, leakage=leakage
+            conn, repo, mode=mode, result=result, leakage=leakage,
+            replayed_prs=(
+                {entry["pr"] for entry in result.get("per_fix_pr", [])}
+                if sample is not None and mode == "triage" else None
+            ),
         ))
         if sample is not None and mode == "triage":
             result["sample"] = result.pop("_sample", None)
@@ -1651,7 +1805,8 @@ def _eval_localize(
         reachable_truth = truth_files & pool
         for pr in closing:
             truth_for_pr = _merged_pr_files(conn, repo, pr)
-            per_fix.append({"pr": pr, "created_at": conn.execute("SELECT created_at FROM items WHERE repo = ? AND number = ?", (repo, pr)).fetchone()["created_at"], "pool": sorted(pool), "ranked": [f["path"] for f in out["files"][:5]], "truth_files": sorted(truth_for_pr)})
+            per_fix.append({"pr": pr, "issue": target, "created_at": conn.execute("SELECT created_at FROM items WHERE repo = ? AND number = ?", (repo, pr)).fetchone()["created_at"], "pool": sorted(pool), "ranked": [f["path"] for f in out["files"][:5]], "truth_files": sorted(truth_for_pr)})
+
         if not reachable_truth:
             continue
         eligible += 1
@@ -2192,7 +2347,8 @@ def _eval_triage(
         )
     if not top1:
         diagnostics = replay_reconciliation(
-            conn, repo, mode="triage", result={"per_fix_pr": per_fix}
+            conn, repo, mode="triage", result={"per_fix_pr": per_fix},
+            replayed_prs={entry["pr"] for entry in per_fix} if sample is not None else None,
         )
         raise NoGroundTruthError(
             "no_ground_truth: no fix PR whose closed issues sit in the"
