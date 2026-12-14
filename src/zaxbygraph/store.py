@@ -5,7 +5,7 @@ import sqlite3
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
-from zaxbygraph import change_tracking, changes
+from zaxbygraph import change_tracking, changes, observations
 from zaxbygraph.extract import (
     ABSENT,
     CLOSES_REF_MARKER,
@@ -1046,7 +1046,7 @@ def rebuild_edges(
     timeline: list[dict] | None = None,
     links: dict | None = None,
     links_incomplete: object = None,
-) -> None:
+) -> bool:
     def merge_commit_lookup(sha: str) -> int | None:
         row = conn.execute(
             "SELECT number FROM items WHERE repo = ? AND merge_commit = ?", (repo, sha)
@@ -1246,7 +1246,7 @@ def rebuild_edges(
             # stream's stored evidence under a clean verdict, and the
             # healthy streams' new edges arrive on the next fault-free
             # re-ingest. The fetch_log row recorded above names the fault.
-            return
+            return False
         # Nothing owned yet: nothing to lose, so the healthy streams
         # land and the faulted stream's part stays absent — the containment
         # contract the extraction-fault tests pin (issue #66 AC2: the
@@ -1259,6 +1259,7 @@ def rebuild_edges(
     rebuild_links(conn, repo, number, links, links_incomplete)
     for edge in collapse_edges(collected):
         insert_edge(conn, repo, edge)
+    return True
 
 
 def bump_watermark(conn: sqlite3.Connection, repo: str, updated_at: str | None) -> None:
@@ -1620,7 +1621,8 @@ def ingest_item(
     links_incomplete: object = None,
     pr_commits: list[dict] | None = None,
     advance_watermark: bool = True,
-) -> None:
+    is_replay: bool = False,
+) -> bool:
     """One item, caller owns the transaction.
 
     Identity and watermark come from the *issues list* payload. GET /pulls/{n}
@@ -1641,10 +1643,12 @@ def ingest_item(
     present a fallback-resolved section as bulk-complete. Since #25 the map
     is consumed, not ignored: a section marked True gates tombstones for
     children that vanish (write_revisions), and the exact map rides the
-    item_bundle sidecar for replay — it is still not stored in the database.
+    item_bundle sidecar for replay. The derived connection outcomes are also
+    recorded in fetch_log, without treating a replay as a fresh observation.
     With
     `advance_watermark=False` (sync --numbers) the watermark is left exactly
-    as found: a targeted refresh says nothing about listing coverage.
+    as found: a targeted refresh says nothing about listing coverage. Returns
+    whether an explicitly carried connection was incomplete or not applied.
     """
     merged = dict(list_raw)
     if pull_raw:
@@ -1682,6 +1686,23 @@ def ingest_item(
         if owner is not None and (owner[0], owner[1]) != (repo, number):
             change_tracking.track_item(conn, owner[0], owner[1])
         change_tracking.track_item(conn, repo, number)
+    # Remember whether non-authoritative observations may retain prior facts.
+    prior_links = {
+        name: conn.execute(
+            "SELECT 1 FROM edges WHERE repo = ? AND src_type = 'item'"
+            " AND src_id = ? AND rel = ? AND source = 'link' LIMIT 1",
+            (repo, str(number), relation),
+        ).fetchone() is not None
+        for name, relation in LINK_CONNECTIONS.items()
+    }
+    prior_timeline = conn.execute(
+        "SELECT 1 FROM item_events WHERE repo = ? AND number = ? LIMIT 1",
+        (repo, number),
+    ).fetchone() is not None
+    prior_commits = conn.execute(
+        "SELECT 1 FROM pr_commits WHERE repo = ? AND number = ? LIMIT 1",
+        (repo, number),
+    ).fetchone() is not None
     # Snapshot before replacement: replace_item_children deletes the stored
     # comment rows, and a probe-degraded re-ingest must not lose the
     # REST-native author_association values (issue #24).
@@ -1745,7 +1766,7 @@ def ingest_item(
         "), '') WHERE repo = ? AND number = ?",
         (repo, number, repo, number),
     )
-    rebuild_edges(
+    edges_applied = rebuild_edges(
         conn,
         repo,
         number,
@@ -1758,6 +1779,54 @@ def ingest_item(
         links=links,
         links_incomplete=links_incomplete,
     )
+    incomplete_links = normalize_incomplete_connections(links_incomplete)
+    if incomplete_links - set(LINK_CONNECTIONS):
+        incomplete_links = set(LINK_CONNECTIONS)
+    malformed_links = malformed_link_connections(repo, number, links)
+    observed = {}
+    partial = False
+    for name in LINK_CONNECTIONS:
+        present = isinstance(links, dict) and name in links
+        marked_incomplete = (
+            name in incomplete_links or name in malformed_links
+            or (f"links_{name}" in complete_map and complete_map[f"links_{name}"] is not True)
+        )
+        if is_replay:
+            state = "replay"
+        elif not present:
+            state = "unobserved"
+        elif marked_incomplete or not edges_applied:
+            state = "partial"
+        else:
+            state = "complete"
+        partial = partial or (present and (marked_incomplete or not edges_applied))
+        may_retain = (
+            not present or name in incomplete_links or name in malformed_links
+            or not edges_applied
+        )
+        observed[name] = {
+            "state": state,
+            "retained": may_retain and prior_links[name],
+        }
+    for name, value, prior in (
+        ("timeline", timeline, prior_timeline),
+        ("pr_commits", pr_commits, prior_commits),
+    ):
+        if name == "pr_commits" and kind != "pr":
+            continue
+        if is_replay:
+            state = "replay"
+        elif value is None:
+            state = "unobserved"
+        elif complete_map.get(name) is True:
+            state = "complete"
+        else:
+            state = "partial"
+        partial = partial or (value is not None and complete_map.get(name) is not True)
+        retained = (value is None or complete_map.get(name) is not True) and prior
+        observed[name] = {"state": state, "retained": retained}
     if advance_watermark:
         bump_watermark(conn, repo, list_raw.get("updated_at"))
     log_fetch(conn, repo, "item", str(number))
+    log_fetch(conn, repo, observations.RESOURCE, str(number), note=_dumps(observed))
+    return partial

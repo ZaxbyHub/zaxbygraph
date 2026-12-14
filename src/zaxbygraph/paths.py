@@ -4,7 +4,12 @@ import os
 import subprocess
 from pathlib import Path
 
-from zaxbygraph.repo import DEFAULT_HOST, RepoError, validate_slug
+from zaxbygraph.repo import (
+    DEFAULT_HOST,
+    GIT_DISCOVERY_TIMEOUT_S,
+    RepoError,
+    validate_slug,
+)
 
 
 def git_common_root(cwd: Path | None = None) -> Path | None:
@@ -21,6 +26,7 @@ def git_common_root(cwd: Path | None = None) -> Path | None:
             capture_output=True,
             encoding="utf-8",
             errors="replace",
+            timeout=GIT_DISCOVERY_TIMEOUT_S,
         )
         if proc.returncode != 0:
             return None

@@ -257,10 +257,26 @@ not change the reported version.
 
 Concurrent `sync` runs of one
 repo serialize through a lock file (`<db>.sync.lock`): a second sync joins
-with `{"ok": true, ..., "data": {"joined": true}}` and zero GitHub calls, `--wait` blocks for
-the lock, and a lock left by a dead same-host pid is recovered automatically.
+with `{"ok": true, ..., "data": {"joined": true}}` and zero GitHub calls. Use `sync --wait --wait-timeout SECONDS`
+to bound the lock wait. A deadline returns `sync_busy` with retry guidance.
+Omit the timeout to keep waiting. A lock left by a dead same-host PID is recovered automatically.
 
 **Do not commit `history.db`** — it is a rebuildable cache, not source.
+
+A targeted `sync --numbers 12,34` returns a `target_refresh` receipt with the
+requested and observed IDs, explicit HTTP 404/410 IDs, unresolved IDs, and
+observed items with partial evidence. It leaves the repository watermark unchanged.
+
+Status (CLI or MCP) reports `coverage.connections` separately from cache age
+and listing completion. It counts historical notes, distinct affected items,
+current complete, unresolved, unknown and retained items, and shows when each
+connection was last observed complete. Older stores and offline replay may report unknown.
+
+Run `zaxbygraph doctor --graphify-check --graphify-path PATH/graph.json`
+to inspect an explicit Graphify artifact. Doctor reports artifact and checkout
+revisions, Graphify and ZaxbyGraph versions, and the selected SQLite store and
+schema. Missing revision evidence is reported as unknown. The artifact and
+database stay untouched.
 
 ## Commands
 
@@ -278,7 +294,7 @@ Every command accepts:
 | `--max-comments K` | `item` only: cap the comment list to K entries (first, last, and maintainer comments preferred, survivors chronological) and report `comments_omitted`. Maintainer means the repo owner's login. |
 | `--no-bots` | `item`, `search`, `brief`: drop bot-authored rows in the query, before ranking, counting, or pagination, and report `bots_omitted`. `item` filters only the requested item's comments and reviews (the item itself is always returned); `search` also drops bot-authored items; `brief` also drops bot-authored linked PRs, and drops a bot-ranked analog AFTER ranking (a bot analog in the top slot leaves the packet analog-less rather than promoting the runner-up). The MCP twins take `exclude_bots`. |
 | `--offset N` | `search` only: walk the deduplicated strict-first stream from item N (issue #72 AC5). |
-| `--max-age D` | Reads: when the store is older than D seconds (or `Ns`/`Nm`/`Nh`/`Nd`), run one locked incremental sync first - waiting out a concurrent writer (the wait is unbounded, like `sync --wait`) and re-checking before writing - and report `freshness.refreshed: true` when the store was refreshed during this invocation, by this process or by the writer it waited for. A failed refresh answers the sync error, never a stale payload. The refresh keeps the store's own patch retention and fetches from the store's recorded fetch source (issue #48: `sync_state.fetch_source`, stamped whenever a run explicitly states a source — `--source rest` or the refresh honoring the stored value; a `sync` that did not state a source never rewrites it, so a store deliberately kept on `--source rest` never profile-drifts). Both refresh settings are re-read under the sync lock, so a concurrent writer's changes are honored, never reverted. Without the flag reads never write. Accepted on the standard reads, the derived tier, and `schema`; absent from `sql`, `where`, the export/doctor writers, and `mcp` by design, and inert under `--repo ''` (a sync needs a repo to scope to). |
+| `--max-age D` | Reads: when the store is older than D seconds (or `Ns`/`Nm`/`Nh`/`Nd`), run one locked incremental sync first - waiting for a concurrent writer and re-checking before writing (pass `--wait-timeout SECONDS` to bound the lock wait) - and report `freshness.refreshed: true` when the store was refreshed during this invocation, by this process or by the writer it waited for. A failed refresh answers the sync error, never a stale payload. The refresh keeps the store's own patch retention and fetches from the store's recorded fetch source (issue #48: `sync_state.fetch_source`, stamped whenever a run explicitly states a source — `--source rest` or the refresh honoring the stored value; a `sync` that did not state a source never rewrites it, so a store deliberately kept on `--source rest` never profile-drifts). Both refresh settings are re-read under the sync lock, so a concurrent writer's changes are honored, never reverted. Without the flag reads never write. Accepted on the standard reads, the derived tier, and `schema`; absent from `sql`, `where`, the export/doctor writers, and `mcp` by design, and inert under `--repo ''` (a sync needs a repo to scope to). |
 
 ### Derived reads — `similar`, `explain`, `coupling`, `eval`
 
@@ -719,6 +735,7 @@ zaxbygraph sync --repo OWNER/REPO [--force] [--numbers N,M] [--include-patches] 
 | --- | --- |
 | `--source` | `graphql` (default) or `rest`. Both stream the listing one page per call and commit each page as it arrives; `graphql` additionally fetches each page's comments, reviews, review comments, files and pull details in bulk GraphQL queries (one per up to 40 items, so a full 100-item page costs about three), with a per-item REST fallback for any connection that overflowed its page. The GraphQL query travels on stdin, and a cached capability probe (one introspection per host+gh version, persisted in the store's `meta` table) omits root fields the host's schema lacks — so drift on a field known at probe time cannot abort a sync. Caveats: drift on *nested* selections, or drift that appears *after* the probe was cached, can still produce a fatal validation error (a fatal error while running on a cached map clears the cache so the next sync re-probes); a probe that itself fails logs `probe failed:` to `fetch_log` and continues with the full field set. A runtime per-field error drops only that section for the affected items (rate-limit errors always surface to the retry ladder). Patches always come from REST (`pulls/{n}/files`), so `--include-patches` forces that fallback for files.  A run that states no source inherits the store's recorded profile (`sync_state.fetch_source`), so a deliberately-rest store never profile-drifts; stating `--source` re-stamps the profile. |
 | `--wait` | Wait for the sync lock instead of returning `joined: true` when another sync holds it. |
+| `--wait-timeout SECONDS` | Bound the lock wait when paired with `sync --wait` or `--max-age`. Use `0` for an immediate attempt that reports busy if another writer holds the lock. |
 | `--force` | Ignore the watermark and do a full pull. Needed when you suspect updates that did not bump `updated_at` (review-only changes), and required to backfill patches after a no-patch sync. |
 | `--numbers N,M` | Refresh exactly these items (GraphQL source: through the bulk children path; `--source rest` fetches each item's children per item over REST). Each token must be a canonical issue number: ASCII digits only (a sign, an underscore, or a non-ASCII digit is refused), at least `1` (issue numbers start at 1), and leading zeros are accepted and normalized (`007` means 7); an oversized digit run is refused the same way rather than raising. The watermark and freshness stamps are untouched, the deletion oracle never runs, and the run never completes a full sync: a store that has never had one stays marked pending, so a numbers-only corpus reads incomplete. A targeted run cannot clear an active ordinary-listing recovery floor, and one that ingests nothing leaves a previous `last_error` standing. A number that 404/410s marks that stored item `deleted` (recorded in the sidecar); a never-stored missing number only leaves a `fetch_log` note. Cannot be combined with `--force`. |
 | `--include-patches` | Store unified diffs in `pr_files.patch`. A fresh store starts without patches — they dominate the database size — but a store that has stored patches keeps storing them on later runs (the recorded flag is inherited, and there is no `--no-patches`; disclosed in the PR body). |

@@ -72,6 +72,15 @@ from zaxbygraph.store import recount
 
 _WAL_RESET_ADVISORY_URL = "https://sqlite.org/wal.html#the_wal_reset_bug"
 _WAL_RESET_FIXED_RELEASES = ("3.44.6", "3.50.7", "3.51.3")
+_GRAPHIFY_JSON_MAX_BYTES = 32 * 1024 * 1024
+_GRAPHIFY_REPORT_MAX_BYTES = 1024 * 1024
+_GRAPHIFY_COMMIT_RE = re.compile(
+    r"(?m)^[ \t]*-[ \t]*Built from commit: `([0-9a-fA-F]{7,12}|"
+    r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64})`[ \t]*$"
+)
+_GRAPHIFY_COMMIT_VALUE_RE = re.compile(
+    r"^(?:[0-9a-fA-F]{7,12}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"
+)
 
 
 def _sqlite_version_tuple(value: str) -> tuple[int, int, int] | None:
@@ -709,6 +718,164 @@ def _faithful_copy(path: Path, copy: Path) -> bool:
         except sqlite3.DatabaseError:
             continue
     return False
+
+
+def inspect_graphify(artifact: Path, cwd: Path, store_db: Path) -> dict:
+    """Inspect one explicitly selected Graphify artifact and store.
+
+    The graph and its sibling report are read with finite byte limits. The
+    selected store is copied with its WAL and journal through
+    ``_faithful_copy`` before its schema version is read, so this check never
+    opens or migrates the user's database or discovers a default Graphify
+    cache.
+    """
+    import json
+    import subprocess
+
+    from zaxbygraph import __version__
+    from zaxbygraph.repo import GIT_DISCOVERY_TIMEOUT_S
+
+    checkout = Path(cwd).resolve()
+    artifact_path = Path(artifact)
+    if not artifact_path.is_absolute():
+        artifact_path = checkout / artifact_path
+    artifact_path = artifact_path.resolve()
+    database_path = Path(store_db).resolve()
+    errors: list[str] = []
+    result: dict[str, object] = {
+        "path": str(artifact_path),
+        "artifact_commit": None,
+        "checkout_commit": None,
+        "stale": None,
+        "graphify_version": None,
+        "db": str(database_path),
+        "schema_version": None,
+        "tool_version": __version__,
+    }
+
+    try:
+        if not artifact_path.is_file():
+            raise ValueError("explicit Graphify artifact is not a file")
+        with artifact_path.open("rb") as source:
+            raw = source.read(_GRAPHIFY_JSON_MAX_BYTES + 1)
+        if len(raw) > _GRAPHIFY_JSON_MAX_BYTES:
+            raise ValueError(
+                f"explicit Graphify artifact exceeds the "
+                f"{_GRAPHIFY_JSON_MAX_BYTES}-byte limit"
+            )
+        payload = json.loads(raw.decode("utf-8"))
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("graph"), dict)
+        ):
+            raise ValueError(
+                "explicit Graphify artifact has no graph metadata object"
+            )
+        graph_meta = payload["graph"]
+        version = graph_meta.get("graphify_version")
+        if isinstance(version, str) and version and len(version) <= 128:
+            result["graphify_version"] = version
+
+        artifact_commit = graph_meta.get("git_commit")
+        if artifact_commit is not None:
+            if (
+                not isinstance(artifact_commit, str)
+                or not _GRAPHIFY_COMMIT_VALUE_RE.fullmatch(artifact_commit)
+            ):
+                raise ValueError(
+                    "Graphify git_commit metadata is not a supported hexadecimal SHA"
+                )
+            result["artifact_commit"] = artifact_commit.lower()
+        else:
+            report = artifact_path.parent / "GRAPH_REPORT.md"
+            try:
+                try:
+                    report_stat = report.stat()
+                except FileNotFoundError:
+                    report_stat = None
+                if report_stat is not None:
+                    if not stat.S_ISREG(report_stat.st_mode):
+                        raise ValueError(
+                            "sibling Graphify report is not a regular file"
+                        )
+                    with report.open("rb") as source:
+                        report_raw = source.read(_GRAPHIFY_REPORT_MAX_BYTES + 1)
+                    if len(report_raw) > _GRAPHIFY_REPORT_MAX_BYTES:
+                        raise ValueError(
+                            f"sibling Graphify report exceeds the "
+                            f"{_GRAPHIFY_REPORT_MAX_BYTES}-byte limit"
+                        )
+                    commits = [
+                        match[1] for line in report_raw.decode("utf-8").splitlines()
+                        if (match := _GRAPHIFY_COMMIT_RE.fullmatch(line))
+                    ]
+                    if len(commits) > 1:
+                        raise ValueError(
+                            "sibling Graphify report has multiple build commit lines"
+                        )
+                    if commits:
+                        result["artifact_commit"] = commits[0].lower()
+            except (OSError, UnicodeError) as exc:
+                raise ValueError(f"could not read sibling Graphify report: {exc}") from exc
+    except (
+        OSError,
+        UnicodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        ValueError,
+    ) as exc:
+        errors.append(str(exc))
+
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=str(checkout),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_DISCOVERY_TIMEOUT_S,
+            check=False,
+        )
+        if proc.returncode == 0:
+            commit = proc.stdout.strip()
+            if _GRAPHIFY_COMMIT_VALUE_RE.fullmatch(commit) and len(commit) in (40, 64):
+                result["checkout_commit"] = commit.lower()
+        if result["checkout_commit"] is None:
+            detail = proc.stderr.strip()[:240]
+            errors.append(
+                "could not determine checkout commit"
+                + (f": {detail}" if detail else f" (git exited {proc.returncode})")
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        errors.append(f"could not determine checkout commit: {exc}")
+
+    artifact_commit = result["artifact_commit"]
+    checkout_commit = result["checkout_commit"]
+    if isinstance(artifact_commit, str) and isinstance(checkout_commit, str):
+        if len(artifact_commit) in (7, 8, 9, 10, 11, 12):
+            result["stale"] = not checkout_commit.startswith(artifact_commit)
+        elif len(artifact_commit) == len(checkout_commit):
+            result["stale"] = artifact_commit != checkout_commit
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="zaxbygraph-graphify-db-") as td:
+            copy = Path(td) / (database_path.name or "history.db")
+            if not _faithful_copy(database_path, copy):
+                raise ValueError("selected database could not be copied faithfully")
+            conn = open_existing(copy)
+            try:
+                result["schema_version"] = int(
+                    conn.execute("PRAGMA user_version").fetchone()[0]
+                )
+            finally:
+                conn.close()
+    except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
+        errors.append(f"could not inspect selected database schema: {exc}")
+
+    if errors:
+        result["error"] = "; ".join(errors)
+    return result
 
 
 def inspect(path: Path, repo: str, *, live: bool = False) -> dict | None:

@@ -909,11 +909,26 @@ Audit trail of HTTP fetches.
 | --- | --- | --- |
 | `id` | INTEGER | Primary key. |
 | `repo` | TEXT | |
-| `resource` | TEXT | `item` (one row per ingested item, and per deletion verdict), `pr_files`, or `graphql_probe` (capability-probe omissions and failures). |
+| `resource` | TEXT | `item` (one row per ingested item, and per deletion verdict), `pr_files`, `graphql_probe` (capability-probe omissions and failures), or `connection-observation-v1` (item-scoped evidence coverage). |
 | `resource_id` | TEXT | |
 | `fetched_at` | TEXT | |
 | `http_status` | INTEGER | |
 | `note` | TEXT | |
+
+`connection-observation-v1` is a versioned `resource` recorded in the item
+transaction. Its resource ID is the item number, and its note records the
+outcome for each supported connection. Status uses the latest observation per
+repository and item, ordered by `fetch_log.id`. A prior complete observation
+can supply `last_complete_at` even when the current outcome is unresolved or
+unknown. Historical note counts include repeat rows, with a separate count of
+distinct affected items.
+
+Retained counts use the evidence surviving a degraded connection. For timeline
+and commits, the count describes `item_events` and `pr_commits`. Protected closure
+edges keep their existing retention rules. Legacy stores and offline replay
+can leave completeness unknown. Connection observations are independent of the
+listing watermark and the last successful sync time. Older readers can ignore
+the new resource.
 
 ## meta
 

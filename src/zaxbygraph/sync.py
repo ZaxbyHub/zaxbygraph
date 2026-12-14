@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
 import socket
 import sqlite3
@@ -1013,7 +1014,7 @@ def _numbered_payloads(
             payload = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
                 entry if isinstance(entry, dict) else None
             )
-            if isinstance(payload, dict):
+            if isinstance(payload, dict) and _number_of(payload) == n:
                 shells.append(payload)
         if shells:
             yield shells
@@ -1024,7 +1025,15 @@ def _numbered_payloads(
             )
             status = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else None
             if isinstance(payload, dict):
+                if _number_of(payload) != n:
+                    _record_malformed_row(
+                        conn, repo, f"exact-number response did not identify #{n}",
+                        None, None,
+                    )
+                    state["malformed_seen"] = True
                 continue
+            if status in (404, 410):
+                state["target_unavailable"].add(n)
             if status is None and entry is not None:
                 # Issue #88: a response for a REQUESTED number that is not a
                 # listing row (get_issues maps a non-dict 200 payload to
@@ -1168,8 +1177,8 @@ def _resolve_torn_row(source: GitHubSource, list_raw: dict, pull_ts: str) -> dic
         row = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
             entry if isinstance(entry, dict) else None
         )
-        if not isinstance(row, dict):
-            # A degraded answer is not a row: returning `current` here would
+        if not isinstance(row, dict) or _number_of(row) != number:
+            # A degraded or wrong-identity answer is not an observation: returning `current` here would
             # hand the caller a provably stale row to pair with the newer
             # pull payload — the exact mixture AC6 forbids. Skip instead.
             return None
@@ -1222,7 +1231,9 @@ def _retry_torn_pending(
         )
         status = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else None
         if isinstance(row, dict):
-            reason, _row_number = _malformed_listing(row)
+            reason, row_number = _malformed_listing(row)
+            if reason is None and row_number != n:
+                reason = f"torn retry response did not identify #{n}"
             if reason is not None:
                 # Issue #88: validate immediately before ingest on the torn
                 # retry path too. The pending row keeps the durable debt; the
@@ -1905,7 +1916,14 @@ def sync_repo(
         # gates the deletion oracle, the clean-finish stamps and the floor
         # clear; `run_state` carries the flag out of the targeted generator.
         malformed_seen = False
-        run_state: dict = {"malformed_seen": False}
+        target_numbers = set(map(int, numbers)) if numbers is not None else None
+        target_unavailable: set[int] = set()
+        target_observed: set[int] = set()
+        target_partial: set[int] = set()
+        run_state: dict = {
+            "malformed_seen": False,
+            "target_unavailable": target_unavailable,
+        }
         rate_window: tuple[int, str] | None = None
         # Sidecar setup is a failure path too (e.g. the target path is a
         # regular file). The finally guard tolerates a half-failed setup
@@ -1998,11 +2016,11 @@ def sync_repo(
                     rate_window = floor
                     attempts += 1
                     _rate_sleep(_BudgetWindow(*floor))
-                if numbers is not None:
+                if target_numbers is not None:
                     # Targeted refresh (issue #23): exactly the requested
                     # items, never the whole listing.
                     payloads = _numbered_payloads(
-                        conn, source, repo, {int(n) for n in numbers}, include_patches,
+                        conn, source, repo, target_numbers, include_patches,
                         jsonl_handle, state=run_state,
                     )
                 else:
@@ -2095,6 +2113,9 @@ def sync_repo(
                             continue
                         kind = item_kind(list_raw)
                         provided = provided_map.get(number)
+                        is_replay = isinstance(provided, dict) and isinstance(
+                            provided.get("children_complete"), dict
+                        )
                         if isinstance(provided, dict) and provided.get("gone"):
                             # A recorded deletion replaying from a sidecar
                             # (issue #23): the same first-sighting ingest-and-
@@ -2127,6 +2148,8 @@ def sync_repo(
                                     else "deleted"
                                 ),
                             )
+                            if target_numbers is not None:
+                                target_unavailable.add(number)
                             if number not in ingested_numbers:
                                 ingested_numbers.add(number)
                                 ingested += marked
@@ -2175,6 +2198,8 @@ def sync_repo(
                                     jsonl_handle=jsonl_handle,
                                     advance_watermark=numbers is None,
                                 )
+                                if target_numbers is not None:
+                                    target_unavailable.add(number)
                                 if number not in ingested_numbers:
                                     ingested_numbers.add(number)
                                     ingested += marked
@@ -2287,7 +2312,7 @@ def sync_repo(
 
                         conn.execute("BEGIN IMMEDIATE")
                         try:
-                            change_tracking.run_tracked(conn, lambda: ingest_item(
+                            partial_observation = change_tracking.run_tracked(conn, lambda: ingest_item(
                                 conn,
                                 repo,
                                 list_raw,
@@ -2303,6 +2328,7 @@ def sync_repo(
                                 links_incomplete=links_incomplete,
                                 pr_commits=pr_commits,
                                 advance_watermark=numbers is None,
+                                is_replay=is_replay,
                             ))
                             # The note covers the fetch-fallback sections
                             # only. The v10 connection gates (links_*/,
@@ -2325,9 +2351,10 @@ def sync_repo(
                                     note="children incomplete: " + ", ".join(incomplete),
                                     status=None,
                                 )
-                            for section, etype, emsg in (
+                            dropped = (
                                 getattr(source, "last_fetch_drops", None) or {}
-                            ).get(number, []):
+                            ).get(number, [])
+                            for section, etype, emsg in dropped:
                                 log_fetch(
                                     conn,
                                     repo,
@@ -2336,7 +2363,7 @@ def sync_repo(
                                     note=f"dropped {section}: {etype} {emsg}",
                                     status=None,
                                 )
-                            if flags.get("timeline_incomplete"):
+                            if not is_replay and flags.get("timeline_incomplete"):
                                 log_fetch(
                                     conn,
                                     repo,
@@ -2357,7 +2384,7 @@ def sync_repo(
                                         " (union-only)",
                                     ),
                                 )
-                                if flags.get(f)
+                                if not is_replay and flags.get(f)
                             ):
                                 log_fetch(
                                     conn,
@@ -2368,7 +2395,8 @@ def sync_repo(
                                     status=None,
                                 )
                             for flag_name in sorted(
-                                f for f in flags if f.startswith("links_overflow_")
+                                f for f in flags
+                                if not is_replay and f.startswith("links_overflow_")
                             ):
                                 log_fetch(
                                     conn,
@@ -2409,6 +2437,17 @@ def sync_repo(
                         except BaseException:
                             conn.rollback()
                             raise
+                        if target_numbers is not None:
+                            target_observed.add(number)
+                            target_unavailable.discard(number)
+                            if (
+                                partial_observation or flags or dropped
+                                or any(section != "timeline" for section in incomplete)
+                                or len(files) >= 3000
+                            ):
+                                target_partial.add(number)
+                            else:
+                                target_partial.discard(number)
                         if number not in ingested_numbers:
                             ingested_numbers.add(number)
                             ingested += 1
@@ -2638,7 +2677,7 @@ def sync_repo(
     state = conn.execute(
         "SELECT * FROM sync_state WHERE repo = ?", (repo,)
     ).fetchone()
-    return {
+    result = {
         "repo": repo,
         "ingested": ingested,
         "last_number": last_number,
@@ -2658,6 +2697,17 @@ def sync_repo(
         ),
         "graphql_probe_failed": bool(probe_failed),
     }
+    if target_numbers is not None:
+        observed = (target_numbers & target_observed) - target_unavailable
+        unavailable = target_numbers & target_unavailable
+        result["target_refresh"] = {
+            "requested": sorted(target_numbers),
+            "observed": sorted(observed),
+            "unavailable": sorted(unavailable),
+            "unresolved": sorted(target_numbers - observed - unavailable),
+            "partial": sorted(target_partial & observed),
+        }
+    return result
 
 
 # --- whole-run sync lock (issue #2 AC5) -------------------------------------
@@ -2820,14 +2870,31 @@ _FAULT_REPROBE_PAUSE = 0.02  # bounded re-probe pause (PRR-008)
 
 
 def acquire_sync_lock(
-    db_path: Path, *, wait: bool = False, poll_s: float = 0.2
+    db_path: Path, *, wait: bool = False, poll_s: float = 0.2,
+    timeout_s: float | None = None,
 ) -> SyncLock | None:
-    """Acquire the whole-run lock for db_path. None = held (join).
+    """Acquire the whole-run lock. None means held or wait deadline reached.
 
-    Same-host holders with a dead pid are taken over atomically under the
-    range lock; foreign-host holders are never stolen. wait=True polls until
-    the lock frees instead of returning None.
+    A bounded wait uses a monotonic deadline. Omitting the timeout preserves
+    the indefinite wait for callers who explicitly choose wait=True. The
+    first non-blocking probe runs even when the explicit timeout is zero.
+    Same-host dead holders are recovered atomically; foreign ones are never stolen.
     """
+    if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s < 0):
+        raise ValueError("sync lock timeout must be finite and nonnegative")
+    deadline = time.monotonic() + timeout_s if wait and timeout_s is not None else None
+
+    def remaining_delay(delay: float) -> float:
+        if deadline is None:
+            return delay
+        return max(0.0, min(delay, deadline - time.monotonic()))
+
+    def wait_for_retry() -> bool:
+        if not wait or (deadline is not None and time.monotonic() >= deadline):
+            return False
+        time.sleep(remaining_delay(poll_s))
+        return deadline is None or time.monotonic() < deadline
+
     path = lock_path_for(db_path)
     while True:
         fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
@@ -2844,7 +2911,7 @@ def acquire_sync_lock(
             # a persistent fault keeps failing with nothing to observe -
             # report it (a silent joined:true here was the original
             # PRR-008 silent false-success).
-            time.sleep(_FAULT_REPROBE_PAUSE)
+            time.sleep(remaining_delay(_FAULT_REPROBE_PAUSE))
             fd2 = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
             try:
                 _lock_range(fd2)
@@ -2853,9 +2920,8 @@ def acquire_sync_lock(
                 holder = _observe_lock_file(path)
                 if holder is None:
                     raise lock_fault
-                if not wait:
+                if not wait_for_retry():
                     return None
-                time.sleep(poll_s)
                 continue
             # The re-probe ACQUIRED the range lock: the earlier failure was
             # transient (and any prior holder died within the window, where
@@ -2881,6 +2947,5 @@ def acquire_sync_lock(
             )
             return SyncLock(path, fd)
         SyncLock(path, fd).abandon()
-        if not wait:
+        if not wait_for_retry():
             return None
-        time.sleep(poll_s)
