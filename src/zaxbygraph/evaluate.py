@@ -1393,10 +1393,14 @@ def _paired_route_replay(conn: sqlite3.Connection, repo: str, weights: dict, cas
 def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: dict, cases: list[dict], corpus_sha256: str | None) -> dict:
     """Run both instrumented passes while holding the shared scoring lock."""
     operation_counts: dict[str, int] = {}
+    operation_timings: dict[str, dict[str, float]] = {}
+    measured_selection_timings: dict[str, float] = {}
     route_timings: dict[str, float] = {}
+    triage_total_timings: dict[str, float] = {}
     capture_timings: dict[str, float] = {}
     reverse_timings: dict[str, float] = {}
     enrichment_timings: dict[str, float] = {}
+    instrumentation_overhead: dict[str, float] = {}
     row_counts = {"reference": 0, "optimized": 0}
     identity_diff = []
     route_results: dict[str, dict[int, list[dict]]] = {"reference": {}, "optimized": {}}
@@ -1409,6 +1413,8 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
         capture_elapsed = 0.0
         row_elapsed = 0.0
         selection_elapsed = 0.0
+        triage_total_elapsed = 0.0
+        selection_active = False
         counts = {"pair_components": 0, "_rank_candidates": 0, "_anchor_list": 0, "path_parts": 0}
         original = {
             name: getattr(derive, name)
@@ -1417,16 +1423,34 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
         current_pr: int | None = None
         def wrap(name, function):
             def counted(*args, **kwargs):
-                counts[name] += 1
-                value = function(*args, **kwargs)
+                nonlocal selection_elapsed
+                started = time.perf_counter()
+                try:
+                    value = function(*args, **kwargs)
+                finally:
+                    elapsed = time.perf_counter() - started
+                    operation_timings.setdefault(route, {}).setdefault(name, 0.0)
+                    operation_timings[route][name] += elapsed
+                    if name == "_rank_candidates" and selection_active:
+                        selection_elapsed += elapsed
+                    counts[name] += 1
                 if name == "_rank_candidates" and current_pr is not None and isinstance(value, list):
                     candidate_results[route].setdefault(current_pr, []).append(value)
                 return value
             return counted
         def wrap_reference(name, function):
             def counted(*args, **kwargs):
-                counts[name] += 1
-                value = function(*args, **kwargs)
+                nonlocal selection_elapsed
+                started = time.perf_counter()
+                try:
+                    value = function(*args, **kwargs)
+                finally:
+                    elapsed = time.perf_counter() - started
+                    operation_timings.setdefault(route, {}).setdefault(name, 0.0)
+                    operation_timings[route][name] += elapsed
+                    if name == "_rank_candidates" and selection_active:
+                        selection_elapsed += elapsed
+                    counts[name] += 1
                 if name == "_rank_candidates" and current_pr is not None and isinstance(value, list):
                     candidate_results[route].setdefault(current_pr, []).append(value)
                 return value
@@ -1452,8 +1476,15 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
                     candidate_results[route].setdefault(current_pr, [])
                     route_results[route].setdefault(current_pr, [])
                     selection_started = time.perf_counter()
-                    out = derive.triage(prepared, repo, limit=1000, include_gated=True, weights=weights, route=route)
-                    selection_elapsed += time.perf_counter() - selection_started
+                    selection_active = True
+                    try:
+                        out = derive.triage(prepared, repo, limit=1000, include_gated=True, weights=weights, route=route)
+                    finally:
+                        selection_active = False
+                    triage_total_elapsed += time.perf_counter() - selection_started
+                    selection_elapsed = max(
+                        selection_elapsed, operation_timings.get(route, {}).get("_rank_candidates", 0.0)
+                    )
                     enrichment_started = time.perf_counter()
                     rows = list(out.get("rows", []))
                     row_counts[route] += len(rows)
@@ -1482,9 +1513,11 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
         finally:
             for name, function in original.items():
                 setattr(derive, name, function)
+        measured_selection_timings[route] = selection_elapsed
         route_timings[route] = selection_elapsed
+        triage_total_timings[route] = triage_total_elapsed
         capture_timings[route] = capture_elapsed
-        enrichment_timings[route] = row_elapsed
+        enrichment_timings[route] = max(0.0, triage_total_elapsed - selection_elapsed)
         for operation, count in counts.items():
             operation_counts[f"{route}.{operation}"] = count
         if route == "optimized" and operation_counts["optimized._rank_candidates"] == 0:
@@ -1507,6 +1540,7 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
     reverse_results: dict[str, dict[int, list[dict]]] = {"reference": {}, "optimized": {}}
     for route in ("optimized", "reference"):
         reverse_elapsed = 0.0
+        triage_total_uninstrumented = 0.0
         reverse_results[route] = {}
         for case in cases:
             stamp = case.get("created_at")
@@ -1519,11 +1553,16 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
                     prepared, repo, limit=1000, include_gated=True,
                     weights=weights, route=route,
                 )
-                reverse_elapsed += time.perf_counter() - reverse_started
+                reverse_case_elapsed = time.perf_counter() - reverse_started
+                reverse_elapsed += reverse_case_elapsed
+                triage_total_uninstrumented += reverse_case_elapsed
                 reverse_results[route][int(case["pr"])] = replayed.get("rows", [])
             finally:
                 drop_snapshot(prepared)
         reverse_timings[route] = reverse_elapsed
+        instrumentation_overhead[route] = max(
+            0.0, triage_total_timings[route] - triage_total_uninstrumented
+        )
     reverse_equivalent = all(
         route_results[route].get(pr) == reverse_results[route].get(pr)
         for route in route_order
@@ -1536,21 +1575,33 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
             "reference_cases": len(route_results["reference"]),
             "optimized_cases": len(route_results["optimized"]),
             "reverse_cases": {route: len(reverse_results[route]) for route in reverse_results},
-            "seconds": route_timings,
+            "operation_timings": operation_timings,
+            "seconds": measured_selection_timings,
+            "selection_seconds": measured_selection_timings,
+            "triage_total_seconds": triage_total_timings,
             "capture_seconds": capture_timings,
             "reverse_seconds": reverse_timings,
+            "instrumented": True,
+            "reverse_instrumented": False,
+            "instrumentation_overhead_estimate": instrumentation_overhead,
+            "instrumentation_overhead_disclosure": (
+                "difference between instrumented forward and uninstrumented"
+                " reverse triage loops; estimate, not isolated measurement"
+            ),
             "definitions": {
-                "selection": "per-case derive.triage ranking replay (instrumented)",
+                "selection": "cumulative time inside the _rank_candidates wrapper",
                 "capture": "all-items candidate-capture loop",
                 "reverse": "same triage-replay workload in optimized-first order",
-                "enrichment": "row extraction/aggregation after ranking",
+                "enrichment": "derived triage total minus measured selection",
             },
         },
         "enrichment_cost": {
             "reference_rows": row_counts["reference"],
             "optimized_rows": row_counts["optimized"],
             "units": "rows",
-            "timed": True,
+            "timed": False,
+            "derived": True,
+            "method": "triage total minus measured selection (includes gates, stage-2 analog, vocab, serialization)",
             "seconds": enrichment_timings,
         },
         "diagnostic_route_order": ["optimized", "reference"],

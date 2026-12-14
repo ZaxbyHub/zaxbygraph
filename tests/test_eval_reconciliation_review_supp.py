@@ -362,6 +362,80 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         self.assertFalse(errors, f"triage worker raised: {errors!r}")
         self.assertIs(evaluate._PAIRED_REPLAY_LOCK, lock)
 
+    def test_brief_entries_acquire_scoring_lock(self) -> None:
+        lock = derive._SCORING_LOCK
+        started = threading.Event()
+        completed = threading.Event()
+        errors: list[BaseException] = []
+
+        def quick_brief(*_args, **_kwargs):
+            return {"brief": True}
+
+        def run_brief() -> None:
+            conn = connect(self.sample_db)
+            started.set()
+            try:
+                derive.brief(conn, REPO, 11, budget_tokens=4000)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                conn.close()
+                completed.set()
+
+        with patch.object(derive, "_brief", side_effect=quick_brief):
+            lock.acquire()
+            worker = threading.Thread(target=run_brief, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(timeout=5), "brief worker did not start")
+                self.assertFalse(
+                    completed.wait(timeout=0.25),
+                    "brief entered while the scoring lock was held",
+                )
+            finally:
+                lock.release()
+            worker.join(timeout=30)
+        self.assertFalse(worker.is_alive(), "brief worker exceeded 30 seconds")
+        self.assertTrue(completed.is_set())
+        self.assertFalse(errors, f"brief worker raised: {errors!r}")
+
+    def test_brief_many_entries_acquire_scoring_lock(self) -> None:
+        lock = derive._SCORING_LOCK
+        started = threading.Event()
+        completed = threading.Event()
+        errors: list[BaseException] = []
+
+        def quick_brief(*_args, **_kwargs):
+            return {"brief": True}
+
+        def run_brief_many() -> None:
+            conn = connect(self.sample_db)
+            started.set()
+            try:
+                derive.brief_many(conn, REPO, [11], budget_tokens=4000)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                conn.close()
+                completed.set()
+
+        with patch.object(derive, "_brief", side_effect=quick_brief):
+            lock.acquire()
+            worker = threading.Thread(target=run_brief_many, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(timeout=5), "brief_many worker did not start")
+                self.assertFalse(
+                    completed.wait(timeout=0.25),
+                    "brief_many entered while the scoring lock was held",
+                )
+            finally:
+                lock.release()
+            worker.join(timeout=30)
+        self.assertFalse(worker.is_alive(), "brief_many worker exceeded 30 seconds")
+        self.assertTrue(completed.is_set())
+        self.assertFalse(errors, f"brief_many worker raised: {errors!r}")
+
     def test_visibility_reports_measured_and_post_control_denominators(self) -> None:
         path = Path(self._td.name) / "measured-denominator.db"
         conn = connect(path)
@@ -477,35 +551,91 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_item_file_mass_weight_key_staleness(self) -> None:
+        path = Path(self._td.name) / "file-mass-weights.db"
+        conn = connect(path)
+        init_schema(conn)
+        _insert_item(conn, 10, kind="pr", merged_at="2027-01-02T00:00:00Z")
+        _insert_item(conn, 11, kind="pr", merged_at="2027-01-03T00:00:00Z")
+        _insert_item(conn, 20, created_at=STAMP, state="open")
+        conn.executemany(
+            "INSERT INTO pr_files (repo, number, path, status)"
+            " VALUES (?, ?, ?, 'modified')",
+            [(REPO, 10, "src/hub.py"), (REPO, 11, "src/other.py")],
+        )
+        conn.execute(
+            "INSERT INTO item_path_refs (repo, number, origin, path)"
+            " VALUES (?, 20, 'body', 'src/hub.py')",
+            (REPO,),
+        )
+        conn.commit()
+        try:
+            ctx = derive.build_context(conn, REPO, derive._Capabilities(conn))
+            item = ctx["items"][20]
+            w1 = {"hub_share": 0.4, "hub_floor": 0.25}
+            w2 = {"hub_share": 0.6, "hub_floor": 0.25}
+            self.assertEqual(ctx["hub_share_of_population"]["src/hub.py"], 0.5)
+
+            warm_w1 = derive._item_file_mass(item, ctx, w1)
+            same_context_w2 = derive._item_file_mass(item, ctx, w2)
+            fresh_ctx = derive.build_context(conn, REPO, derive._Capabilities(conn))
+            fresh_w2 = derive._item_file_mass(fresh_ctx["items"][20], fresh_ctx, w2)
+            self.assertNotEqual(warm_w1, fresh_w2, "weight change must change expected mass")
+            self.assertEqual(same_context_w2, fresh_w2)
+            self.assertNotEqual(same_context_w2, warm_w1)
+        finally:
+            conn.close()
+
     def test_pair_replay_discloses_reverse_timing_and_cost_units(self) -> None:
         conn = self._open_sample()
         try:
             payload = evaluate.run_eval(conn, REPO, "triage", pair_replay=True)
             block = payload["pair_replay"]
-            seconds = block["selection_cost"]["seconds"]
+            selection = block["selection_cost"]
             for route in ("reference", "optimized"):
-                self.assertIn(route, seconds)
-                self.assertGreater(seconds[route], 0)
-                self.assertTrue(math.isfinite(seconds[route]))
-            self.assertTrue(block["enrichment_cost"]["timed"])
-            self.assertEqual(block["enrichment_cost"]["units"], "rows")
-            self.assertIsInstance(block["enrichment_cost"]["seconds"], dict)
+                self.assertIn(route, selection["seconds"])
+                self.assertGreater(selection["seconds"][route], 0)
+                self.assertTrue(math.isfinite(selection["seconds"][route]))
+                self.assertGreater(selection["selection_seconds"][route], 0)
+                self.assertTrue(math.isfinite(selection["selection_seconds"][route]))
+                self.assertGreater(selection["triage_total_seconds"][route], 0)
+                self.assertTrue(math.isfinite(selection["triage_total_seconds"][route]))
+                self.assertGreater(selection["reverse_seconds"][route], 0)
+                self.assertTrue(math.isfinite(selection["reverse_seconds"][route]))
+                self.assertGreaterEqual(selection["instrumentation_overhead_estimate"][route], 0)
+                self.assertTrue(math.isfinite(selection["instrumentation_overhead_estimate"][route]))
+            self.assertTrue(selection["instrumented"])
+            self.assertFalse(selection["reverse_instrumented"])
+            self.assertEqual(block["enrichment_cost"]["timed"], False)
+            self.assertEqual(
+                set(selection["triage_total_seconds"]), {"reference", "optimized"}
+            )
+            self.assertEqual(
+                set(selection["instrumentation_overhead_estimate"]),
+                {"reference", "optimized"},
+            )
+            self.assertEqual(
+                selection["instrumentation_overhead_disclosure"],
+                "difference between instrumented forward and uninstrumented reverse triage loops; estimate, not isolated measurement",
+            )
+            self.assertEqual(block["enrichment_cost"]["derived"], True)
+            self.assertEqual(
+                block["enrichment_cost"]["method"],
+                "triage total minus measured selection (includes gates, stage-2 analog, vocab, serialization)",
+            )
+            self.assertEqual(
+                set(block["enrichment_cost"]["seconds"]), {"reference", "optimized"}
+            )
             self.assertTrue(
                 all(math.isfinite(value) for value in block["enrichment_cost"]["seconds"].values())
             )
-            self.assertIn("capture_seconds", block["selection_cost"])
-            self.assertIn("reverse_seconds", block["selection_cost"])
             self.assertEqual(
-                set(block["selection_cost"]["definitions"]),
+                set(selection["definitions"]),
                 {"selection", "capture", "reverse", "enrichment"},
             )
-            for route in ("reference", "optimized"):
-                self.assertGreater(block["selection_cost"]["reverse_seconds"][route], 0)
-                self.assertTrue(math.isfinite(block["selection_cost"]["reverse_seconds"][route]))
-                self.assertTrue(math.isfinite(block["selection_cost"]["capture_seconds"][route]))
             self.assertEqual(
-                block["selection_cost"]["definitions"]["selection"],
-                "per-case derive.triage ranking replay (instrumented)",
+                selection["definitions"]["selection"],
+                "cumulative time inside the _rank_candidates wrapper",
             )
             replayed_cases = len(evaluate._fix_pr_cases(conn, REPO, 1))
             self.assertEqual(

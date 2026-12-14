@@ -5388,6 +5388,7 @@ def _brief(
     return _budget_full_brief(packet, budget_tokens)
 
 
+@_serialized_scoring
 def brief(
     conn: sqlite3.Connection,
     repo: str,
@@ -5413,6 +5414,7 @@ brief.__doc__ = _brief.__doc__
 BRIEF_BATCH_MAX = 10
 
 
+@_serialized_scoring
 def brief_many(
     conn: sqlite3.Connection,
     repo: str,
