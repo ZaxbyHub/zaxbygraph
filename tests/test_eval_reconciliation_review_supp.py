@@ -363,6 +363,55 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             self.assertEqual(output["equivalence"], outputs[0]["equivalence"])
             self.assertEqual(output["operation_counts"], outputs[0]["operation_counts"])
 
+    def test_default_pool_cap_disclosure_is_unbound(self) -> None:
+        conn = self._open_sample()
+        try:
+            payload = evaluate.run_eval(conn, REPO, "triage")
+            ceilings = payload["disclosures"]["candidate_ceilings"]
+            self.assertEqual(ceilings["limit"], 1000)
+            self.assertEqual(ceilings["limit"], evaluate._POOL_CAP)
+            self.assertFalse(ceilings["bound"])
+            self.assertEqual(ceilings["cases"], [])
+        finally:
+            conn.close()
+
+    def test_reduced_pool_cap_binds_and_discloses_the_same_limit(self) -> None:
+        conn = self._open_sample()
+        try:
+            with patch.object(evaluate, "_POOL_CAP", 2, create=True):
+                payload = evaluate.run_eval(conn, REPO, "triage")
+            ceilings = payload["disclosures"]["candidate_ceilings"]
+            self.assertTrue(ceilings["bound"])
+            self.assertTrue(ceilings["cases"])
+            self.assertTrue(
+                any(
+                    entry["closed_issues"][0] not in entry["pool"]
+                    and len(entry["pool"]) == 2
+                    for entry in payload["per_fix_pr"]
+                ),
+                "fixture must have a truth target beyond the two-candidate cap",
+            )
+            self.assertTrue(
+                all(len(entry["pool"]) <= 2 for entry in payload["per_fix_pr"])
+            )
+            self.assertTrue(
+                any(entry["pr"] in ceilings["cases"] for entry in payload["per_fix_pr"])
+            )
+            self.assertEqual(ceilings["limit"], 2)
+            self.assertEqual(payload["pool_cap"]["limit"], 2)
+            self.assertEqual(payload["pool_cap"]["limit"], ceilings["limit"])
+        finally:
+            conn.close()
+
+    def test_pool_cap_block_is_absent_when_default_does_not_bind(self) -> None:
+        conn = self._open_sample()
+        try:
+            payload = evaluate.run_eval(conn, REPO, "triage")
+            self.assertFalse(payload["disclosures"]["candidate_ceilings"]["bound"])
+            self.assertNotIn("pool_cap", payload)
+        finally:
+            conn.close()
+
     def test_full_triage_partitions_every_truth_instance_once(self) -> None:
         conn = self._open_sample()
         try:

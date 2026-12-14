@@ -62,6 +62,7 @@ EVAL_MODES = ("similar", "localize", "bundle", "triage")
 #: Baseline RNG seed (issue #68 AC3): the random baselines are part of the
 #: measured contract, so they must be reproducible run over run.
 _BASELINE_SEED = 0
+_POOL_CAP = 1000
 _PAIRED_REPLAY_LOCK = threading.Lock()
 
 
@@ -1333,7 +1334,7 @@ def replay_reconciliation(
     cap_cases = list(cap.get("cases", ()))
     if mode == "triage" and not cap_cases:
         cap_cases = [entry["pr"] for entry in result.get("per_fix_pr", ()) if entry.get("cap_bound")]
-    ceilings = {"limit": 1000, "bound": bool(cap_cases), "cases": cap_cases}
+    ceilings = {"limit": _POOL_CAP, "bound": bool(cap_cases), "cases": cap_cases}
     disclosed_baselines = {"lowest_number_first": baseline_disclosure}
     mode_keys = {"similar": "random_recall_at_5", "localize": "most_touched", "bundle": "random_same_size", "triage": "lowest_number_first"}
     for name, key in mode_keys.items():
@@ -2269,7 +2270,7 @@ def _eval_triage(
     # truncated pool. Per case the cap rides entry["disclosures"]
     # ("eval_triage_pool_cap"); the payload's top-level pool_cap block fires
     # whenever the cap bound at least one run.
-    pool_cap = 1000
+    pool_cap = _POOL_CAP
     cap_hit_cases: list[int] = []
     for case in cases:
         stamp = case["created_at"]
