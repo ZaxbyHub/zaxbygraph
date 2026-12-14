@@ -363,10 +363,38 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         self.assertIs(evaluate._PAIRED_REPLAY_LOCK, lock)
 
     def test_visibility_reports_measured_and_post_control_denominators(self) -> None:
-        conn = connect(self.controls_db)
+        path = Path(self._td.name) / "measured-denominator.db"
+        conn = connect(path)
+        init_schema(conn)
+        _build_triage_store(conn, invalid_bundle_case=True)
+        conn.execute(
+            "UPDATE items SET created_at = NULL WHERE repo = ? AND number = 24",
+            (REPO,),
+        )
+        conn.execute(
+            "UPDATE items SET created_at = '2027-02-01T00:00:00Z'"
+            " WHERE repo = ? AND number = 11",
+            (REPO,),
+        )
+        conn.commit()
         try:
             payload = evaluate.run_eval(conn, REPO, "triage")
             visibility = payload["visibility"]
+            self.assertGreater(
+                visibility["store_truth_counts"]["triage"],
+                payload["metrics"]["eligible_targets"],
+            )
+            self.assertNotEqual(
+                visibility["per_mode_denominators"]["triage"],
+                visibility["store_truth_counts"]["triage"],
+                "fixture must distinguish measured and post-control triage counts",
+            )
+            self.assertEqual(
+                visibility["denominator_status"]["triage"]["kind"], "measured"
+            )
+            self.assertTrue(
+                visibility["denominator_status"]["triage"]["for_executed_mode"]
+            )
             self.assertEqual(
                 visibility["per_mode_denominators"]["triage"],
                 payload["metrics"]["eligible_targets"],
@@ -376,6 +404,13 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             self.assertEqual(
                 payload["disclosures"]["empty_denominators"]["bundle"],
                 visibility["store_truth_counts"]["bundle"],
+            )
+            self.assertEqual(
+                visibility["denominator_status"]["bundle"]["kind"],
+                "post_control_estimate",
+            )
+            self.assertFalse(
+                visibility["denominator_status"]["bundle"]["for_executed_mode"]
             )
             self.assertEqual(set(visibility["per_mode_denominators"]), set(evaluate.EVAL_MODES))
             self.assertTrue(
@@ -465,6 +500,7 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
                 {"selection", "capture", "reverse", "enrichment"},
             )
             for route in ("reference", "optimized"):
+                self.assertGreater(block["selection_cost"]["reverse_seconds"][route], 0)
                 self.assertTrue(math.isfinite(block["selection_cost"]["reverse_seconds"][route]))
                 self.assertTrue(math.isfinite(block["selection_cost"]["capture_seconds"][route]))
             self.assertEqual(
