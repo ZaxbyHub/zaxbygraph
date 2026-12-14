@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 import sqlite3
 
 from zaxbygraph.db import _column_exists
@@ -17,6 +19,27 @@ _MAX_BOUNDARIES = 2400
 
 # (terminal path, branch, boundary ending this generation)
 Identity = tuple[str, str, str]
+
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection):
+    """Pin a multi-statement read without taking ownership of a caller's transaction."""
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if owned:
+            conn.rollback()
+
+
+def snapshot_read(fn):
+    @wraps(fn)
+    def wrapped(conn, *args, **kwargs):
+        with read_snapshot(conn):
+            return fn(conn, *args, **kwargs)
+    return wrapped
 
 
 @dataclass(frozen=True)
@@ -112,6 +135,45 @@ class Renames:
                         self.identity(event.other, branch, event.time, before=True)
                     )
 
+        # An ordinary touch at a boundary's second cannot be ordered against
+        # that boundary, even though it is not itself a boundary event.
+        boundaries = {
+            (path, branch, event.time): event.number
+            for (branch, path), events in self._events.items()
+            for event in events
+        }
+        keys = [(*key, number) for key, number in boundaries.items()]
+        remaining = _MAX_BOUNDARIES
+        for start in range(0, len(keys), 100):
+            batch = keys[start:start + 100]
+            values = ",".join(["(?,?,?,?)"] * len(batch))
+            # Drive from accepted boundaries and the indexed path lookup.
+            # Batches stay under SQLite's original 999-variable ceiling.
+            ties = conn.execute(
+                f"WITH b(path, branch, stamp, number) AS (VALUES {values})"
+                " SELECT b.path, b.branch, b.stamp, i.number"
+                " FROM b CROSS JOIN pr_files f ON f.path=b.path AND f.repo=?"
+                " CROSS JOIN items i ON i.repo=f.repo AND i.number=f.number"
+                " WHERE i.kind='pr' AND i.base_ref=b.branch AND i.merged_at=b.stamp"
+                " AND i.number<>b.number LIMIT ?",
+                (*[value for key in batch for value in key], repo, remaining + 1),
+            ).fetchall()
+            remaining -= len(ties)
+            if remaining < 0:
+                self.limited = True
+                self.paths.clear()
+                self._events.clear()
+                return
+            for path, branch, stamp, number in ties:
+                equal, _ = self._at(branch, path, stamp)
+                self._ambiguous.add(self.identity(path, branch, stamp, number))
+                self._ambiguous.add(self.identity(path, branch, stamp, before=True))
+                for event in equal:
+                    self._ambiguous.add(self.identity(path, branch, stamp, event.number))
+                    if event.other:
+                        self._ambiguous.add(self.identity(event.other, branch, stamp, event.number))
+                        self._ambiguous.add(self.identity(event.other, branch, stamp, before=True))
+
     def _record(self, branch: str, path: str, event: Boundary) -> None:
         self._events.setdefault((branch, path), []).append(event)
 
@@ -174,7 +236,15 @@ class Renames:
             " WHERE rank=1",
             (repo, path),
         ):
-            targets[branch] = self.identity(path, branch, stamp, number)
+            equal, _ = self._at(branch, path, stamp)
+            # Prefer the witnessed generation to an unrelated tied touch;
+            # the latter remains isolated and ambiguity is reported above.
+            if len(equal) == 1 and equal[0].kind == "leave":
+                targets[branch] = self.identity(path, branch, stamp, before=True)
+            elif len(equal) == 1 and equal[0].kind == "enter":
+                targets[branch] = self.identity(path, branch, stamp, equal[0].number)
+            else:
+                targets[branch] = self.identity(path, branch, stamp, number)
 
         # A previous spelling may appear only in a rename witness. And if it
         # moved again after its last literal row, use the witnessed generation.

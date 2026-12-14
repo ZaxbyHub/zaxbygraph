@@ -30,6 +30,8 @@ class RenameUpgradeReplayTests(unittest.TestCase):
                             f'DROP INDEX "{name.replace(chr(34), chr(34) * 2)}"'
                         )
                 conn.execute("ALTER TABLE pr_files DROP COLUMN previous_path")
+            if "previous_path_retained" in columns:
+                conn.execute("ALTER TABLE pr_files DROP COLUMN previous_path_retained")
             if version == 13:
                 conn.execute("DROP TABLE inventory_epoch")
             else:

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from zaxbygraph import __version__, observations
 from zaxbygraph.db import CURRENT_USER_VERSION, _V7_USER_VERSION, _V8_USER_VERSION
 from zaxbygraph.repo import validate_slug
-from zaxbygraph.renames import Identity, Renames, has_previous_path
+from zaxbygraph.renames import Identity, Renames, has_previous_path, snapshot_read
 
 _FIRST_KW = re.compile(r"\s*([A-Za-z]+)", re.I)
 
@@ -1637,6 +1637,7 @@ def related(
     }
 
 
+@snapshot_read
 def churn(
     conn: sqlite3.Connection,
     limit: int = 30,
@@ -1688,7 +1689,10 @@ def churn(
             rows.append(row)
     elif renames.limited:
         for row in rows:
-            row["rename_lineage"] = {"limited": True}
+            row["rename_lineage"] = renames.evidence(row["path"], set())
+    for row in rows:
+        if row["path"] in renames.unresolved and "rename_lineage" not in row:
+            row["rename_lineage"] = renames.evidence(row["path"], set())
     return rows
 
 
@@ -2863,6 +2867,7 @@ def resolve_file_history_path(
     return normalized
 
 
+@snapshot_read
 def file_history(
     conn: sqlite3.Connection, path: str, limit: int = 30, repo: str | None = None
 ) -> dict:

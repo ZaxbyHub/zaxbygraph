@@ -31,6 +31,8 @@ class RenameSchemaV14Tests(unittest.TestCase):
                             f'DROP INDEX "{name.replace(chr(34), chr(34) * 2)}"'
                         )
                 conn.execute("ALTER TABLE pr_files DROP COLUMN previous_path")
+            if "previous_path_retained" in columns:
+                conn.execute("ALTER TABLE pr_files DROP COLUMN previous_path_retained")
             if version == 13:
                 conn.execute("DROP TABLE inventory_epoch")
             else:
@@ -40,6 +42,15 @@ class RenameSchemaV14Tests(unittest.TestCase):
                     (b"0123456789abcdef",),
                 )
             conn.execute(f"PRAGMA user_version = {version}")
+            conn.execute(
+                "INSERT INTO items(id, repo, number, kind, title, state, updated_at, raw_json) "
+                "VALUES (?, ?, 500, 'pr', 'Legacy PR', 'closed', ?, '{}')",
+                (30000 + version, REPO, ts(5)),
+            )
+            conn.execute(
+                "INSERT INTO pr_files(repo, number, path, status) VALUES (?, 500, ?, 'modified')",
+                (REPO, "legacy.py"),
+            )
             conn.commit()
         finally:
             conn.close()
@@ -54,6 +65,11 @@ class RenameSchemaV14Tests(unittest.TestCase):
                 try:
                     init_schema(conn)
                     self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 15)
+                    legacy_file = conn.execute(
+                        "SELECT path, previous_path, previous_path_retained FROM pr_files "
+                        "WHERE repo=? AND number=500", (REPO,)
+                    ).fetchone()
+                    self.assertEqual(tuple(legacy_file), ("legacy.py", None, 0))
                     epoch = conn.execute("SELECT token FROM inventory_epoch WHERE id=1").fetchone()
                     self.assertIsNotNone(epoch)
                     if version == 14:
@@ -81,13 +97,13 @@ class RenameSchemaV14Tests(unittest.TestCase):
                         conn.commit()
 
                     rows = conn.execute(
-                        "SELECT path, previous_path FROM pr_files "
+                        "SELECT path, previous_path, previous_path_retained FROM pr_files "
                         "WHERE repo=? AND number=? ORDER BY path",
                         (REPO, 501),
                     ).fetchall()
                     self.assertEqual(
-                        [(row["path"], row["previous_path"]) for row in rows],
-                        [("new.py", "old.py"), ("opaque.py", None)],
+                        [tuple(row) for row in rows],
+                        [("new.py", "old.py", 0), ("opaque.py", None, 0)],
                     )
                     self.assertEqual(
                         conn.execute(

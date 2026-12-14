@@ -3015,8 +3015,11 @@ def cmd_file_history(args: argparse.Namespace) -> int:
         # case-fold, never a disk resolve. The no-filter branch keeps the
         # query layer's own guard (a repo is required) and its existing
         # bad_request mapping.
-        normalized = resolve_file_history_path(conn, repo, raw_path)
-        return file_history(conn, normalized, args.limit, repo=repo)
+        from zaxbygraph.renames import read_snapshot
+
+        with read_snapshot(conn):
+            normalized = resolve_file_history_path(conn, repo, raw_path)
+            return file_history(conn, normalized, args.limit, repo=repo)
 
     return _run_read_promote_truncated(args, _query)
 

@@ -32,7 +32,9 @@ from zaxbygraph.store import (
     ingest_item,
     log_fetch,
     mark_sync_finished,
+    observed_rename_origin,
     pending_numbers,
+    reconcile_file_duplicates,
     recount,
     record_unavailable_connections,
     replace_releases,
@@ -565,6 +567,18 @@ def _valid_file_inventory(files: list[dict]) -> bool:
     return True
 
 
+def _file_revision(pull: object) -> tuple | None:
+    if not isinstance(pull, dict):
+        return None
+    base, head = pull.get("base"), pull.get("head")
+    if not isinstance(base, dict) or not isinstance(head, dict):
+        return None
+    identity = (base.get("ref"), base.get("sha"), head.get("sha"))
+    if not all(isinstance(part, str) and part for part in identity):
+        return None
+    return (*identity, pull.get("merged_at"))
+
+
 def _resolve_children(
     source: GitHubSource,
     list_raw: dict,
@@ -639,39 +653,58 @@ def _resolve_children(
             and any(
                 isinstance(rec, dict)
                 and rec.get("status") == "renamed"
-                and not rec.get("previous_filename")
+                and observed_rename_origin(rec) is None
                 for rec in provided_section
             )
         ):
             # GraphQL identifies the destination and status but does not
-            # supply the source path. Ask REST once for this PR and merge only
-            # exact destination matches. A short or unavailable answer must
-            # not turn carried GraphQL rows into removals.
+            # supply the source path. Bracket the paginated REST lookup with
+            # exact revision reads before combining the independent responses.
             carried = list(provided_section)
             carried_valid = _valid_file_inventory(carried)
+            revision = _file_revision(pull_raw)
+            rest_files = []
             try:
-                rest_files = list(source.list_pr_files(number))
+                if revision is not None and _file_revision(source.get_pull(number)) == revision:
+                    rest_files = list(source.list_pr_files(number))
+                    revision_matches = _file_revision(source.get_pull(number)) == revision
+                else:
+                    revision_matches = False
+                if not revision_matches:
+                    if provided_flagged:
+                        raise SyncError(f"PR #{number} file continuation: revision could not be verified")
+                    rest_files = []
             except GitHubError as exc:
-                if not isinstance(exc, GitHubTransportError) and exc.status not in (
+                if provided_flagged:
+                    if exc.status in (404, 410):
+                        # The listing carried this PR. A files endpoint
+                        # failure does not establish that the PR disappeared.
+                        raise SyncError(
+                            f"PR #{number} file continuation failed: {exc}"
+                        ) from exc
+                    raise
+                status = exc.status if exc.status is not None else exc.response_status
+                if not isinstance(exc, GitHubTransportError) and status not in (
                     404, 410, 500, 502, 503, 504
                 ):
                     raise
                 rest_files = []
             rest_valid = _valid_file_inventory(rest_files)
             rest_by_path = {
-                rec["filename"]: rec
-                for rec in rest_files
-                if isinstance(rec, dict) and isinstance(rec.get("filename"), str)
+                rec["filename"]: {key: value for key, value in rec.items() if key != "patch"}
+                for rec in reconcile_file_duplicates([
+                    rec for rec in rest_files
+                    if isinstance(rec, dict) and isinstance(rec.get("filename"), str)
+                    and rec["filename"].strip() and "\x00" not in rec["filename"]
+                ])
             }
             files = []
             for rec in carried:
-                if not isinstance(rec, dict):
-                    files.append(rec)
+                if not isinstance(rec, dict) or not isinstance(rec.get("filename"), str):
                     continue
                 merged_file = dict(rec)
                 match = rest_by_path.get(rec.get("filename"))
                 if match is not None and match.get("status") == rec.get("status"):
-                    # REST also carries patches and other exact-file fields.
                     merged_file.update(match)
                 files.append(merged_file)
             if provided_flagged:
@@ -679,13 +712,10 @@ def _resolve_children(
                     rec.get("filename") for rec in carried
                     if isinstance(rec, dict) and isinstance(rec.get("filename"), str)
                 }
-                files.extend(
-                    rec for rec in rest_files
-                    if isinstance(rec, dict) and rec.get("filename") not in known
-                )
+                files.extend(rec for path, rec in rest_by_path.items() if path not in known)
             changed = pull_raw.get("changed_files") if isinstance(pull_raw, dict) else None
             complete_rest = (
-                rest_valid and len(rest_files) < 3000
+                carried_valid and rest_valid and len(rest_files) < 3000
                 and isinstance(changed, int) and not isinstance(changed, bool)
                 and changed >= 0 and len(rest_files) == changed
                 and all(
@@ -694,9 +724,15 @@ def _resolve_children(
                 )
             )
             sections[name] = files
-            complete[name] = False
             complete["files_inventory"] = (
                 (carried_valid and not provided_flagged) or complete_rest
+            )
+            complete[name] = complete["files_inventory"] and all(
+                rec.get("status") != "renamed" or (
+                    observed_rename_origin(rec) is not None
+                    and rec.get("_rename_origin_retained") is not True
+                )
+                for rec in files
             )
         elif name in list_raw:
             if include_patches and name == "files":
@@ -1649,13 +1685,14 @@ def _write_item_bundle(
     pr_commits: object,
     children_complete: object,
 ) -> None:
-    """One replayable item_bundle for an ingested item — the exact payloads
-    ingest saw, written by BOTH the listing loop and the torn-pending retry
-    so replay reproduces every stored row (issue #23/#25; PR #76 review
+    """One replayable item_bundle from the listing loop or torn-pending retry.
+
+    Replay reproduces every stored row (issue #23/#25; PR #76 review
     PRR-011: a resolved torn item missing from events.jsonl would make the
     replay corpus disagree with the store). A pull payload without its own
     number (GraphQL-shaped) is stamped on the bundle copy only — the raw
-    dicts stay untouched so raw_json reproduces byte-identically.
+    dicts stay untouched so raw_json reproduces byte-identically. File rows
+    include reconciled rename evidence and the retained markers used by storage.
     """
     pull_for_bundle = pull_raw
     if isinstance(pull_for_bundle, dict) and "number" not in pull_for_bundle:

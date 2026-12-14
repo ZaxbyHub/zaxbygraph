@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+import subprocess
 import unittest
+from unittest.mock import patch
 
 from fixtures import REPO, FakeGitHubSource, TempDBTest, issue, pr_file, pull, ts
-from zaxbygraph.github import GitHubError
+from zaxbygraph.github import GhApiSource, GitHubError
 from zaxbygraph.graphql import GraphQLSource
 from zaxbygraph.sync import SyncError, sync_repo
 
@@ -28,6 +31,13 @@ class GraphQLRenameSource(FakeGitHubSource):
         self.rest_files: dict[int, list[dict]] = {}
         self.failing_file_fetches: set[int] = set()
         self.file_fetches: list[int] = []
+        self.after_files: dict[int, dict] = {}
+
+    def add_pr(self, rec: dict, pull_raw: dict, files: list[dict] | None = None) -> None:
+        pull_raw = deepcopy(pull_raw)
+        pull_raw["base"]["sha"] = "a" * 40
+        pull_raw["head"]["sha"] = "b" * 40
+        super().add_pr(rec, pull_raw, files)
 
     def fetch_children(self, items: list[dict]) -> dict[int, dict]:
         mapper = GraphQLSource("acme", "forgegate")
@@ -38,9 +48,17 @@ class GraphQLRenameSource(FakeGitHubSource):
                 number,
                 [{"path": "new.py", "changeType": "RENAMED", "additions": 1, "deletions": 1}],
             )
+            pull_raw = self.pulls[number]
             result[number] = mapper._children_from_node(
                 {
                     "number": number,
+                    "baseRefName": pull_raw["base"]["ref"],
+                    "baseRefOid": pull_raw["base"]["sha"],
+                    "headRefName": pull_raw["head"]["ref"],
+                    "headRefOid": pull_raw["head"]["sha"],
+                    "mergedAt": pull_raw["merged_at"],
+                    "updatedAt": pull_raw["updated_at"],
+                    "changedFiles": pull_raw["changed_files"],
                     "files": _connection(
                         nodes, incomplete=number in self.incomplete_graph_files
                     ),
@@ -53,6 +71,8 @@ class GraphQLRenameSource(FakeGitHubSource):
         self.file_fetches.append(number)
         if number in self.failing_file_fetches:
             raise GitHubError("fixture file detail unavailable", status=503)
+        if number in self.after_files:
+            self.pulls[number].update(self.after_files[number])
         return deepcopy(self.rest_files.get(number, self.files.get(number, [])))
 
 
@@ -93,6 +113,126 @@ class GraphQLRenameEnrichmentTests(TempDBTest):
                 (REPO,),
             ).fetchone()[0],
             "old.py",
+        )
+
+    def test_optional_rename_enrichment_handles_real_gh_503_stderr(self) -> None:
+        source = GraphQLRenameSource()
+        self._add_pr(source, 601, 10, [
+            dict(pr_file("new.py"), status="renamed", previous_filename="old.py")
+        ])
+        failed = subprocess.CompletedProcess(
+            ["gh"], 1, stdout="", stderr="gh: Service Unavailable (HTTP 503)"
+        )
+        with patch.object(source, "list_pr_files", GhApiSource("acme", "forgegate").list_pr_files):
+            with patch("zaxbygraph.github.subprocess.run", return_value=failed) as gh:
+                sync_repo(self.conn, source, REPO)
+        gh.assert_called_once()
+        self.assertEqual(
+            tuple(self.conn.execute("SELECT path, previous_path FROM pr_files").fetchone()),
+            ("new.py", None),
+        )
+
+    def test_failed_required_continuation_preserves_inventory_and_watermark(self) -> None:
+        first = FakeGitHubSource()
+        self._add_pr(first, 601, 10, [
+            dict(pr_file("new.py"), status="renamed", previous_filename="old.py"),
+            pr_file("outside.py"),
+        ])
+        sync_repo(self.conn, first, REPO)
+        update = GraphQLRenameSource()
+        self._add_pr(update, 601, 100, first.files[601])
+        update.incomplete_graph_files.add(601)
+        for status in (503, 404, 410):
+            with self.subTest(status=status):
+                with patch.object(update, "list_pr_files", side_effect=GitHubError(
+                    "fixture continuation unavailable", status=status
+                )):
+                    with self.assertRaises(SyncError):
+                        sync_repo(self.conn, update, REPO)
+                self.assertEqual(
+                    self.conn.execute("SELECT issues_since FROM sync_state").fetchone()[0],
+                    ts(10),
+                )
+                self.assertEqual(
+                    [tuple(row) for row in self.conn.execute(
+                        "SELECT path, previous_path FROM pr_files ORDER BY path"
+                    )],
+                    [("new.py", "old.py"), ("outside.py", None)],
+                )
+
+    def test_successful_enrichment_records_complete_files_without_opt_in_patch(self) -> None:
+        source = GraphQLRenameSource()
+        self._add_pr(source, 601, 10, [
+            dict(pr_file("new.py"), status="renamed", previous_filename="old.py",
+                 patch="rename patch body")
+        ])
+        bundle = self.db_path.with_name("enrichment")
+        sync_repo(self.conn, source, REPO, jsonl_path=bundle)
+        records = [
+            json.loads(line)
+            for line in (bundle / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        payload, = [row["payload"] for row in records if row["resource"] == "item_bundle"]
+        with self.subTest("complete"):
+            self.assertTrue(payload["children_complete"]["files"])
+            self.assertTrue(payload["children_complete"]["files_inventory"])
+        with self.subTest("no patch"):
+            self.assertNotIn("patch", payload["files"][0])
+            self.assertEqual(payload["files"][0]["previous_filename"], "old.py")
+
+    def test_malformed_filename_in_required_continuation_is_not_hashed(self) -> None:
+        source = GraphQLRenameSource()
+        self._add_pr(source, 601, 10, [
+            dict(pr_file("new.py"), status="renamed", previous_filename="old.py"),
+            pr_file(["wrong-type"]),
+        ])
+        source.incomplete_graph_files.add(601)
+        sync_repo(self.conn, source, REPO)
+        self.assertEqual(
+            [tuple(row) for row in self.conn.execute("SELECT path, previous_path FROM pr_files")],
+            [("new.py", "old.py")],
+        )
+
+    def test_rest_origin_from_changed_revision_does_not_join_graphql(self) -> None:
+        source = GraphQLRenameSource()
+        self._add_pr(source, 601, 10, [
+            dict(pr_file("new.py"), status="renamed", previous_filename="other-revision.py")
+        ])
+        source.after_files[601] = {
+            "head": dict(source.pulls[601]["head"], sha="c" * 40)
+        }
+        sync_repo(self.conn, source, REPO)
+        self.assertEqual(source.file_fetches, [601])
+        self.assertEqual(
+            tuple(self.conn.execute("SELECT path, previous_path FROM pr_files").fetchone()),
+            ("new.py", None),
+        )
+
+    def test_changed_revision_during_required_continuation_keeps_prior_rows(self) -> None:
+        first = FakeGitHubSource()
+        self._add_pr(first, 601, 10, [
+            dict(pr_file("new.py"), status="renamed", previous_filename="old.py"),
+            pr_file("outside.py"),
+        ])
+        sync_repo(self.conn, first, REPO)
+        partial = GraphQLRenameSource()
+        self._add_pr(partial, 601, 100, [
+            dict(pr_file("new.py"), status="renamed", previous_filename="other-revision.py"),
+        ])
+        partial.incomplete_graph_files.add(601)
+        partial.after_files[601] = {
+            "base": dict(partial.pulls[601]["base"], sha="c" * 40)
+        }
+        with self.assertRaises(SyncError):
+            sync_repo(self.conn, partial, REPO)
+        self.assertEqual(
+            [tuple(row) for row in self.conn.execute(
+                "SELECT path, previous_path FROM pr_files ORDER BY path"
+            )],
+            [("new.py", "old.py"), ("outside.py", None)],
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT issues_since FROM sync_state").fetchone()[0], ts(10)
         )
 
     def test_partial_enrichment_retains_known_lineage_and_marks_fresh_path_unknown(self) -> None:
@@ -141,10 +281,7 @@ class GraphQLRenameEnrichmentTests(TempDBTest):
             dict(pr_file("fresh.py"), status="renamed", previous_filename=None)
         ]
         retry.failing_file_fetches.add(604)
-        try:
-            sync_repo(self.conn, retry, REPO)
-        except SyncError:
-            pass
+        sync_repo(self.conn, retry, REPO)
 
         row = self.conn.execute(
             "SELECT previous_path FROM pr_files WHERE repo=? AND number=603 "

@@ -77,5 +77,30 @@ def test_bundle_count_zero_refused() -> None:
     )
 
 
+def test_tools_list_describes_optional_rename_lineage() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        db_path = Path(td) / "history.db"
+        _seed(db_path)
+        session = McpSession(unittest.TestCase(), repo=REPO, db=str(db_path),
+                             stale_after_s=10**9)
+        try:
+            session.initialize()
+            request_id = session.request("tools/list", {})
+            tools = session.wait_response(request_id)["result"]["tools"]
+        finally:
+            session.stop()
+
+    schemas = {
+        tool["name"]: tool["outputSchema"]["properties"]["data"] for tool in tools
+    }
+    for shape in (schemas["file_history"], schemas["churn"]["items"]):
+        assert "rename_lineage" not in shape["required"]
+        lineage = shape["properties"]["rename_lineage"]
+        assert lineage["type"] == "object"
+        assert set(lineage["required"]) == {
+            "witnesses", "unresolved", "ambiguous", "retained", "limited",
+        }
+
+
 if __name__ == "__main__":
     raise SystemExit(unittest.main())

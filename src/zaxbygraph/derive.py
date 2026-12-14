@@ -47,7 +47,7 @@ from zaxbygraph import claims as _claims
 from zaxbygraph.extract import _MAX_REF_DIGITS
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
 from zaxbygraph.query import _clamp_limit
-from zaxbygraph.renames import Identity, Renames
+from zaxbygraph.renames import Identity, Renames, snapshot_read
 
 #: Default per-signal weights. Overrides live in ``[derive]`` tables of
 #: ``<store>/config.toml``, ``.zaxbygraph.toml`` (cwd), or an explicit
@@ -1248,6 +1248,7 @@ def _coupling_with_renames(
     }
 
 
+@snapshot_read
 def coupling(
     conn: sqlite3.Connection,
     repo: str,

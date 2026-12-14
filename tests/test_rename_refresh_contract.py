@@ -103,6 +103,50 @@ class RenameRefreshContractTests(TempDBTest):
             [("old.py", True), ("original.py", False)],
         )
 
+    def test_recorded_fresh_origin_replays_as_verified_history(self) -> None:
+        source = FakeGitHubSource()
+        self._add_rename(source, 1100, "old.py")
+        bundle = self.db_path.with_name("fresh-observations")
+        _record_pr(self.conn, REPO, 611, 5, [_file("old.py")])
+        sync_repo(self.conn, source, REPO, jsonl_path=bundle)
+        expected = query.file_history(self.conn, "new.py", repo=REPO)
+        self.assertEqual([row["number"] for row in expected["entries"]], [610, 611])
+        replay = connect(self.db_path.with_name("fresh-replay.db"))
+        try:
+            init_schema(replay)
+            _record_pr(replay, REPO, 611, 5, [_file("old.py")])
+            sync_repo(replay, JsonlReplaySource(bundle / "events.jsonl"), REPO)
+            replayed = query.file_history(replay, "new.py", repo=REPO)
+            self.assertEqual([row["number"] for row in replayed["entries"]], [610, 611])
+            self.assertEqual(replayed["rename_lineage"], expected["rename_lineage"])
+        finally:
+            replay.close()
+
+    def test_duplicate_paths_keep_the_only_origin_from_this_fetch(self) -> None:
+        source = FakeGitHubSource()
+        self._add_rename(source, 100, "old.py")
+        source.files[610].append(dict(pr_file("new.py"), status="renamed"))
+        sync_repo(self.conn, source, REPO)
+        file = query.item(self.conn, 610, repo=REPO)["files"][0]
+        self.assertEqual(file["previous_path"], "old.py")
+        self.assertFalse(file.get("previous_path_retained", False))
+
+    def test_conflicting_same_fetch_origins_are_not_chosen_by_order(self) -> None:
+        source = FakeGitHubSource()
+        self._add_rename(source, 100, "old.py")
+        sync_repo(self.conn, source, REPO)
+        self._add_rename(source, 200, "second.py")
+        source.files[610].append(dict(
+            pr_file("new.py"), status="renamed", previous_filename="third.py"
+        ))
+        sync_repo(self.conn, source, REPO)
+        file = query.item(self.conn, 610, repo=REPO)["files"][0]
+        self.assertEqual(file["previous_path"], "old.py")
+        self.assertTrue(file["previous_path_retained"])
+        self.assertTrue(query.file_history(
+            self.conn, "new.py", repo=REPO
+        )["rename_lineage"]["unresolved"])
+
     @staticmethod
     def _numbers(conn) -> list[int]:
         history = query.file_history(conn, "new.py", repo=REPO)

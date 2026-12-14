@@ -1002,6 +1002,61 @@ def insert_reviews(conn: sqlite3.Connection, repo: str, number: int, reviews: It
         )
 
 
+def observed_rename_origin(rec: dict) -> str | None:
+    origin = rec.get("previous_filename")
+    if (
+        rec.get("status") == "renamed"
+        and isinstance(origin, str)
+        and origin.strip()
+        and "\x00" not in origin
+        and origin != rec.get("filename")
+    ):
+        return origin
+    return None
+
+
+def reconcile_file_duplicates(files: list[dict]) -> list[dict]:
+    """Keep a uniquely supported origin across repeated records for one path."""
+    by_path = {}
+    for rec in files:
+        path = rec.get("filename")
+        if isinstance(path, str):
+            by_path.setdefault(path, []).append(rec)
+
+    resolved = {}
+    for path, records in by_path.items():
+        if len(records) == 1:
+            continue
+        last = dict(records[-1])
+        if last.get("status") == "renamed":
+            origins = {
+                origin for rec in records
+                if (origin := observed_rename_origin(rec)) is not None
+            }
+            if len(origins) == 1 and all(rec.get("status") == "renamed" for rec in records):
+                (origin,) = origins
+                last["previous_filename"] = origin
+                last["_rename_origin_retained"] = all(
+                    rec.get("_rename_origin_retained") is True
+                    for rec in records if observed_rename_origin(rec) == origin
+                )
+            else:
+                last.pop("previous_filename", None)
+                last.pop("_rename_origin_retained", None)
+        resolved[path] = last
+    if not resolved:
+        return files
+
+    result = []
+    for rec in files:
+        path = rec.get("filename")
+        if not isinstance(path, str) or len(by_path[path]) == 1:
+            result.append(rec)
+        elif path in resolved:
+            result.append(resolved.pop(path))
+    return result
+
+
 def insert_pr_files(
     conn: sqlite3.Connection,
     repo: str,
@@ -1013,14 +1068,7 @@ def insert_pr_files(
         path = rec.get("filename")
         if not path:
             continue
-        previous_path = rec.get("previous_filename")
-        if (
-            rec.get("status") != "renamed"
-            or not isinstance(previous_path, str)
-            or not previous_path.strip()
-            or previous_path == path
-        ):
-            previous_path = None
+        previous_path = observed_rename_origin(rec)
         conn.execute(
             """
             INSERT INTO pr_files(repo, number, path, status, additions, deletions, changes, sha, patch, previous_path, previous_path_retained)
@@ -1770,13 +1818,12 @@ def ingest_item(
     )
     reconciled_files = []
     observed_paths = set()
-    for file_rec in files:
+    for file_rec in reconcile_file_duplicates(files):
         rec = dict(file_rec)
         path = rec.get("filename")
         if isinstance(path, str):
             observed_paths.add(path)
         prior_file = prior_renames.get(path) if isinstance(path, str) else None
-        old_name = rec.get("previous_filename")
         if prior_file is not None and rec.get("_change_type_unknown"):
             rec["status"] = prior_file["status"]
             rec["previous_filename"] = prior_file["previous_path"]
@@ -1784,16 +1831,9 @@ def ingest_item(
         if (
             prior_file is not None
             and rec.get("status") == "renamed"
-            and (
-                not isinstance(old_name, str)
-                or not old_name.strip()
-                or old_name == path
-            )
+            and observed_rename_origin(rec) is None
         ):
             rec["previous_filename"] = prior_file["previous_path"]
-            rec["_rename_origin_retained"] = True
-        if is_replay and rec.get("status") == "renamed" and rec.get("previous_filename"):
-            # Replayed evidence does not establish a fresh observation.
             rec["_rename_origin_retained"] = True
         reconciled_files.append(rec)
     if not inventory_complete:

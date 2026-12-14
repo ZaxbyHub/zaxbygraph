@@ -2503,6 +2503,20 @@ _SEARCH_MATCH = {
 }
 
 
+_RENAME_LINEAGE_FIELDS = {
+    "witnesses": {
+        "type": "array",
+        "items": _props({"from": _STR, "to": _STR, "pr": _INT, "base": _STR},
+                        ("from", "to", "pr", "base")),
+    },
+    "unresolved": _BOOL,
+    "ambiguous": _BOOL,
+    "retained": _BOOL,
+    "limited": _BOOL,
+}
+_RENAME_LINEAGE = _props(_RENAME_LINEAGE_FIELDS, tuple(_RENAME_LINEAGE_FIELDS))
+
+
 _TOOL_SHAPES: dict[str, dict] = {
     "changes": {
         "cli": "changes",
@@ -2822,6 +2836,7 @@ _TOOL_SHAPES: dict[str, dict] = {
                     " closed_issues, keyword_closes}"
                 ),
                 "index_stale": _BOOL,
+                "rename_lineage": _RENAME_LINEAGE,
                 "next_cursor": {
                     "type": "string",
                     "description": "opaque continuation for the same path and store revision",
@@ -3298,6 +3313,7 @@ _TOOL_SHAPES: dict[str, dict] = {
                     "prs": _INT,
                     "additions": _INT_NULL,
                     "deletions": _INT_NULL,
+                    "rename_lineage": _RENAME_LINEAGE,
                 },
                 ("additions", "deletions", "path", "prs"),
             ),

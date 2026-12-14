@@ -1081,8 +1081,14 @@ With schema 15 evidence, `file-history`, `churn`, and `coupling` can follow
 GitHub-reported renames in merged PR order within one repository and base
 branch. They stop at known path reuse or ambiguous ordering. `rename_lineage`
 shows available rename PR witnesses and reports unknown origins,
-ambiguous transitions, retained earlier origins, or query limits where applicable. `churn` can show distinct generations of a reused
-path. Unmerged file touches stay literal. Existing rows keep unknown former
+ambiguous transitions, retained earlier origins, or query limits where applicable.
+`churn` can show multiple rows for one spelling when distinct generations or
+base branches have separate evidence. Unmerged file touches stay literal.
+When GraphQL omits a former path, sync checks the PR's base and head revisions
+before and after the REST file lookup. Changed or missing revision information
+leaves the origin unresolved or stops a required continuation for retry.
+GitHub does not provide an immutable snapshot of that paginated file response.
+Existing rows keep unknown former
 names until those PRs are synced again. Use `sync --numbers N` for known PRs.
 
 ### `what-closed` — what closed issue N
