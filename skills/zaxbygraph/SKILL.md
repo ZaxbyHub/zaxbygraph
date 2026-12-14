@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.9.0 hash=091097ccc490a9758e068e9116e43ce06895412f605666447283d6fd6e89e487 -->
+<!-- zaxbygraph skill-version: 0.9.0 hash=8774ca150f2f254ea5410d01bc68a1da2840af2b35da05661ea22b4d3f65a546 -->
 
 # ZaxbyGraph
 
@@ -236,8 +236,9 @@ For "what should we fix next, and in what order" over a synced store:
    expect the coded `no_ground_truth` error when a store carries no
    eligible ground truth.
 4. **bundle** — split the chosen work into bundles; work ONE bundle per
-   agent, in the bundle's `order` (in-pool blocked_by dependency order),
-   respecting `open_pr_collisions`.
+   agent, following `order` and respecting `open_pr_collisions`. A member
+   with a relaxed blocked gate has all open prerequisites earlier in the
+   same bundle. An explicit `--pool` limits selection to the listed numbers.
 5. **claim** — posting a work claim before starting work is REQUIRED (see the
    next section); it is what keeps a second session from duplicating yours.
    Claim AFTER selecting the bundle: `bundle` builds its pool from ungated
