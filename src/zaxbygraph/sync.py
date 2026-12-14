@@ -2950,7 +2950,11 @@ def acquire_sync_lock(
             except OSError as retry_fault:
                 os.close(fd2)
                 holder = _observe_lock_file(path)
-                if holder is None and not isinstance(retry_fault, BlockingIOError):
+                # Only an explicit finite wait reports a payload-less lock as busy.
+                known_busy = (
+                    wait and timeout_s is not None and isinstance(retry_fault, BlockingIOError)
+                )
+                if holder is None and not known_busy:
                     raise lock_fault
                 if not wait_for_retry():
                     return None

@@ -1450,7 +1450,6 @@ def cmd_sync(args: argparse.Namespace) -> int:
             lock = acquire_sync_lock(db_path, wait=wait)
     except OSError as exc:
         fresh = _readonly_freshness(db_path, slug)
-        fresh["complete"] = False
         emit_result(
             args,
             None,
@@ -1461,6 +1460,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
             freshness=fresh,
         )
         return 1
+    except Exception:
+        # Preserve the resolved target for main()'s catch-all without
+        # flattening an unexpected lock-preflight exception into a result.
+        _INVOCATION["repo"] = slug
+        _INVOCATION["db"] = str(db_path)
+        _INVOCATION["freshness"] = _readonly_freshness(db_path, slug)
+        raise
 
     if lock is None:
         # A contending writer may have committed a prefix of its listing.
@@ -1529,20 +1535,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
             # can never succeed on retry — README's exit-2 contract. The store's
             # real freshness is captured while the connection is open (AC3), so
             # the refusal still says what the store last synced.
-            fresh = (
-                _open_freshness(conn, slug)
-                if conn is not None else _readonly_freshness(db_path, slug)
-            )
+            fresh = _open_freshness(conn, slug)
             return emit_failure(
                 args, 2, str(exc), slug=slug, db_path=db_path, freshness=fresh
             )
         except Exception as exc:
             # A storage fault before the sync starts is reported as the same
             # result object, not a traceback (AGENTS.md: reported, not swallowed).
-            fresh = (
-                _open_freshness(conn, slug)
-                if conn is not None else _readonly_freshness(db_path, slug)
-            )
+            fresh = _open_freshness(conn, slug)
             emit_result(
                 args,
                 None,

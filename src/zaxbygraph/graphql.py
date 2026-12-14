@@ -464,7 +464,7 @@ def _page_rendered_faithfully(raw: object, *, initial: bool, kind: str | None = 
     """True when a carried timeline page rendered EVERY node it reported.
 
     A non-dict container, a non-list `nodes`, a non-dict `pageInfo`, or a
-    dropped non-dict node all mean the retained events are NOT a faithful
+    dropped node or an unrecognized type discriminator all mean the retained events are NOT a faithful
     prefix of the page: the events preceding any cursor are partly
     unknowable. Both timeline sites depend on this predicate, because both
     can destroy stored history:
@@ -502,7 +502,11 @@ def _page_rendered_faithfully(raw: object, *, initial: bool, kind: str | None = 
     page_info = raw.get("pageInfo")
     if not isinstance(page_info, dict):
         return False
-    if len([n for n in raw_nodes if isinstance(n, dict)]) != len(raw_nodes):
+    if any(
+        not isinstance(node, dict)
+        or node.get("__typename") not in ("ClosedEvent", "CrossReferencedEvent", "ReopenedEvent")
+        for node in raw_nodes
+    ):
         return False
     total = raw.get("totalCount")
     comparable = isinstance(total, int) and not isinstance(total, bool)

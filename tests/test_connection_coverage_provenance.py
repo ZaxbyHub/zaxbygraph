@@ -149,3 +149,24 @@ class ConnectionCoverageProvenanceTest(TempDBTest):
         self.assertEqual(row["complete_items"], 0)
         self.assertEqual(row["retained_items"], 1)
         self.assertEqual(self.conn.execute("SELECT sha FROM pr_commits").fetchone()[0], "abc")
+    def test_latest_observation_and_last_complete_use_log_order(self):
+        for number in (1, 2):
+            store.upsert_item_row(self.conn, REPO, issue(number), "issue")
+        rows = (
+            (2, {"timeline": {"state": "complete"}}, "2026-01-04T01:00:00Z"),
+            (1, {"timeline": {"state": "complete"}}, "2026-01-03T01:00:00Z"),
+            (1, {"blocked_by": {"state": "complete"}}, "2026-01-03T01:00:00Z"),
+            (1, "{broken", "2026-01-03T01:00:00Z"),
+        )
+        for number, value, stamp in rows:
+            note = value if isinstance(value, str) else json.dumps(value)
+            with patch("zaxbygraph.store.utcnow", return_value=stamp):
+                store.log_fetch(self.conn, REPO, "connection-observation-v1", str(number), note=note)
+        self.conn.commit()
+
+        coverage = self._coverage()["connections"]
+        self.assertEqual(coverage["timeline"]["complete_items"], 1)
+        self.assertEqual(coverage["timeline"]["unknown_items"], 1)
+        self.assertEqual(coverage["timeline"]["last_complete_at"], rows[1][2])
+        self.assertEqual(coverage["blocked_by"]["complete_items"], 0)
+        self.assertEqual(coverage["blocked_by"]["last_complete_at"], rows[2][2])

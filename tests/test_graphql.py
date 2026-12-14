@@ -11,9 +11,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from fixtures import REPO, BulkNestedSource, TempDBTest, add_bulk_prs, pr_file
+from fixtures import REPO, BulkNestedSource, TempDBTest, add_bulk_prs, issue, pr_file
 from zaxbygraph.github import GitHubError, GitHubTransportError
-from zaxbygraph.graphql import GRAPHQL_CHILDREN_PAGE, GraphQLSource
+from zaxbygraph.graphql import (
+    GRAPHQL_CHILDREN_PAGE,
+    GraphQLSource,
+    _page_rendered_faithfully,
+    _timeline_event,
+)
+from zaxbygraph.store import ingest_item
 from zaxbygraph.sync import _degradable_error, sync_repo
 
 #: One GraphQL page response covering aliases i1..i25 / p26..p40 (chunk 1).
@@ -909,6 +915,74 @@ class StrictNumberAliasingTests(unittest.TestCase):
         self.assertNotIn("i1:", query)
         self.assertNotIn("i2:", query)
         self.assertIn("i3:", query)
+
+
+class MalformedTimelinePreservationTests(TempDBTest):
+    def test_missing_typename_cannot_authorize_replacing_reopen_history(self) -> None:
+        """A carried dict with no discriminator is not a complete timeline page.
+
+        Mapping it to an "unknown" event and claiming completeness would
+        replace a previously stored reopen event with an empty event set.
+        """
+        number = 1
+        listing = issue(number, updated_at="2026-01-01T00:00:00Z")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            ingest_item(
+                self.conn, REPO, listing, pull_raw=None, issue_comments=[],
+                review_comments=[], reviews=[], files=[], include_patches=False,
+                timeline=[{"type": "reopened", "created_at": "2026-01-01T00:00:00Z"}],
+                children_complete={"timeline": True},
+            )
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+        raw = {
+            "nodes": [{"createdAt": "2026-01-02T00:00:00Z"}],
+            "pageInfo": {"hasNextPage": False},
+            "totalCount": 1,
+        }
+        faithful = _page_rendered_faithfully(raw, initial=True, kind="issue")
+        normalized = _timeline_event(raw["nodes"][0])
+        self.assertFalse(
+            faithful,
+            "a timeline node without __typename must make the carried page incomplete",
+        )
+        self.assertEqual(normalized["type"], "unknown")
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            ingest_item(
+                self.conn, REPO, listing, pull_raw=None, issue_comments=[],
+                review_comments=[], reviews=[], files=[], include_patches=False,
+                timeline=[normalized], children_complete={"timeline": faithful},
+            )
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+        self.assertEqual(
+            self.count(
+                "SELECT COUNT(*) FROM item_events WHERE repo = ? AND number = ? AND type = 'reopened'",
+                (REPO, number),
+            ),
+            1,
+            "malformed timeline evidence must not retract a retained reopen event",
+        )
+
+    def test_unrecognized_timeline_type_is_incomplete_on_both_page_paths(self) -> None:
+        for initial in (True, False):
+            with self.subTest(initial=initial):
+                page = {
+                    "nodes": [{"__typename": "UnexpectedEvent"}],
+                    "pageInfo": {"hasNextPage": False},
+                    "totalCount": 1,
+                }
+                self.assertFalse(_page_rendered_faithfully(page, initial=initial))
+                page["nodes"] = [{"__typename": "ReopenedEvent", "createdAt": "2026-01-01T00:00:00Z"}]
+                self.assertTrue(_page_rendered_faithfully(page, initial=initial))
 
 
 if __name__ == "__main__":
