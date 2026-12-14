@@ -703,6 +703,13 @@ def _resolve_children(
                     or type(changed) is not int or changed != len(rest_files)
                 ):
                     raise SyncError(f"PR #{number} REST file continuation is incomplete")
+                # Closing references are observed separately from the diff.
+                # Keep that observation in both ingest and replay.
+                if isinstance(pull_raw, dict) and "closing_issues_references" in pull_raw:
+                    rest_pull = {
+                        **rest_pull,
+                        "closing_issues_references": pull_raw["closing_issues_references"],
+                    }
                 pull_raw = rest_pull
                 carried = []
                 carried_valid = True

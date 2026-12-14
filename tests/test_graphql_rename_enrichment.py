@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from fixtures import REPO, FakeGitHubSource, TempDBTest, issue, pr_file, pull, ts
+from replay import JsonlReplaySource
+from zaxbygraph.db import connect, init_schema
 from zaxbygraph.github import GhApiSource, GitHubError
 from zaxbygraph.graphql import GraphQLSource
 from zaxbygraph.sync import SyncError, sync_repo
@@ -29,6 +31,7 @@ class GraphQLRenameSource(FakeGitHubSource):
         self.graph_files: dict[int, list[dict]] = {}
         self.incomplete_graph_files: set[int] = set()
         self.missing_graph_revision: set[int] = set()
+        self.closing_refs: dict[int, list[dict]] = {}
         self.rest_files: dict[int, list[dict]] = {}
         self.failing_file_fetches: set[int] = set()
         self.file_fetches: list[int] = []
@@ -67,6 +70,8 @@ class GraphQLRenameSource(FakeGitHubSource):
             }
             if number in self.missing_graph_revision:
                 del node["headRefOid"]
+            if number in self.closing_refs:
+                node["closingIssuesReferences"] = _connection(self.closing_refs[number])
             result[number] = mapper._children_from_node(node, kind="pr")
         return result
 
@@ -272,6 +277,37 @@ class GraphQLRenameEnrichmentTests(TempDBTest):
         self.assertEqual(
             self.conn.execute("SELECT issues_since FROM sync_state").fetchone()[0], ts(20)
         )
+
+    def test_rest_only_files_preserve_graphql_closing_reference_in_record_and_replay(self) -> None:
+        source = GraphQLRenameSource()
+        source.add_issue(issue(600, updated_at=ts(5)))
+        self._add_pr(source, 601, 10, [
+            dict(pr_file("new.py"), status="renamed", previous_filename="old.py"),
+        ])
+        source.incomplete_graph_files.add(601)
+        source.missing_graph_revision.add(601)
+        source.closing_refs[601] = [{"number": 600, "repository": {"nameWithOwner": REPO}}]
+        bundle = self.db_path.with_name("closure-recording")
+        sync_repo(self.conn, source, REPO, jsonl_path=bundle)
+
+        statement = (
+            "SELECT src_id, dst_id, source FROM edges WHERE repo=? "
+            "AND rel='closes' AND src_type='item' AND dst_type='item' AND src_id='601'"
+        )
+        self.assertEqual(
+            [tuple(row) for row in self.conn.execute(statement, (REPO,))],
+            [("601", "600", "closing_ref")],
+        )
+        replay = connect(self.db_path.with_name("closure-replay.db"))
+        try:
+            init_schema(replay)
+            sync_repo(replay, JsonlReplaySource(bundle / "events.jsonl"), REPO)
+            self.assertEqual(
+                [tuple(row) for row in replay.execute(statement, (REPO,))],
+                [("601", "600", "closing_ref")],
+            )
+        finally:
+            replay.close()
 
     def test_partial_enrichment_retains_known_lineage_and_marks_fresh_path_unknown(self) -> None:
         first = FakeGitHubSource()
