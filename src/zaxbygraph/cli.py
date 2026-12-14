@@ -4,6 +4,7 @@ import argparse
 import difflib
 import errno
 import json
+import math
 import os
 import re
 import sqlite3
@@ -17,8 +18,14 @@ from zaxbygraph import changes
 from zaxbygraph import claims as claims_mod
 from zaxbygraph import derive
 from zaxbygraph import export
-from zaxbygraph.db import connect, connect_readonly_query, init_schema, open_existing
-from zaxbygraph.doctor import doctor as doctor_run
+from zaxbygraph.db import (
+    CURRENT_USER_VERSION,
+    connect,
+    connect_readonly_query,
+    init_schema,
+    open_existing,
+)
+from zaxbygraph.doctor import doctor as doctor_run, inspect_graphify
 from zaxbygraph.snapshot import SnapshotError, publish as snapshot_publish, pull as snapshot_pull
 # The default sync source is the GraphQL bulk source (issue #5); it is bound
 # under the name the test suite patches (`zaxbygraph.cli.GhApiSource`), and
@@ -27,8 +34,7 @@ from zaxbygraph.github import GhApiSource as GhRestSource
 from zaxbygraph.graphql import GraphQLSource as GhApiSource
 from zaxbygraph.paths import (
     default_jsonl_dir,
-    git_common_root,
-    legacy_db_paths,
+    legacy_db_inventory,
     resolve_db,
     store_db_path,
 )
@@ -58,7 +64,7 @@ from zaxbygraph.query import (
     UnknownFilePathError,
     what_closed,
 )
-from zaxbygraph.repo import DEFAULT_HOST, RepoError, remote_info, validate_slug
+from zaxbygraph.repo import DEFAULT_HOST, GitDiscoveryTimeout, RepoError, remote_info, validate_slug
 from zaxbygraph.resolve import NoCorpusError, list_references, parse_reference, resolve_reference
 from zaxbygraph.schema_notes import describe_schema
 from zaxbygraph.sync import (
@@ -437,6 +443,44 @@ def _open_freshness(conn: sqlite3.Connection | None, slug: str | None) -> dict:
         return null
 
 
+def _readonly_freshness(db_path: Path, slug: str) -> dict:
+    """Read the selected store's freshness without creating or migrating it."""
+    try:
+        conn = open_existing(db_path)
+    except Exception:
+        return _freshness(None, slug)
+    try:
+        return _freshness(conn, slug)
+    except Exception:
+        return _freshness(None, slug)
+    finally:
+        conn.close()
+
+
+def _joined_sync_freshness(db_path: Path, slug: str) -> dict:
+    """Validate an existing store before reporting that sync joined it.
+
+    The owner may hold the lock before creating its database, so an absent
+    path is a valid joined state with unknown freshness. Once a file exists,
+    however, it must be readable and supported before we report success.
+    This stays read-only and never migrates the store.
+    """
+    try:
+        conn = open_existing(db_path)
+    except FileNotFoundError:
+        return _freshness(None, slug)
+    try:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version > CURRENT_USER_VERSION:
+            raise RuntimeError(
+                f"database schema version {version} is newer than this build supports "
+                f"({CURRENT_USER_VERSION}); upgrade zaxbygraph"
+            )
+        return _freshness(conn, slug)
+    finally:
+        conn.close()
+
+
 def _note_open(conn: sqlite3.Connection, slug: str | None, db_path: Path) -> None:
     """Record the invocation context at open time (AC3): the resolved
     identity plus the freshness read while the connection is open, so the
@@ -743,13 +787,45 @@ def emit_failure(
 
 
 class _ReadFailure(Exception):
-    """A read that must not proceed: carries its exit code and message."""
+    """A read that must not proceed: carries its result envelope details."""
 
-    def __init__(self, code: int, message: str, code_key: str | None = None) -> None:
+    def __init__(
+        self,
+        code: int,
+        message: str,
+        code_key: str | None = None,
+        *,
+        hint: str | None = None,
+        freshness: dict | None = None,
+        repo: str | None = None,
+        db_path: Path | str | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.code_key = code_key
+        self.hint = hint
+        self.freshness = freshness
+        self.repo = repo
+        self.db_path = db_path
+
+
+def _emit_read_failure(
+    args: argparse.Namespace,
+    failure: _ReadFailure,
+    repo: str | None,
+    db_path: Path | None,
+) -> int:
+    return emit_failure(
+        args,
+        failure.code,
+        failure.message,
+        slug=failure.repo or repo or getattr(args, "repo", None) or None,
+        db_path=failure.db_path or db_path or getattr(args, "db", None),
+        code_key=failure.code_key,
+        hint=failure.hint,
+        freshness=failure.freshness,
+    )
 
 
 def _resolved_repo(args: argparse.Namespace) -> tuple[str | None, str]:
@@ -785,6 +861,21 @@ def _parse_max_age(value: str) -> int:
             f"invalid --max-age value: {value!r}"
         )
     return int(num) * units[unit]
+
+
+def _parse_wait_timeout(value: str) -> float:
+    """Finite, nonnegative seconds for an explicit lock wait deadline."""
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid --wait-timeout value: {value!r}"
+        ) from exc
+    if not math.isfinite(timeout) or timeout < 0:
+        raise argparse.ArgumentTypeError(
+            f"--wait-timeout must be a finite nonnegative number: {value!r}"
+        )
+    return timeout
 
 
 def _parse_comment_cap(value: str) -> int:
@@ -923,8 +1014,8 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
     with the store's own include_patches retention. On failure the error is
     re-raised as a coded _ReadFailure: the read never answers a stale
     payload after a failed refresh. Without the flag this is a no-op and
-    reads never write (AC12). The wait on a contended lock is unbounded by
-    design, matching `sync --wait`."""
+    reads never write (AC12). An explicit wait timeout bounds only this
+    invocation's lock wait; omission retains the existing unbounded wait."""
     budget = getattr(args, "max_age", None)
     if budget is None or slug is None:
         return False
@@ -974,17 +1065,36 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
         if age is not None and age <= budget:
             return False
         try:
-            lock = acquire_sync_lock(db_path, wait=True)
+            wait_timeout = getattr(args, "wait_timeout", None)
+            if wait_timeout is None:
+                lock = acquire_sync_lock(db_path, wait=True)
+            else:
+                lock = acquire_sync_lock(
+                    db_path, wait=True, timeout_s=wait_timeout
+                )
         except OSError as exc:
             raise _ReadFailure(
                 1, f"refresh failed: {exc}", code_key="refresh_failed"
             )
         if lock is None:
+            explicit_deadline = getattr(args, "wait_timeout", None) is not None
+            fresh = _freshness(ro, slug)
+            if explicit_deadline:
+                # The store may contain committed rows from an incomplete
+                # writer. A busy result cannot certify the corpus complete.
+                fresh["complete"] = False
             raise _ReadFailure(
                 1,
-                "could not acquire the sync lock for the --max-age refresh"
-                " (another zaxbygraph process holds it)",
-                code_key="refresh_failed",
+                "could not acquire the sync lock for the --max-age refresh",
+                code_key="sync_busy" if explicit_deadline else "refresh_failed",
+                hint=(
+                    "Retry the same read after the writer finishes, or choose"
+                    " a larger --wait-timeout."
+                    if explicit_deadline else None
+                ),
+                freshness=fresh if explicit_deadline else None,
+                repo=slug,
+                db_path=db_path,
             )
         try:
             # Re-check under the lock: another writer may have refreshed
@@ -1093,6 +1203,15 @@ def _open_for_read(
     for the resolved repo: DB missing or empty) or exit 2 (DB holds other
     repos but not this one) or exit 1 (file is not a zaxbygraph database).
     """
+    if (
+        getattr(args, "wait_timeout", None) is not None
+        and getattr(args, "max_age", None) is None
+    ):
+        raise _ReadFailure(
+            2,
+            "--wait-timeout requires --max-age on read commands",
+            code_key="bad_request",
+        )
     try:
         repo, host = _resolved_repo(args)
     except RepoError as exc:
@@ -1222,16 +1341,7 @@ def _run_read(args: argparse.Namespace, query_fn, *extra) -> int:
     try:
         conn, repo, db_path = _open_for_read(args)
     except _ReadFailure as exc:
-        # Pre-open failures still name what was requested: fall back to the
-        # caller's --repo/--db so the envelope is not null-blind (4.5 review).
-        return emit_failure(
-            args,
-            exc.code,
-            exc.message,
-            slug=repo or getattr(args, "repo", None) or None,
-            db_path=db_path or getattr(args, "db", None),
-            code_key=exc.code_key,
-        )
+        return _emit_read_failure(args, exc, repo, db_path)
     try:
         data = query_fn(conn, *extra, repo=repo)
         fresh = _freshness(conn, repo)
@@ -1313,51 +1423,35 @@ def cmd_sync(args: argparse.Namespace) -> int:
             host, slug = remote_info()
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=None)
-    db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
-    conn: sqlite3.Connection | None = None
     try:
-        conn = connect(db_path)
-        init_schema(conn)
-    except RuntimeError as exc:
-        # Environment guards (SQLite floor, database newer than this build)
-        # can never succeed on retry — README's exit-2 contract. The store's
-        # real freshness is captured while the connection is open (AC3), so
-        # the refusal still says what the store last synced.
-        fresh = _open_freshness(conn, slug)
-        if conn is not None:
-            conn.close()
+        db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
+    except RepoError as exc:
+        return emit_failure(args, 2, str(exc), slug=slug)
+    wait = bool(getattr(args, "wait", False))
+    wait_timeout = getattr(args, "wait_timeout", None)
+    if wait_timeout is not None and not wait:
         return emit_failure(
-            args, 2, str(exc), slug=slug, db_path=db_path, freshness=fresh
-        )
-    except Exception as exc:
-        # A storage fault before the sync starts is reported as the same
-        # result object, not a traceback (AGENTS.md: reported, not swallowed).
-        fresh = _open_freshness(conn, slug)
-        if conn is not None:
-            conn.close()
-        emit_result(
             args,
-            None,
+            2,
+            "--wait-timeout requires --wait on sync",
             slug=slug,
             db_path=db_path,
-            error=_error_for("runtime", str(exc)),
-            identity=False,
-            freshness=fresh,
+            code_key="bad_request",
         )
-        return 1
-    # PR #98 review P6: the store is open and schema-checked — record the
-    # invocation context so an unexpected exception from here on (the lock
-    # section, the sync itself) keeps the catch-all's db/repo identity and
-    # the freshness captured at open.
-    _note_open(conn, slug, db_path)
+
     lock: SyncLock | None = None
     try:
-        lock = acquire_sync_lock(db_path, wait=bool(getattr(args, "wait", False)))
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if wait and wait_timeout is not None:
+            lock = acquire_sync_lock(
+                db_path, wait=True, timeout_s=wait_timeout
+            )
+        else:
+            # Preserve the established call shape when no explicit deadline
+            # is supplied. Omitted --wait-timeout keeps waiting unbounded.
+            lock = acquire_sync_lock(db_path, wait=wait)
     except OSError as exc:
-        # A lock-file storage fault (unreadable directory, permissions) is a
-        # failed sync, reported as the same result object - never a traceback.
-        fresh = _open_freshness(conn, slug)
-        conn.close()
+        fresh = _readonly_freshness(db_path, slug)
         emit_result(
             args,
             None,
@@ -1368,9 +1462,61 @@ def cmd_sync(args: argparse.Namespace) -> int:
             freshness=fresh,
         )
         return 1
+    except Exception:
+        # Preserve the resolved target for main()'s catch-all without
+        # flattening an unexpected lock-preflight exception into a result.
+        _INVOCATION["repo"] = slug
+        _INVOCATION["db"] = str(db_path)
+        _INVOCATION["freshness"] = _readonly_freshness(db_path, slug)
+        raise
+
     if lock is None:
-        fresh = _freshness(conn, slug)
-        conn.close()
+        # A contending writer may have committed a prefix of its listing.
+        # Observe only through a read-only connection. Timed-out waits cannot
+        # certify completeness while the writer's lock remains unavailable.
+        if wait:
+            fresh = _readonly_freshness(db_path, slug)
+            fresh["complete"] = False
+            emit_result(
+                args,
+                None,
+                slug=slug,
+                db_path=db_path,
+                error=_error_for(
+                    "sync_busy",
+                    "could not acquire the sync lock before --wait-timeout expired",
+                    "Retry after the active writer finishes, or choose a larger"
+                    " --wait-timeout.",
+                ),
+                identity=False,
+                freshness=fresh,
+            )
+            return 1
+        try:
+            fresh = _joined_sync_freshness(db_path, slug)
+        except RuntimeError as exc:
+            fresh = _readonly_freshness(db_path, slug)
+            return emit_failure(
+                args,
+                2,
+                str(exc),
+                slug=slug,
+                db_path=db_path,
+                freshness=fresh,
+                code_key="environment_guard",
+            )
+        except Exception as exc:
+            fresh = _readonly_freshness(db_path, slug)
+            emit_result(
+                args,
+                None,
+                slug=slug,
+                db_path=db_path,
+                error=_error_for("runtime", str(exc)),
+                identity=False,
+                freshness=fresh,
+            )
+            return 1
         emit_result(
             args,
             {"joined": True},
@@ -1380,71 +1526,107 @@ def cmd_sync(args: argparse.Namespace) -> int:
             identity=False,
         )
         return 0
-    jsonl: Path | None = None
-    if args.jsonl:
-        jsonl = Path(args.jsonl)
-    elif args.jsonl_flag:
-        jsonl = default_jsonl_dir(db_path)
+
+    conn: sqlite3.Connection | None = None
     try:
-        # Profile inheritance (issue #65 AC4): a run WITHOUT --source or
-        # --include-patches uses the store's recorded profile, read UNDER
-        # the sync lock so a concurrent writer cannot flip it mid-run
-        # (the PR #47 review race). An explicit flag still wins, and only
-        # an explicitly stated source is forwarded as the stamp (issue
-        # #48: an incidental default-source sync never rewrites the
-        # store's recorded profile). The default CONSTRUCTION source is
-        # the GraphQL bulk source (issue #5); `--source rest` keeps the
-        # plain REST source (now page-streaming). The call goes through
-        # the shared quiet core (issue #31) so the --max-age refresh path
-        # issues exactly the same one sync_repo call.
-        stored = conn.execute(
-            "SELECT include_patches, fetch_source FROM sync_state WHERE repo = ?",
-            (slug,),
-        ).fetchone()
-        stored_patches = bool(stored["include_patches"]) if stored else False
-        stored_source = (
-            stored["fetch_source"] if stored and stored["fetch_source"] else None
-        ) or "graphql"
-        effective_patches = (
-            args.include_patches if args.include_patches else stored_patches
-        )
-        effective_source = getattr(args, "source", None) or stored_source
-        result = _sync_core(
-            conn,
-            slug,
-            force=args.force,
-            include_patches=effective_patches,
-            jsonl_path=jsonl,
-            numbers=numbers,
-            source_name=effective_source,
-            stamp_source=getattr(args, "source", None),
-        )
-    except SyncError as exc:
-        emit_result(
-            args,
-            None,
-            conn=conn,
-            slug=slug,
-            db_path=db_path,
-            error=_error_for("runtime", str(exc)),
-            identity=False,
-        )
-        return 1
-    except Exception as exc:  # recorded by sync_repo; reported, not a traceback
-        emit_result(
-            args,
-            None,
-            conn=conn,
-            slug=slug,
-            db_path=db_path,
-            error=_error_for("runtime", str(exc)),
-            identity=False,
-        )
-        return 1
-    finally:
-        lock.release_owned()
+        try:
+            conn = connect(db_path)
+            init_schema(conn)
+        except RuntimeError as exc:
+            # Environment guards (SQLite floor, database newer than this build)
+            # can never succeed on retry — README's exit-2 contract. The store's
+            # real freshness is captured while the connection is open (AC3), so
+            # the refusal still says what the store last synced.
+            fresh = _open_freshness(conn, slug)
+            return emit_failure(
+                args, 2, str(exc), slug=slug, db_path=db_path, freshness=fresh
+            )
+        except Exception as exc:
+            # A storage fault before the sync starts is reported as the same
+            # result object, not a traceback (AGENTS.md: reported, not swallowed).
+            fresh = _open_freshness(conn, slug)
+            emit_result(
+                args,
+                None,
+                slug=slug,
+                db_path=db_path,
+                error=_error_for("runtime", str(exc)),
+                identity=False,
+                freshness=fresh,
+            )
+            return 1
+        # PR #98 review P6: the store is open and schema-checked — record the
+        # invocation context so an unexpected exception from the sync itself
+        # keeps the selected store identity and the freshness captured at open.
+        _note_open(conn, slug, db_path)
+        jsonl: Path | None = None
+        if args.jsonl:
+            jsonl = Path(args.jsonl)
+        elif args.jsonl_flag:
+            jsonl = default_jsonl_dir(db_path)
+        try:
+            # Profile inheritance (issue #65 AC4): a run WITHOUT --source or
+            # --include-patches uses the store's recorded profile, read UNDER
+            # the sync lock so a concurrent writer cannot flip it mid-run
+            # (the PR #47 review race). An explicit flag still wins, and only
+            # an explicitly stated source is forwarded as the stamp (issue
+            # #48: an incidental default-source sync never rewrites the
+            # store's recorded profile). The default CONSTRUCTION source is
+            # the GraphQL bulk source (issue #5); `--source rest` keeps the
+            # plain REST source (now page-streaming). The call goes through
+            # the shared quiet core (issue #31) so the --max-age refresh path
+            # issues exactly the same one sync_repo call.
+            stored = conn.execute(
+                "SELECT include_patches, fetch_source FROM sync_state WHERE repo = ?",
+                (slug,),
+            ).fetchone()
+            stored_patches = bool(stored["include_patches"]) if stored else False
+            stored_source = (
+                stored["fetch_source"] if stored and stored["fetch_source"] else None
+            ) or "graphql"
+            effective_patches = (
+                args.include_patches if args.include_patches else stored_patches
+            )
+            effective_source = getattr(args, "source", None) or stored_source
+            result = _sync_core(
+                conn,
+                slug,
+                force=args.force,
+                include_patches=effective_patches,
+                jsonl_path=jsonl,
+                numbers=numbers,
+                source_name=effective_source,
+                stamp_source=getattr(args, "source", None),
+            )
+        except SyncError as exc:
+            emit_result(
+                args,
+                None,
+                conn=conn,
+                slug=slug,
+                db_path=db_path,
+                error=_error_for("runtime", str(exc)),
+                identity=False,
+            )
+            return 1
+        except Exception as exc:  # recorded by sync_repo; reported, not a traceback
+            emit_result(
+                args,
+                None,
+                conn=conn,
+                slug=slug,
+                db_path=db_path,
+                error=_error_for("runtime", str(exc)),
+                identity=False,
+            )
+            return 1
         fresh = _freshness(conn, slug)
-        conn.close()
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        finally:
+            lock.release_owned()
     data = {k: v for k, v in result.items() if k not in ("repo", "db")}
     emit_result(
         args,
@@ -1514,16 +1696,7 @@ def cmd_item(args: argparse.Namespace) -> int:
     try:
         conn, repo, db_path = _open_for_read(args)
     except _ReadFailure as exc:
-        # Pre-open failures still name what was requested: fall back to the
-        # caller's --repo/--db so the envelope is not null-blind (4.5 review).
-        return emit_failure(
-            args,
-            exc.code,
-            exc.message,
-            slug=repo or getattr(args, "repo", None) or None,
-            db_path=db_path or getattr(args, "db", None),
-            code_key=exc.code_key,
-        )
+        return _emit_read_failure(args, exc, repo, db_path)
     try:
         at: datetime | None = None
         if getattr(args, "as_of", None) is not None and getattr(args, "history", False):
@@ -1788,9 +1961,7 @@ def cmd_changes(args: argparse.Namespace) -> int:
     try:
         conn, repo, db_path = _open_for_read(args, allow_uninitialized=True)
     except _ReadFailure as exc:
-        return emit_failure(args, exc.code, exc.message,
-                            slug=getattr(args, "repo", None),
-                            db_path=getattr(args, "db", None), code_key=exc.code_key)
+        return _emit_read_failure(args, exc, repo, db_path)
     try:
         if not repo:
             return emit_failure(args, 2, "changes requires a repository", slug=repo,
@@ -1881,14 +2052,7 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
     try:
         conn, repo, db_path = _open_for_read(args)
     except _ReadFailure as exc:
-        return emit_failure(
-            args,
-            exc.code,
-            exc.message,
-            slug=repo or getattr(args, "repo", None) or None,
-            db_path=db_path or getattr(args, "db", None),
-            code_key=exc.code_key,
-        )
+        return _emit_read_failure(args, exc, repo, db_path)
     if not repo:
         conn.close()
         return emit_failure(
@@ -2761,14 +2925,7 @@ def _run_read_promote_truncated(
     try:
         conn, repo, db_path = _open_for_read(args)
     except _ReadFailure as exc:
-        return emit_failure(
-            args,
-            exc.code,
-            exc.message,
-            slug=repo or getattr(args, "repo", None) or None,
-            db_path=db_path or getattr(args, "db", None),
-            code_key=exc.code_key,
-        )
+        return _emit_read_failure(args, exc, repo, db_path)
     try:
         data = query_fn(conn, *extra, repo=repo)
         truncated = False
@@ -2990,7 +3147,10 @@ def cmd_init(args: argparse.Namespace) -> int:
             host, slug = remote_info()
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=None)
-    db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
+    try:
+        db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
+    except RepoError as exc:
+        return emit_failure(args, 2, str(exc), slug=slug)
     # Preflight BEFORE any store work (AC3): a missing, unauthenticated, or
     # unreachable gh fails fast with its coded error and never attempts the
     # first sync.
@@ -3339,16 +3499,7 @@ def cmd_sql(args: argparse.Namespace) -> int:
     try:
         conn, repo, db_path = _open_for_read(args)
     except _ReadFailure as exc:
-        # Pre-open failures still name what was requested: fall back to the
-        # caller's --repo/--db so the envelope is not null-blind (4.5 review).
-        return emit_failure(
-            args,
-            exc.code,
-            exc.message,
-            slug=repo or getattr(args, "repo", None) or None,
-            db_path=db_path or getattr(args, "db", None),
-            code_key=exc.code_key,
-        )
+        return _emit_read_failure(args, exc, repo, db_path)
     conn.close()
     try:
         ro_conn = connect_readonly_query(db_path)
@@ -3498,7 +3649,7 @@ def cmd_where(args: argparse.Namespace) -> int:
         # e.g. `where --repo ''` with no --db: no slug, no store to resolve.
         return emit_failure(args, 2, str(exc), slug=repo)
     cwd = Path.cwd()
-    common = git_common_root(cwd)
+    common, legacy_paths, legacy_scan_error = legacy_db_inventory(cwd)
     exists = False
     items = 0
     watermark = None
@@ -3575,7 +3726,8 @@ def cmd_where(args: argparse.Namespace) -> int:
         "items": items,
         "watermark": watermark,
         "complete": complete,
-        "legacy": [str(p) for p in legacy_db_paths(cwd)],
+        "legacy": [str(path) for path in legacy_paths],
+        **({"legacy_scan_error": legacy_scan_error} if legacy_scan_error else {}),
         "serving": str(serving),
         "sync_lock": read_lock_observer(serving),
         "store_error": store_error,
@@ -3592,6 +3744,25 @@ def cmd_where(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    graphify_path = getattr(args, "graphify_path", None)
+    graphify_check = bool(getattr(args, "graphify_check", False))
+    has_graphify_path = (
+        graphify_path is not None and bool(str(graphify_path).strip())
+    )
+    if graphify_check != has_graphify_path:
+        return emit_failure(
+            args,
+            2,
+            "--graphify-check and --graphify-path must be supplied together",
+            code_key="bad_request",
+        )
+    if graphify_check and args.consolidate:
+        return emit_failure(
+            args,
+            2,
+            "--graphify-check cannot be combined with --consolidate",
+            code_key="bad_request",
+        )
     try:
         if args.repo:
             repo, host = validate_slug(args.repo), DEFAULT_HOST
@@ -3611,6 +3782,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             extra_scans=scans,
             consolidate_flag=args.consolidate,
         )
+        if graphify_check:
+            data["graphify"] = inspect_graphify(
+                Path(graphify_path), Path.cwd(), store_db
+            )
+    except GitDiscoveryTimeout as exc:
+        return emit_failure(args, 2, str(exc), slug=repo, db_path=store_db)
     except Exception as exc:
         # A storage fault during report/consolidation is a result object,
         # never a traceback (AGENTS.md: reported, not swallowed; PRR-010).
@@ -3691,7 +3868,10 @@ def cmd_snapshot_publish(args: argparse.Namespace) -> int:
     # the snapshot commands resolve the store exactly like sync and every
     # read command: --db > ZAXBYGRAPH_DB > existing store > legacy in-repo
     # DB > the would-be store path (paths.resolve_db)
-    store_db, _chain = resolve_db(repo, explicit=args.db, host=host)
+    try:
+        store_db, _chain = resolve_db(repo, explicit=args.db, host=host)
+    except RepoError as exc:
+        return emit_failure(args, 2, str(exc), slug=repo)
     # The store's real freshness rides EVERY publish envelope (issue #72
     # C16): stamped BEFORE the operation from a read-only connection, so a
     # refusal (and a success) both say what the store actually holds rather
@@ -3731,7 +3911,10 @@ def cmd_snapshot_pull(args: argparse.Namespace) -> int:
             host, repo = remote_info()
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=None)
-    store_db, _chain = resolve_db(repo, explicit=args.db, host=host)
+    try:
+        store_db, _chain = resolve_db(repo, explicit=args.db, host=host)
+    except RepoError as exc:
+        return emit_failure(args, 2, str(exc), slug=repo)
     # Freshness BEFORE the operation (issue #72 C16): every failure envelope
     # carries what the store held when the pull started -- pull may replace
     # the whole file, so the pre-operation stamp is the only honest one a
@@ -3778,14 +3961,7 @@ def cmd_export_corpus(args: argparse.Namespace) -> int:
     try:
         conn, repo, db_path = _open_for_read(args)
     except _ReadFailure as exc:
-        return emit_failure(
-            args,
-            exc.code,
-            exc.message,
-            slug=repo or getattr(args, "repo", None) or None,
-            db_path=db_path or getattr(args, "db", None),
-            code_key=exc.code_key,
-        )
+        return _emit_read_failure(args, exc, repo, db_path)
     if repo is None:
         # Explicit --repo "" skips every corpus guard in _open_for_read; the
         # corpus is defined per repo, so refuse rather than guess a filter.
@@ -3887,16 +4063,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     try:
         conn, repo, db_path = _open_for_read(args)
     except _ReadFailure as exc:
-        # Pre-open failures still name what was requested: fall back to the
-        # caller's --repo/--db so the envelope is not null-blind (4.5 review).
-        return emit_failure(
-            args,
-            exc.code,
-            exc.message,
-            slug=repo or getattr(args, "repo", None) or None,
-            db_path=db_path or getattr(args, "db", None),
-            code_key=exc.code_key,
-        )
+        return _emit_read_failure(args, exc, repo, db_path)
     try:
         data = export_graph(conn, repo=repo)
         fresh = _freshness(conn, repo)
@@ -3918,16 +4085,7 @@ def cmd_schema(args: argparse.Namespace) -> int:
     try:
         conn, repo, db_path = _open_for_read(args)
     except _ReadFailure as exc:
-        # Pre-open failures still name what was requested: fall back to the
-        # caller's --repo/--db so the envelope is not null-blind (4.5 review).
-        return emit_failure(
-            args,
-            exc.code,
-            exc.message,
-            slug=repo or getattr(args, "repo", None) or None,
-            db_path=db_path or getattr(args, "db", None),
-            code_key=exc.code_key,
-        )
+        return _emit_read_failure(args, exc, repo, db_path)
     try:
         try:
             data = describe_schema(conn, args.table)
@@ -4185,6 +4343,13 @@ def build_parser() -> argparse.ArgumentParser:
                 " (or Ns/Nm/Nh/Nd) via a locked incremental sync; reports"
                 " freshness.refreshed; without the flag reads never write",
             )
+            sp.add_argument(
+                "--wait-timeout",
+                type=_parse_wait_timeout,
+                default=None,
+                metavar="SECONDS",
+                help="Bound the lock wait used by --max-age; requires --max-age",
+            )
 
     sp = sub.add_parser("sync", help="Fetch issues/PRs into the local graph")
     add_common(sp)
@@ -4216,6 +4381,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--wait",
         action="store_true",
         help="Wait for the sync lock instead of returning joined:true",
+    )
+    sp.add_argument(
+        "--wait-timeout",
+        type=_parse_wait_timeout,
+        default=None,
+        metavar="SECONDS",
+        help="Bound the lock wait; requires --wait",
     )
     sp.set_defaults(func=_sync_entry)
 
@@ -4702,6 +4874,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--consolidate",
         action="store_true",
         help="Adopt the freshest complete corpus into the store (copies, never deletes)",
+    )
+    sp.add_argument(
+        "--graphify-check",
+        action="store_true",
+        help="Inspect provenance for an explicitly selected Graphify artifact",
+    )
+    sp.add_argument(
+        "--graphify-path",
+        default=None,
+        metavar="GRAPH.JSON",
+        help="Graphify artifact for --graphify-check",
     )
     sp.set_defaults(func=cmd_doctor)
 

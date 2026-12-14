@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from zaxbygraph import __version__
+from zaxbygraph import __version__, observations
 from zaxbygraph.db import CURRENT_USER_VERSION, _V7_USER_VERSION, _V8_USER_VERSION
 from zaxbygraph.repo import validate_slug
 
@@ -267,6 +267,7 @@ def _coverage(conn: sqlite3.Connection, repo: str | None, user_version: int) -> 
     page_count = conn.execute("PRAGMA page_count").fetchone()[0]
     return {
         "truncation_notes": truncation_notes,
+        "connections": observations.coverage(conn, repo),
         "dropped_fields": dropped_fields,
         "probe_failures": probe_failures,
         "null_v7_rows": null_v7_rows,

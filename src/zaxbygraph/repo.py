@@ -18,9 +18,16 @@ REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 HOST_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9._-]*[a-z0-9_])?$")
 
 DEFAULT_HOST = "github.com"
+GIT_DISCOVERY_TIMEOUT_S = 5.0
 
 
 class RepoError(ValueError):
+    pass
+
+
+class GitDiscoveryTimeout(RepoError):
+    """A bounded Git discovery command exceeded its deadline."""
+
     pass
 
 
@@ -280,9 +287,14 @@ def slug_from_git(cwd: Path | None = None) -> str:
             capture_output=True,
             encoding="utf-8",
             errors="replace",
+            timeout=GIT_DISCOVERY_TIMEOUT_S,
         )
     except FileNotFoundError as exc:
         raise RepoError("git not found; pass --repo OWNER/REPO") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GitDiscoveryTimeout(
+            "git origin lookup timed out; pass --repo OWNER/REPO"
+        ) from exc
     if proc.returncode != 0:
         raise RepoError("no git origin remote; pass --repo OWNER/REPO")
     parsed = _parse_remote_url(proc.stdout)
@@ -305,9 +317,14 @@ def remote_info(cwd: Path | None = None) -> tuple[str, str]:
             capture_output=True,
             encoding="utf-8",
             errors="replace",
+            timeout=GIT_DISCOVERY_TIMEOUT_S,
         )
     except FileNotFoundError as exc:
         raise RepoError("git not found; pass --repo OWNER/REPO") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GitDiscoveryTimeout(
+            "git origin lookup timed out; pass --repo OWNER/REPO"
+        ) from exc
     if proc.returncode != 0:
         raise RepoError("no git origin remote; pass --repo OWNER/REPO")
     info = _parse_remote_info(proc.stdout)
