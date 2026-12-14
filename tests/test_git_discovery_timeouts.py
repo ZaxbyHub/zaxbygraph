@@ -206,5 +206,107 @@ class GitDiscoveryTimeoutTests(unittest.TestCase):
             self.assertEqual(resolve_repo("Acme/Widget", Path("/offline/repo")), "acme/widget")
 
 
+    def test_doctor_consolidation_aborts_before_adopting_when_legacy_scan_times_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cwd = root / "checkout"
+            cwd.mkdir()
+            candidate = root / "scan" / "history.db"
+            candidate.parent.mkdir()
+            candidate.touch()
+            store = root / "store" / "history.db"
+            candidate_entry = {
+                "path": str(candidate),
+                "items": 4,
+                "garbled": 0,
+                "complete": True,
+                "issues_since": "2026-01-01T00:00:00Z",
+                "listing_floor_active": False,
+                "unreadable": False,
+                "_selection_class": "complete",
+                "_selection_key": "2026-01-01T00:00:00Z",
+                "_selection_unknown_watermark": False,
+            }
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                patch.dict("os.environ", {"ZAXBYGRAPH_DB": ""}),
+                patch("zaxbygraph.cli.Path.cwd", return_value=cwd),
+                patch("zaxbygraph.paths.subprocess.run", side_effect=self._expire) as run,
+                patch("zaxbygraph.doctor.inspect", side_effect=[None, candidate_entry]),
+                patch("zaxbygraph.doctor.consolidate", return_value=(4, 0, [])) as adopt,
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                exit_code = main([
+                    "doctor", "--repo", "acme/widget", "--db", str(store),
+                    "--consolidate", "--scan", str(candidate.parent), "--format", "json",
+                ])
+
+            self.assertEqual(exit_code, 2)
+            payload = json.loads(stdout.getvalue())
+            self.assertIs(payload["ok"], False)
+            self.assertEqual(payload["error"]["code"], "bad_request")
+            self.assertIn("timed out", payload["error"]["message"])
+            self.assertIn("retry", payload["error"]["message"])
+            self.assertEqual(payload["db"], str(store))
+            adopt.assert_not_called()
+            self.assertFalse(store.parent.exists())
+            _assert_finite_timeout(self, run.call_args.kwargs.get("timeout"))
+
+    def test_doctor_reports_partial_legacy_inventory_without_consolidating(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "explicit.db"
+            candidate = store.parent / "scan.db"
+            candidate.touch()
+            stdout = io.StringIO()
+            with (
+                patch("zaxbygraph.paths.subprocess.run", side_effect=self._expire),
+                patch("zaxbygraph.doctor.scan_skill_copies", return_value={}),
+                redirect_stdout(stdout),
+                redirect_stderr(io.StringIO()),
+            ):
+                exit_code = main([
+                    "doctor", "--repo", "acme/widget", "--db", str(store),
+                    "--scan", str(candidate), "--format", "json",
+                ])
+            self.assertEqual(exit_code, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["db"], str(store))
+            self.assertIn("timed out", payload["data"]["legacy_scan_error"])
+            self.assertIn(str(candidate), [row["path"] for row in payload["data"]["scanned"]])
+            self.assertFalse(store.exists())
+
+    def test_where_reports_unknown_legacy_inventory_on_timeout_with_explicit_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cwd = root / "checkout"
+            cwd.mkdir()
+            selected = root / "explicit.db"
+            stdout = io.StringIO()
+            with (
+                patch.dict("os.environ", {"ZAXBYGRAPH_DB": ""}),
+                patch("zaxbygraph.cli.Path.cwd", return_value=cwd),
+                patch("zaxbygraph.paths.subprocess.run", side_effect=self._expire) as run,
+                redirect_stdout(stdout),
+                redirect_stderr(io.StringIO()),
+            ):
+                exit_code = main([
+                    "where", "--repo", "acme/widget", "--db", str(selected),
+                    "--format", "json",
+                ])
+
+            self.assertEqual(exit_code, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["db"], str(selected))
+            self.assertEqual(payload["data"]["serving"], str(selected))
+            self.assertIn("timed out", payload["data"]["legacy_scan_error"])
+            self.assertEqual(run.call_count, 1)
+            for call in run.call_args_list:
+                _assert_finite_timeout(self, call.kwargs.get("timeout"))
+
+
 if __name__ == "__main__":
     unittest.main()

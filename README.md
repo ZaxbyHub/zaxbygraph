@@ -249,6 +249,9 @@ actually use (they differ while a legacy DB is being served);
 a dead machine (different host) is never stolen; delete
 `<db>.sync.lock` by hand to clear it. `doctor --db` overrides the
 consolidation DESTINATION (the store), not the scan sources.
+When finding the main worktree times out, read-only `where` and `doctor`
+report `legacy_scan_error` and include the paths they did find.
+Consolidation refuses to select a candidate until legacy discovery succeeds.
 Doctor also reports the runtime SQLite library version and a read-only
 `journal_mode` for every inspected candidate. Its WAL-reset advisory links to
 the upstream matrix and is deliberately only a recovery-planning hint: a

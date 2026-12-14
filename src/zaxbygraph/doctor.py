@@ -65,7 +65,8 @@ from zaxbygraph.db import (
     open_existing,
 )
 from zaxbygraph.sync import acquire_sync_lock
-from zaxbygraph.paths import legacy_db_paths
+from zaxbygraph.paths import legacy_db_inventory, legacy_db_paths
+from zaxbygraph.repo import GitDiscoveryTimeout
 from zaxbygraph.skill import scan_skill_copies
 from zaxbygraph.store import recount
 
@@ -536,10 +537,14 @@ _ADOPTED_TABLES = frozenset(
 )
 
 
-def candidates(cwd: Path | None, extra_scans: list[Path]) -> list[Path]:
+def candidates(
+    cwd: Path | None, extra_scans: list[Path], *, legacy_paths: list[Path] | None = None,
+) -> list[Path]:
     """Repo-local legacy DBs plus every history.db under the --scan dirs."""
     found: list[Path] = []
-    for path in [*legacy_db_paths(cwd), *extra_scans]:
+    if legacy_paths is None:
+        legacy_paths = legacy_db_paths(cwd)
+    for path in [*legacy_paths, *extra_scans]:
         if path.is_dir():
             for hit in sorted(path.rglob("history.db")):
                 if hit.is_file() and hit not in found:
@@ -2290,6 +2295,11 @@ def doctor(
     consolidate_flag: bool = False,
 ) -> dict:
     """Report (and optionally consolidate) legacy DBs for one slug."""
+    _, legacy_paths, legacy_scan_error = legacy_db_inventory(cwd)
+    if consolidate_flag and legacy_scan_error:
+        raise GitDiscoveryTimeout(
+            f"{legacy_scan_error}; retry consolidation once Git discovery succeeds"
+        )
     repo_l = repo.lower()
     scanned: list[dict] = []
     adopted: str | None = None
@@ -2324,7 +2334,7 @@ def doctor(
         else ""
     )
     destination_items = 0 if destination is None else destination["items"]
-    for path in candidates(cwd, extra_scans or []):
+    for path in candidates(cwd, extra_scans or [], legacy_paths=legacy_paths):
         try:
             is_destination = path.samefile(store_db)
         except FileNotFoundError:
@@ -2532,5 +2542,6 @@ def doctor(
         "tables_preserved": sorted(tables_preserved),
         "sqlite": sqlite_recovery_diagnostics(),
         "scanned": scanned,
+        **({"legacy_scan_error": legacy_scan_error} if legacy_scan_error else {}),
         "skill_copies": skill_copies,
     }

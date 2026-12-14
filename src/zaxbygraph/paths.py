@@ -41,10 +41,9 @@ def git_common_root(
             gitdir = (base / gitdir).resolve()
     except subprocess.TimeoutExpired as exc:
         if fail_on_timeout:
-            raise RepoError(
+            raise GitDiscoveryTimeout(
                 f"Git timed out after {GIT_DISCOVERY_TIMEOUT_S:g} seconds while locating "
-                "the main worktree legacy database; pass --db PATH to select the "
-                "intended database."
+                "the main worktree legacy database"
             ) from exc
         return None
     except (OSError, subprocess.SubprocessError):
@@ -60,29 +59,32 @@ def _legacy_candidates(root: Path) -> list[Path]:
     return [root / ".zaxbygraph" / "history.db", root / ".swarm" / "zaxbygraph" / "history.db"]
 
 
-def legacy_db_paths(
-    cwd: Path | None = None, *, fail_on_timeout: bool = False
-) -> list[Path]:
-    """Existing per-checkout DBs under the MAIN worktree (and cwd when it is
-    a different checkout of the same repo). Resolution reads them for
-    migration continuity; `doctor` reports and consolidates them.
-
-    Resolution can fail closed if Git cannot identify the main worktree before
-    choosing between the shared legacy corpus and a new user-level database.
-    """
-    found: list[Path] = []
-    roots: list[Path] = []
-    common = git_common_root(cwd, fail_on_timeout=fail_on_timeout)
-    if common is not None:
-        roots.append(common)
+def legacy_db_inventory(cwd: Path | None = None) -> tuple[Path | None, list[Path], str | None]:
+    """Return the main worktree, known legacy DB paths and any discovery uncertainty."""
+    discovery_error = None
+    try:
+        common = git_common_root(cwd, fail_on_timeout=True)
+    except GitDiscoveryTimeout as exc:
+        common = None
+        discovery_error = str(exc)
     here = (cwd or Path.cwd()).resolve()
-    if common is None or here != common:
-        roots.append(here)
+    roots = [here] if common is None or common == here else [common, here]
+    found: list[Path] = []
     for root in roots:
         for candidate in _legacy_candidates(root):
             if candidate.exists() and candidate not in found:
                 found.append(candidate)
-    return found
+    return common, found, discovery_error
+
+
+def legacy_db_paths(
+    cwd: Path | None = None, *, fail_on_timeout: bool = False
+) -> list[Path]:
+    """Existing legacy DBs under the main and current worktrees."""
+    _, paths, error = legacy_db_inventory(cwd)
+    if error and fail_on_timeout:
+        raise GitDiscoveryTimeout(f"{error}; pass --db PATH to select the intended database")
+    return paths
 
 
 def store_root() -> Path:

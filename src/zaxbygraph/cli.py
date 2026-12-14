@@ -34,8 +34,7 @@ from zaxbygraph.github import GhApiSource as GhRestSource
 from zaxbygraph.graphql import GraphQLSource as GhApiSource
 from zaxbygraph.paths import (
     default_jsonl_dir,
-    git_common_root,
-    legacy_db_paths,
+    legacy_db_inventory,
     resolve_db,
     store_db_path,
 )
@@ -65,7 +64,7 @@ from zaxbygraph.query import (
     UnknownFilePathError,
     what_closed,
 )
-from zaxbygraph.repo import DEFAULT_HOST, RepoError, remote_info, validate_slug
+from zaxbygraph.repo import DEFAULT_HOST, GitDiscoveryTimeout, RepoError, remote_info, validate_slug
 from zaxbygraph.resolve import NoCorpusError, list_references, parse_reference, resolve_reference
 from zaxbygraph.schema_notes import describe_schema
 from zaxbygraph.sync import (
@@ -3650,7 +3649,7 @@ def cmd_where(args: argparse.Namespace) -> int:
         # e.g. `where --repo ''` with no --db: no slug, no store to resolve.
         return emit_failure(args, 2, str(exc), slug=repo)
     cwd = Path.cwd()
-    common = git_common_root(cwd)
+    common, legacy_paths, legacy_scan_error = legacy_db_inventory(cwd)
     exists = False
     items = 0
     watermark = None
@@ -3727,7 +3726,8 @@ def cmd_where(args: argparse.Namespace) -> int:
         "items": items,
         "watermark": watermark,
         "complete": complete,
-        "legacy": [str(p) for p in legacy_db_paths(cwd)],
+        "legacy": [str(path) for path in legacy_paths],
+        **({"legacy_scan_error": legacy_scan_error} if legacy_scan_error else {}),
         "serving": str(serving),
         "sync_lock": read_lock_observer(serving),
         "store_error": store_error,
@@ -3786,6 +3786,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             data["graphify"] = inspect_graphify(
                 Path(graphify_path), Path.cwd(), store_db
             )
+    except GitDiscoveryTimeout as exc:
+        return emit_failure(args, 2, str(exc), slug=repo, db_path=store_db)
     except Exception as exc:
         # A storage fault during report/consolidation is a result object,
         # never a traceback (AGENTS.md: reported, not swallowed; PRR-010).
