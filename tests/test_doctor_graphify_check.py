@@ -92,7 +92,7 @@ class DoctorGraphifyCheckTests(unittest.TestCase):
                 "--repo", "acme/graphify-check",
                 "--db", str(selected_db),
                 "--graphify-check",
-                "--graphify-path", str(graph_path),
+                "--graphify-path", str(graph_dir / ".." / graph_dir.name / graph_path.name),
                 "--format", "json",
             ]
             output = io.StringIO()
@@ -115,12 +115,12 @@ class DoctorGraphifyCheckTests(unittest.TestCase):
             self.assertTrue(payload["ok"], payload)
             self.assertEqual(payload["db"], str(selected_db))
             graphify = payload["data"]["graphify"]
-            self.assertEqual(graphify["path"], str(graph_path))
+            self.assertEqual(graphify["path"], str(graph_path.resolve()))
             self.assertEqual(graphify["artifact_commit"], "0123456789ab")
             self.assertEqual(graphify["checkout_commit"], checkout_commit)
             self.assertTrue(graphify["stale"])
             self.assertEqual(graphify["graphify_version"], "0.9.129")
-            self.assertEqual(graphify["db"], str(selected_db))
+            self.assertEqual(graphify["db"], str(selected_db.resolve()))
             self.assertEqual(graphify["schema_version"], CURRENT_USER_VERSION)
             self.assertEqual(graphify["tool_version"], __version__)
             self.assertEqual(default_reads, [])
