@@ -46,3 +46,35 @@ class TargetRefreshReceiptTest(TempDBTest):
             "SELECT src_id,rel,dst_id,source FROM edges"
         )}
         self.assertTrue(set(protected) <= remaining)
+
+    def test_fallback_reports_confirmed_gone_and_unknown_numbers_separately(self):
+        self.src.add_issue(issue(1))
+        self.sync()
+        self.src.issues.clear()
+
+        result = sync_repo(self.conn, self.src, REPO, numbers=[1, 2])
+
+        self.assertEqual(result["target_refresh"]["unavailable"], [1])
+        self.assertEqual(result["target_refresh"]["unresolved"], [2])
+        self.assertEqual(
+            self.conn.execute("SELECT state FROM items WHERE repo=? AND number=1", (REPO,)).fetchone()[0],
+            "deleted",
+        )
+
+    def test_fallback_keeps_missing_items_unresolved_when_listing_is_malformed(self):
+        self.src.add_issue(issue(1))
+        self.sync()
+        malformed = issue(2)
+        del malformed["number"]
+
+        class MalformedListingSource(FakeGitHubSource):
+            def list_issues(self, since):
+                yield malformed
+
+        result = sync_repo(self.conn, MalformedListingSource(), REPO, numbers=[1])
+        self.assertEqual(result["target_refresh"]["unavailable"], [])
+        self.assertEqual(result["target_refresh"]["unresolved"], [1])
+        self.assertEqual(
+            self.conn.execute("SELECT state FROM items WHERE repo=? AND number=1", (REPO,)).fetchone()[0],
+            "open",
+        )

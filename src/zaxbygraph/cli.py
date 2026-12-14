@@ -1424,7 +1424,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
             host, slug = remote_info()
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=None)
-    db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
+    try:
+        db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
+    except RepoError as exc:
+        return emit_failure(args, 2, str(exc), slug=slug)
     wait = bool(getattr(args, "wait", False))
     wait_timeout = getattr(args, "wait_timeout", None)
     if wait_timeout is not None and not wait:
@@ -3145,7 +3148,10 @@ def cmd_init(args: argparse.Namespace) -> int:
             host, slug = remote_info()
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=None)
-    db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
+    try:
+        db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
+    except RepoError as exc:
+        return emit_failure(args, 2, str(exc), slug=slug)
     # Preflight BEFORE any store work (AC3): a missing, unauthenticated, or
     # unreachable gh fails fast with its coded error and never attempts the
     # first sync.
@@ -3860,7 +3866,10 @@ def cmd_snapshot_publish(args: argparse.Namespace) -> int:
     # the snapshot commands resolve the store exactly like sync and every
     # read command: --db > ZAXBYGRAPH_DB > existing store > legacy in-repo
     # DB > the would-be store path (paths.resolve_db)
-    store_db, _chain = resolve_db(repo, explicit=args.db, host=host)
+    try:
+        store_db, _chain = resolve_db(repo, explicit=args.db, host=host)
+    except RepoError as exc:
+        return emit_failure(args, 2, str(exc), slug=repo)
     # The store's real freshness rides EVERY publish envelope (issue #72
     # C16): stamped BEFORE the operation from a read-only connection, so a
     # refusal (and a success) both say what the store actually holds rather
@@ -3900,7 +3909,10 @@ def cmd_snapshot_pull(args: argparse.Namespace) -> int:
             host, repo = remote_info()
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=None)
-    store_db, _chain = resolve_db(repo, explicit=args.db, host=host)
+    try:
+        store_db, _chain = resolve_db(repo, explicit=args.db, host=host)
+    except RepoError as exc:
+        return emit_failure(args, 2, str(exc), slug=repo)
     # Freshness BEFORE the operation (issue #72 C16): every failure envelope
     # carries what the store held when the pull started -- pull may replace
     # the whole file, so the pre-operation stamp is the only honest one a

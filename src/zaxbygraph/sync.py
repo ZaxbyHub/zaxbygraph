@@ -1135,6 +1135,7 @@ def _numbered_payloads(
                 jsonl_handle, n, _stored_list_raw(conn, repo, n), gone_note
             )
             _mark_gone(conn, repo, n, "deleted", gone_note)
+            state["target_unavailable"].add(n)
         elif exists:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1247,7 +1248,9 @@ def _retry_torn_pending(
                 # Issue #88: validate immediately before ingest on the torn
                 # retry path too. The pending row keeps the durable debt; the
                 # floor + error keep the run from certifying completeness.
-                _record_malformed_row(conn, repo, reason, row, run_floor)
+                _record_malformed_row(
+                    conn, repo, reason, row, run_floor, unobserved_number=n,
+                )
                 malformed_seen = True
                 continue
         if not isinstance(row, dict):
@@ -1267,6 +1270,7 @@ def _retry_torn_pending(
                              " listing row",
                         status=None,
                     )
+                    record_unavailable_connections(conn, repo, n)
                     conn.commit()
                 except Exception:
                     conn.rollback()
@@ -2099,7 +2103,7 @@ def sync_repo(
                                 # pin from the beginning like the exact-number
                                 # seam; an ordinary run uses its stable start.
                                 None if numbers is not None else since,
-                                unobserved_number=number if target_numbers is not None else None,
+                                unobserved_number=number,
                             )
                             malformed_seen = True
                             continue
@@ -2290,8 +2294,6 @@ def sync_repo(
                                             " the item is pending retry"
                                         ),
                                     )
-                                    if target_numbers is not None:
-                                        record_unavailable_connections(conn, repo, number)
                                     conn.commit()
                                 except Exception:
                                     conn.rollback()
@@ -2317,6 +2319,7 @@ def sync_repo(
                                 _record_malformed_row(
                                     conn, repo, refreshed_reason, list_raw,
                                     None if numbers is not None else since,
+                                    unobserved_number=number,
                                 )
                                 malformed_seen = True
                                 last_number = number

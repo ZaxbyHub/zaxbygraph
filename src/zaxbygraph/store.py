@@ -1346,6 +1346,9 @@ def write_pending(
                 " ON CONFLICT(repo, number, reason) DO NOTHING",
                 (repo, n, reason, stamp),
             )
+            if reason == "torn":
+                # A retry obligation and stale evidence must be visible together.
+                record_unavailable_connections(conn, repo, n)
         conn.commit()
     except Exception:
         conn.rollback()

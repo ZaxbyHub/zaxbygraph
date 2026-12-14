@@ -62,7 +62,7 @@ class VerificationSummaryTests(unittest.TestCase):
                 },
             )
         finally:
-            shutil.rmtree(td, ignore_errors=True)
+            shutil.rmtree(td)
 
     def test_sample_comparison_failure_preserves_destination_digest(self) -> None:
         td = Path(tempfile.mkdtemp(prefix="verify-digest_"))
@@ -113,7 +113,7 @@ class VerificationSummaryTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "verify_failed")
             self.assertEqual(corpus_digest(destination), digest_before)
         finally:
-            shutil.rmtree(td, ignore_errors=True)
+            shutil.rmtree(td)
 
 
 if __name__ == "__main__":
