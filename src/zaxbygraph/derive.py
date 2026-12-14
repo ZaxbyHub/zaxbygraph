@@ -3334,6 +3334,7 @@ def _bundle(
     bundles_payload: list[dict] = []
     unbundled_reason: dict[int, str] = {}
     missing_prerequisites = "open prerequisites not in the same bundle"
+    membership_cap = "membership cap (reached target size)"
 
     def _nonhub(paths: set[str]) -> set[str]:
         # Hub files are exempt from cross-bundle disjointness (issue #69
@@ -3367,7 +3368,10 @@ def _bundle(
             candidates = []
             for n in waiting:
                 if n in relaxed and not open_blockers[n] <= seated_numbers:
-                    unbundled_reason.setdefault(n, missing_prerequisites)
+                    # The previous group's size says nothing about eligibility
+                    # in this group.
+                    if unbundled_reason.get(n) in (None, membership_cap):
+                        unbundled_reason[n] = missing_prerequisites
                 else:
                     candidates.append(n)
             if not candidates:
@@ -3405,6 +3409,8 @@ def _bundle(
                     sum(affinities) / len(affinities) if affinities else 0.0
                 )
                 if mean_affinity <= 0:
+                    if unbundled_reason.get(cand) == missing_prerequisites:
+                        unbundled_reason[cand] = "below affinity floor"
                     continue
                 # Cohesion stop (issue #69 AC4): growth stops when the next
                 # candidate's MEAN affinity falls below cohesion_fraction x
@@ -3472,7 +3478,7 @@ def _bundle(
             # Normal exit: the group grew to size_max — the common case —
             # and must not inherit a stale "pool exhausted" default
             # (pr45 review K06).
-            why = "membership cap (reached target size)"
+            why = membership_cap
         if why is None:  # pragma: no cover - the loop always sets or breaks
             why = "pool exhausted"
         if len(group) >= size_min:
@@ -3485,6 +3491,17 @@ def _bundle(
             )
             used |= set(group)
             used_files |= _nonhub(group_files)
+            if why == membership_cap:
+                # The last seat may have admitted a prerequisite without
+                # leaving an iteration to reconsider its dependent.
+                for n in available:
+                    if (
+                        n in relaxed
+                        and n not in seated_numbers
+                        and open_blockers[n] <= seated_numbers
+                        and unbundled_reason.get(n) in (None, missing_prerequisites)
+                    ):
+                        unbundled_reason[n] = membership_cap
         else:
             skipped.add(current_seed)
             # CSX-1 last-failure-wins, seed path: a seed that genuinely
@@ -3496,6 +3513,8 @@ def _bundle(
             # candidate-stage reason (e.g. the per-pair floor) stays the
             # more informative verdict; it is the fallback only.
             seed_why = why or "no qualifying partner"
+            if seed_why == missing_prerequisites:
+                seed_why = f"not enough eligible partners ({missing_prerequisites})"
             if seed_why == "pool exhausted":
                 unbundled_reason.setdefault(current_seed, seed_why)
             else:

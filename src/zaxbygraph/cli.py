@@ -4475,7 +4475,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--count", type=int, default=5, help="Maximum bundles (default 5)")
     sp.add_argument(
         "--pool", default=None, metavar="N,M",
-        help="Restrict the pool to these issue numbers, including relaxed members",
+        help=(
+            "Restrict all bundle members, including relaxed members, to these "
+            "issue numbers"
+        ),
     )
     sp.add_argument(
         "--exclude", default=None, metavar="N,M",

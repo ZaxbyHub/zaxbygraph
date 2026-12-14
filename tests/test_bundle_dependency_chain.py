@@ -18,12 +18,12 @@ class _BundleCase(fixtures._StoreTestCase):
             fixtures._insert_edge(conn, fixtures.REPO, dependent, "blocked_by", prerequisite)
         conn.commit()
 
-    def run_bundle(self):
+    def run_bundle(self, *flags):
         output = io.StringIO()
         with redirect_stdout(output):
             rc = main([
                 "bundle", "--repo", fixtures.REPO, "--db", str(self.db_path),
-                "--format", "compact", "--count", "2",
+                "--format", "compact", "--count", "2", *flags,
             ])
         self.assertEqual(rc, 0)
         envelope = json.loads(output.getvalue())
@@ -62,3 +62,57 @@ class DependencyCycleTests(_BundleCase):
         returned = {number for bundle in data["bundles"] for number in bundle["order"]}
         self.assertTrue({401, 402, 403} & returned)
         self.assertFalse({404, 405} & returned)
+
+
+class UngatedSeedReasonTests(_BundleCase):
+    edges = ((405, 401),)
+
+    def test_seed_reason_describes_missing_partners(self):
+        data = self.run_bundle("--pool", "401,404,405", "--size", "2-2")
+        self.assertEqual(data["bundles"], [])
+        reasons = {row["number"]: row["reason"] for row in data["unbundled"]}
+        self.assertEqual(
+            reasons[404],
+            "not enough eligible partners (open prerequisites not in the same bundle)",
+        )
+        self.assertEqual(
+            reasons[405], "below affinity floor (no anchored pair with every member)"
+        )
+
+
+class EligibleMemberReasonTests(_BundleCase):
+    edges = ((403, 402),)
+
+    def test_member_reports_size_cap_when_seating_its_blocker_fills_the_bundle(self):
+        data = self.run_bundle("--pool", "401,402,403", "--size", "2-2")
+        self.assertEqual([bundle["order"] for bundle in data["bundles"]], [[401, 402]])
+        self.assertEqual(data["unbundled"], [
+            {"number": 403, "reason": "membership cap (reached target size)"},
+        ])
+
+    def test_same_member_joins_when_the_bundle_has_room(self):
+        data = self.run_bundle("--pool", "401,402,403", "--size", "2-3")
+        self.assertEqual([bundle["order"] for bundle in data["bundles"]], [[401, 402, 403]])
+        self.assertEqual(data["unbundled"], [])
+
+    def test_another_bundle_checks_its_own_prerequisites(self):
+        data = self.run_bundle("--pool", "401,402,403,404,405", "--size", "2-2")
+        self.assertEqual(
+            [bundle["order"] for bundle in data["bundles"]], [[401, 402], [404, 405]]
+        )
+        self.assertEqual(data["unbundled"], [
+            {"number": 403, "reason": "open prerequisites not in the same bundle"},
+        ])
+
+
+class UndersizedGroupReasonTests(_BundleCase):
+    edges = ((406, 401),)
+
+    def test_seed_can_have_a_partner_and_still_need_more(self):
+        data = self.run_bundle("--pool", "401,402,403,404,405,406", "--size", "3-3")
+        self.assertEqual([bundle["order"] for bundle in data["bundles"]], [[401, 402, 403]])
+        reasons = {row["number"]: row["reason"] for row in data["unbundled"]}
+        self.assertEqual(
+            reasons[404],
+            "not enough eligible partners (open prerequisites not in the same bundle)",
+        )
