@@ -152,7 +152,8 @@ class Renames:
             ties = conn.execute(
                 f"WITH b(path, branch, stamp, number) AS (VALUES {values})"
                 " SELECT b.path, b.branch, b.stamp, i.number"
-                " FROM b CROSS JOIN pr_files f ON f.path=b.path AND f.repo=?"
+                " FROM b CROSS JOIN pr_files f INDEXED BY idx_pr_files_path"
+                " ON f.path=b.path AND f.repo=?"
                 " CROSS JOIN items i ON i.repo=f.repo AND i.number=f.number"
                 " WHERE i.kind='pr' AND i.base_ref=b.branch AND i.merged_at=b.stamp"
                 " AND i.number<>b.number LIMIT ?",

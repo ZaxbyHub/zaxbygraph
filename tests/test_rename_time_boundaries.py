@@ -11,6 +11,26 @@ from zaxbygraph.renames import Renames
 
 
 class RenameTimeBoundaryTests(TempDBTest):
+    def test_boundary_tie_lookup_seeks_by_path(self) -> None:
+        _record_pr(self.conn, REPO, 748, 10, [_file("A.py")])
+        _record_pr(self.conn, REPO, 749, 20, [_file("B.py", previous="A.py")])
+        statements = []
+        self.conn.set_trace_callback(statements.append)
+        try:
+            Renames(self.conn, REPO)
+        finally:
+            self.conn.set_trace_callback(None)
+        boundary_lookup, = [
+            sql for sql in statements if sql.startswith("WITH b(path, branch, stamp, number)")
+        ]
+        plan = [
+            row[3] for row in self.conn.execute("EXPLAIN QUERY PLAN " + boundary_lookup)
+        ]
+        self.assertTrue(
+            any("idx_pr_files_path" in detail and "path=?" in detail for detail in plan),
+            plan,
+        )
+
     def test_reads_do_not_end_caller_transaction(self) -> None:
         _record_pr(self.conn, REPO, 748, 10, [_file("A.py")])
         self.conn.execute("UPDATE items SET title='pending' WHERE repo=? AND number=748", (REPO,))

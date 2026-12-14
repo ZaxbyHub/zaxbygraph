@@ -28,6 +28,7 @@ class GraphQLRenameSource(FakeGitHubSource):
         super().__init__()
         self.graph_files: dict[int, list[dict]] = {}
         self.incomplete_graph_files: set[int] = set()
+        self.missing_graph_revision: set[int] = set()
         self.rest_files: dict[int, list[dict]] = {}
         self.failing_file_fetches: set[int] = set()
         self.file_fetches: list[int] = []
@@ -44,27 +45,29 @@ class GraphQLRenameSource(FakeGitHubSource):
         result = {}
         for item in items:
             number = int(item["number"])
+            if number not in self.pulls:
+                continue
             nodes = self.graph_files.get(
                 number,
                 [{"path": "new.py", "changeType": "RENAMED", "additions": 1, "deletions": 1}],
             )
             pull_raw = self.pulls[number]
-            result[number] = mapper._children_from_node(
-                {
-                    "number": number,
-                    "baseRefName": pull_raw["base"]["ref"],
-                    "baseRefOid": pull_raw["base"]["sha"],
-                    "headRefName": pull_raw["head"]["ref"],
-                    "headRefOid": pull_raw["head"]["sha"],
-                    "mergedAt": pull_raw["merged_at"],
-                    "updatedAt": pull_raw["updated_at"],
-                    "changedFiles": pull_raw["changed_files"],
-                    "files": _connection(
-                        nodes, incomplete=number in self.incomplete_graph_files
-                    ),
-                },
-                kind="pr",
-            )
+            node = {
+                "number": number,
+                "baseRefName": pull_raw["base"]["ref"],
+                "baseRefOid": pull_raw["base"]["sha"],
+                "headRefName": pull_raw["head"]["ref"],
+                "headRefOid": pull_raw["head"]["sha"],
+                "mergedAt": pull_raw["merged_at"],
+                "updatedAt": pull_raw["updated_at"],
+                "changedFiles": pull_raw["changed_files"],
+                "files": _connection(
+                    nodes, incomplete=number in self.incomplete_graph_files
+                ),
+            }
+            if number in self.missing_graph_revision:
+                del node["headRefOid"]
+            result[number] = mapper._children_from_node(node, kind="pr")
         return result
 
     def list_pr_files(self, number: int) -> list[dict]:
@@ -233,6 +236,41 @@ class GraphQLRenameEnrichmentTests(TempDBTest):
         )
         self.assertEqual(
             self.conn.execute("SELECT issues_since FROM sync_state").fetchone()[0], ts(10)
+        )
+
+    def test_missing_graphql_oid_resolves_required_files_from_rest_only(self) -> None:
+        source = GraphQLRenameSource()
+        self._add_pr(source, 601, 10, [
+            dict(pr_file("new.py"), status="renamed", previous_filename="rest-old.py"),
+            pr_file("rest-only.py"),
+        ])
+        source.pulls[601]["changed_files"] = 2
+        source.graph_files[601] = [
+            {"path": "graphql-prefix.py", "changeType": "RENAMED", "additions": 1,
+             "deletions": 1},
+        ]
+        source.incomplete_graph_files.add(601)
+        source.missing_graph_revision.add(601)
+        source.add_issue(issue(602, updated_at=ts(20)))
+        source.rest_files[601] = source.files[601][:1]
+        with self.assertRaisesRegex(SyncError, "REST file continuation is incomplete"):
+            sync_repo(self.conn, source, REPO)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM pr_files").fetchone()[0], 0)
+        self.assertIsNone(
+            self.conn.execute("SELECT issues_since FROM sync_state").fetchone()[0]
+        )
+
+        del source.rest_files[601]
+        sync_repo(self.conn, source, REPO)
+        self.assertEqual(source.file_fetches, [601, 601])
+        self.assertEqual(
+            [tuple(row) for row in self.conn.execute(
+                "SELECT path, previous_path FROM pr_files ORDER BY path"
+            )],
+            [("new.py", "rest-old.py"), ("rest-only.py", None)],
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT issues_since FROM sync_state").fetchone()[0], ts(20)
         )
 
     def test_partial_enrichment_retains_known_lineage_and_marks_fresh_path_unknown(self) -> None:

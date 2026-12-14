@@ -663,13 +663,17 @@ def _resolve_children(
             carried = list(provided_section)
             carried_valid = _valid_file_inventory(carried)
             revision = _file_revision(pull_raw)
+            rest_only = provided_flagged and revision is None
             rest_files = []
+            rest_pull = None
             try:
-                if revision is not None and _file_revision(source.get_pull(number)) == revision:
-                    rest_files = list(source.list_pr_files(number))
-                    revision_matches = _file_revision(source.get_pull(number)) == revision
-                else:
-                    revision_matches = False
+                revision_matches = False
+                if revision is not None or rest_only:
+                    rest_pull = source.get_pull(number)
+                    rest_revision = _file_revision(rest_pull)
+                    if rest_revision is not None and (rest_only or rest_revision == revision):
+                        rest_files = list(source.list_pr_files(number))
+                        revision_matches = _file_revision(source.get_pull(number)) == rest_revision
                 if not revision_matches:
                     if provided_flagged:
                         raise SyncError(f"PR #{number} file continuation: revision could not be verified")
@@ -690,6 +694,18 @@ def _resolve_children(
                     raise
                 rest_files = []
             rest_valid = _valid_file_inventory(rest_files)
+            if rest_only:
+                # A capability-masked GraphQL prefix cannot be joined to
+                # REST. Use one verified REST pull and its complete inventory.
+                changed = rest_pull.get("changed_files")
+                if (
+                    not rest_valid or len(rest_files) >= 3000
+                    or type(changed) is not int or changed != len(rest_files)
+                ):
+                    raise SyncError(f"PR #{number} REST file continuation is incomplete")
+                pull_raw = rest_pull
+                carried = []
+                carried_valid = True
             rest_by_path = {
                 rec["filename"]: {key: value for key, value in rec.items() if key != "patch"}
                 for rec in reconcile_file_duplicates([

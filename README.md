@@ -1086,7 +1086,9 @@ ambiguous transitions, retained earlier origins, or query limits where applicabl
 base branches have separate evidence. Unmerged file touches stay literal.
 When GraphQL omits a former path, sync checks the PR's base and head revisions
 before and after the REST file lookup. Changed or missing revision information
-leaves the origin unresolved or stops a required continuation for retry.
+leaves optional origins unresolved. When a truncated GraphQL response lacks
+revision fields, sync uses a complete REST inventory with matching before-and-after
+REST pull revisions. An unverified required continuation stops for retry.
 GitHub does not provide an immutable snapshot of that paginated file response.
 Existing rows keep unknown former
 names until those PRs are synced again. Use `sync --numbers N` for known PRs.
