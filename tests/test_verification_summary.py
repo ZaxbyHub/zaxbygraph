@@ -20,8 +20,8 @@ from zaxbygraph.snapshot import (
 
 class VerificationSummaryTests(unittest.TestCase):
     def test_pull_reports_changed_and_unavailable_samples_separately(self) -> None:
-        td = Path(tempfile.mkdtemp(prefix="verify-summary_"))
-        try:
+        with tempfile.TemporaryDirectory(prefix="verify-summary_") as name:
+            td = Path(name)
             db, seeded = _build_store(td, return_source=True)
             bare = _bare(td)
             publish(db, str(bare), publisher="verify-summary")
@@ -61,12 +61,10 @@ class VerificationSummaryTests(unittest.TestCase):
                     "skipped": 1,
                 },
             )
-        finally:
-            shutil.rmtree(td)
 
     def test_sample_comparison_failure_preserves_destination_digest(self) -> None:
-        td = Path(tempfile.mkdtemp(prefix="verify-digest_"))
-        try:
+        with tempfile.TemporaryDirectory(prefix="verify-digest_") as name:
+            td = Path(name)
             db, seeded = _build_store(td, return_source=True)
             bare = _bare(td)
             publish(db, str(bare), publisher="verify-digest")
@@ -112,8 +110,6 @@ class VerificationSummaryTests(unittest.TestCase):
 
             self.assertEqual(raised.exception.code, "verify_failed")
             self.assertEqual(corpus_digest(destination), digest_before)
-        finally:
-            shutil.rmtree(td)
 
 
 if __name__ == "__main__":
