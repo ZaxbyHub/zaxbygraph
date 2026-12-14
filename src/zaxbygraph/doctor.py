@@ -745,6 +745,7 @@ def inspect_graphify(artifact: Path, cwd: Path, store_db: Path) -> dict:
     result: dict[str, object] = {
         "path": str(artifact_path),
         "artifact_commit": None,
+        "report_commit": None,
         "checkout_commit": None,
         "stale": None,
         "graphify_version": None,
@@ -786,37 +787,34 @@ def inspect_graphify(artifact: Path, cwd: Path, store_db: Path) -> dict:
                     "Graphify git_commit metadata is not a supported hexadecimal SHA"
                 )
             result["artifact_commit"] = artifact_commit.lower()
-        else:
-            report = artifact_path.parent / "GRAPH_REPORT.md"
+        report = artifact_path.parent / "GRAPH_REPORT.md"
+        try:
             try:
-                try:
-                    report_stat = report.stat()
-                except FileNotFoundError:
-                    report_stat = None
-                if report_stat is not None:
-                    if not stat.S_ISREG(report_stat.st_mode):
-                        raise ValueError(
-                            "sibling Graphify report is not a regular file"
-                        )
-                    with report.open("rb") as source:
-                        report_raw = source.read(_GRAPHIFY_REPORT_MAX_BYTES + 1)
-                    if len(report_raw) > _GRAPHIFY_REPORT_MAX_BYTES:
-                        raise ValueError(
-                            f"sibling Graphify report exceeds the "
-                            f"{_GRAPHIFY_REPORT_MAX_BYTES}-byte limit"
-                        )
-                    commits = [
-                        match[1] for line in report_raw.decode("utf-8").splitlines()
-                        if (match := _GRAPHIFY_COMMIT_RE.fullmatch(line))
-                    ]
-                    if len(commits) > 1:
-                        raise ValueError(
-                            "sibling Graphify report has multiple build commit lines"
-                        )
-                    if commits:
-                        result["artifact_commit"] = commits[0].lower()
-            except (OSError, UnicodeError) as exc:
-                raise ValueError(f"could not read sibling Graphify report: {exc}") from exc
+                report_stat = report.stat()
+            except FileNotFoundError:
+                report_stat = None
+            if report_stat is not None:
+                if not stat.S_ISREG(report_stat.st_mode):
+                    raise ValueError("sibling Graphify report is not a regular file")
+                with report.open("rb") as source:
+                    report_raw = source.read(_GRAPHIFY_REPORT_MAX_BYTES + 1)
+                if len(report_raw) > _GRAPHIFY_REPORT_MAX_BYTES:
+                    raise ValueError(
+                        f"sibling Graphify report exceeds the "
+                        f"{_GRAPHIFY_REPORT_MAX_BYTES}-byte limit"
+                    )
+                commits = [
+                    match[1] for line in report_raw.decode("utf-8").splitlines()
+                    if (match := _GRAPHIFY_COMMIT_RE.fullmatch(line))
+                ]
+                if len(commits) > 1:
+                    raise ValueError(
+                        "sibling Graphify report has multiple build commit lines"
+                    )
+                if commits:
+                    result["report_commit"] = commits[0].lower()
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"could not read sibling Graphify report: {exc}") from exc
     except (
         OSError,
         UnicodeError,

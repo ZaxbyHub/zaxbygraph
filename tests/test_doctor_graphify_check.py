@@ -39,6 +39,7 @@ class DoctorGraphifyCheckTests(unittest.TestCase):
                     "graph": {
                         "schema_version": 1,
                         "graphify_version": "0.9.129",
+                        "git_commit": "0123456789ab",
                     },
                     "nodes": [],
                     "edges": [],

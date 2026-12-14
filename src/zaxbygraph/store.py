@@ -508,6 +508,8 @@ def insert_pr_commits(
         if not isinstance(sha, str) or not sha.strip():
             continue
         message = rec.get("message")
+        if message is not None and not isinstance(message, str):
+            continue
         conn.execute(
             "INSERT OR IGNORE INTO pr_commits(repo, number, sha, message)"
             " VALUES (?, ?, ?, ?)",
@@ -1569,6 +1571,45 @@ def log_fetch(
     )
 
 
+def _retained_connection_evidence(
+    conn: sqlite3.Connection, repo: str, number: int
+) -> dict[str, bool]:
+    """Locate stored evidence without treating its existence as completeness."""
+    relations = {
+        row[0] for row in conn.execute(
+            "SELECT DISTINCT rel FROM edges WHERE repo = ? AND src_type = 'item'"
+            " AND src_id = ? AND source = 'link'", (repo, str(number))
+        )
+    }
+    retained = {name: relation in relations for name, relation in LINK_CONNECTIONS.items()}
+    for name, table in (("timeline", "item_events"), ("pr_commits", "pr_commits")):
+        retained[name] = conn.execute(
+            f"SELECT 1 FROM {table} WHERE repo = ? AND number = ? LIMIT 1",
+            (repo, number),
+        ).fetchone() is not None
+    return retained
+
+
+def record_unavailable_connections(conn: sqlite3.Connection, repo: str, number: int) -> None:
+    """Mark current evidence unknown when an existing item could not be fetched.
+
+    The caller owns the surrounding transaction and any fetch-specific error.
+    A missing item has no connection state to invalidate.
+    """
+    item = conn.execute(
+        "SELECT kind FROM items WHERE repo = ? AND number = ?", (repo, number)
+    ).fetchone()
+    if item is None:
+        return
+    retained = _retained_connection_evidence(conn, repo, number)
+    observed = {
+        name: {"state": "unobserved", "retained": retained[name]}
+        for name in observations.CONNECTIONS
+        if name != "pr_commits" or item[0] == "pr"
+    }
+    log_fetch(conn, repo, observations.RESOURCE, str(number), note=_dumps(observed))
+
+
 def replace_releases(conn: sqlite3.Connection, repo: str, releases: list[dict]) -> None:
     conn.execute("DELETE FROM releases WHERE repo = ?", (repo,))
     for rec in releases:
@@ -1687,22 +1728,7 @@ def ingest_item(
             change_tracking.track_item(conn, owner[0], owner[1])
         change_tracking.track_item(conn, repo, number)
     # Remember whether non-authoritative observations may retain prior facts.
-    prior_links = {
-        name: conn.execute(
-            "SELECT 1 FROM edges WHERE repo = ? AND src_type = 'item'"
-            " AND src_id = ? AND rel = ? AND source = 'link' LIMIT 1",
-            (repo, str(number), relation),
-        ).fetchone() is not None
-        for name, relation in LINK_CONNECTIONS.items()
-    }
-    prior_timeline = conn.execute(
-        "SELECT 1 FROM item_events WHERE repo = ? AND number = ? LIMIT 1",
-        (repo, number),
-    ).fetchone() is not None
-    prior_commits = conn.execute(
-        "SELECT 1 FROM pr_commits WHERE repo = ? AND number = ? LIMIT 1",
-        (repo, number),
-    ).fetchone() is not None
+    prior = _retained_connection_evidence(conn, repo, number)
     # Snapshot before replacement: replace_item_children deletes the stored
     # comment rows, and a probe-degraded re-ingest must not lose the
     # REST-native author_association values (issue #24).
@@ -1732,11 +1758,34 @@ def ingest_item(
     # GitHub-reported events and commit messages (issue #27): both gated on
     # presence AND completeness, so a degraded re-ingest leaves stored rows.
     complete_map = children_complete if isinstance(children_complete, dict) else {}
+    malformed_timeline = timeline is not None and (
+        not isinstance(timeline, list) or any(
+            not isinstance(event, dict) or (
+                event.get("type") == "reopened" and (
+                    not isinstance(event.get("created_at"), str)
+                    or not event["created_at"].strip()
+                )
+            )
+            for event in timeline
+        )
+    )
+    malformed_commits = pr_commits is not None and (
+        not isinstance(pr_commits, list) or any(
+            not isinstance(rec, dict)
+            or not isinstance(rec.get("sha"), str)
+            or not rec["sha"].strip()
+            or (rec.get("message") is not None and not isinstance(rec["message"], str))
+            for rec in pr_commits
+        )
+    )
+    timeline_complete = complete_map.get("timeline") is True and not malformed_timeline
+    commits_complete = complete_map.get("pr_commits") is True and not malformed_commits
     write_item_events(
-        conn, repo, number, timeline, complete_map.get("timeline") is True
+        conn, repo, number, timeline, timeline_complete
     )
     insert_pr_commits(
-        conn, repo, number, pr_commits, complete_map.get("pr_commits") is True
+        conn, repo, number, pr_commits if isinstance(pr_commits, list) else None,
+        commits_complete,
     )
     insert_labels(conn, repo, number, merged)
     insert_comments(
@@ -1766,6 +1815,13 @@ def ingest_item(
         "), '') WHERE repo = ? AND number = ?",
         (repo, number, repo, number),
     )
+    incomplete_links = normalize_incomplete_connections(links_incomplete)
+    if incomplete_links - set(LINK_CONNECTIONS):
+        incomplete_links = set(LINK_CONNECTIONS)
+    incomplete_links.update(
+        name for name in LINK_CONNECTIONS
+        if f"links_{name}" in complete_map and complete_map[f"links_{name}"] is not True
+    )
     edges_applied = rebuild_edges(
         conn,
         repo,
@@ -1777,11 +1833,8 @@ def ingest_item(
         files,
         timeline=timeline,
         links=links,
-        links_incomplete=links_incomplete,
+        links_incomplete=incomplete_links,
     )
-    incomplete_links = normalize_incomplete_connections(links_incomplete)
-    if incomplete_links - set(LINK_CONNECTIONS):
-        incomplete_links = set(LINK_CONNECTIONS)
     malformed_links = malformed_link_connections(repo, number, links)
     observed = {}
     partial = False
@@ -1789,7 +1842,6 @@ def ingest_item(
         present = isinstance(links, dict) and name in links
         marked_incomplete = (
             name in incomplete_links or name in malformed_links
-            or (f"links_{name}" in complete_map and complete_map[f"links_{name}"] is not True)
         )
         if is_replay:
             state = "replay"
@@ -1806,11 +1858,11 @@ def ingest_item(
         )
         observed[name] = {
             "state": state,
-            "retained": may_retain and prior_links[name],
+            "retained": may_retain and prior[name],
         }
-    for name, value, prior in (
-        ("timeline", timeline, prior_timeline),
-        ("pr_commits", pr_commits, prior_commits),
+    for name, value, complete in (
+        ("timeline", timeline, timeline_complete),
+        ("pr_commits", pr_commits, commits_complete),
     ):
         if name == "pr_commits" and kind != "pr":
             continue
@@ -1818,12 +1870,12 @@ def ingest_item(
             state = "replay"
         elif value is None:
             state = "unobserved"
-        elif complete_map.get(name) is True:
+        elif complete:
             state = "complete"
         else:
             state = "partial"
-        partial = partial or (value is not None and complete_map.get(name) is not True)
-        retained = (value is None or complete_map.get(name) is not True) and prior
+        partial = partial or (value is not None and not complete)
+        retained = (value is None or not complete) and prior[name]
         observed[name] = {"state": state, "retained": retained}
     if advance_watermark:
         bump_watermark(conn, repo, list_raw.get("updated_at"))

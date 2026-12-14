@@ -18,7 +18,13 @@ from zaxbygraph import changes
 from zaxbygraph import claims as claims_mod
 from zaxbygraph import derive
 from zaxbygraph import export
-from zaxbygraph.db import connect, connect_readonly_query, init_schema, open_existing
+from zaxbygraph.db import (
+    CURRENT_USER_VERSION,
+    connect,
+    connect_readonly_query,
+    init_schema,
+    open_existing,
+)
 from zaxbygraph.doctor import doctor as doctor_run, inspect_graphify
 from zaxbygraph.snapshot import SnapshotError, publish as snapshot_publish, pull as snapshot_pull
 # The default sync source is the GraphQL bulk source (issue #5); it is bound
@@ -448,6 +454,30 @@ def _readonly_freshness(db_path: Path, slug: str) -> dict:
         return _freshness(conn, slug)
     except Exception:
         return _freshness(None, slug)
+    finally:
+        conn.close()
+
+
+def _joined_sync_freshness(db_path: Path, slug: str) -> dict:
+    """Validate an existing store before reporting that sync joined it.
+
+    The owner may hold the lock before creating its database, so an absent
+    path is a valid joined state with unknown freshness. Once a file exists,
+    however, it must be readable and supported before we report success.
+    This stays read-only and never migrates the store.
+    """
+    try:
+        conn = open_existing(db_path)
+    except FileNotFoundError:
+        return _freshness(None, slug)
+    try:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version > CURRENT_USER_VERSION:
+            raise RuntimeError(
+                f"database schema version {version} is newer than this build supports "
+                f"({CURRENT_USER_VERSION}); upgrade zaxbygraph"
+            )
+        return _freshness(conn, slug)
     finally:
         conn.close()
 
@@ -1436,8 +1466,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         # A contending writer may have committed a prefix of its listing.
         # Observe only through a read-only connection. Timed-out waits cannot
         # certify completeness while the writer's lock remains unavailable.
-        fresh = _readonly_freshness(db_path, slug)
         if wait:
+            fresh = _readonly_freshness(db_path, slug)
             fresh["complete"] = False
             emit_result(
                 args,
@@ -1450,6 +1480,31 @@ def cmd_sync(args: argparse.Namespace) -> int:
                     "Retry after the active writer finishes, or choose a larger"
                     " --wait-timeout.",
                 ),
+                identity=False,
+                freshness=fresh,
+            )
+            return 1
+        try:
+            fresh = _joined_sync_freshness(db_path, slug)
+        except RuntimeError as exc:
+            fresh = _readonly_freshness(db_path, slug)
+            return emit_failure(
+                args,
+                2,
+                str(exc),
+                slug=slug,
+                db_path=db_path,
+                freshness=fresh,
+                code_key="environment_guard",
+            )
+        except Exception as exc:
+            fresh = _readonly_freshness(db_path, slug)
+            emit_result(
+                args,
+                None,
+                slug=slug,
+                db_path=db_path,
+                error=_error_for("runtime", str(exc)),
                 identity=False,
                 freshness=fresh,
             )

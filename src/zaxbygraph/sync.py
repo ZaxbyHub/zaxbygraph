@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import math
@@ -33,6 +34,7 @@ from zaxbygraph.store import (
     mark_sync_finished,
     pending_numbers,
     recount,
+    record_unavailable_connections,
     replace_releases,
     set_last_error,
     utcnow,
@@ -254,6 +256,8 @@ def _record_malformed_row(
     reason: str,
     list_raw: object,
     run_floor: str | None,
+    *,
+    unobserved_number: int | None = None,
 ) -> None:
     """Record a malformed listing row and pin the #65 recovery floor.
 
@@ -270,6 +274,8 @@ def _record_malformed_row(
             note=f"skipped malformed listing row: {reason}",
             status=None,
         )
+        if unobserved_number is not None:
+            record_unavailable_connections(conn, repo, unobserved_number)
         pinned = _pin_malformed_floor(conn, repo, list_raw, run_floor)
         set_last_error(
             conn,
@@ -786,6 +792,7 @@ def _mark_gone(
                 (verdict, f"marked {verdict}: {note}", repo, number),
             )
         change_tracking.run_tracked(conn, mark)
+        record_unavailable_connections(conn, repo, number)
         log_fetch(conn, repo, "item", str(number), note=f"marked {verdict}: {note}", status=None)
         conn.commit()
     except BaseException:
@@ -1028,7 +1035,7 @@ def _numbered_payloads(
                 if _number_of(payload) != n:
                     _record_malformed_row(
                         conn, repo, f"exact-number response did not identify #{n}",
-                        None, None,
+                        None, None, unobserved_number=n,
                     )
                     state["malformed_seen"] = True
                 continue
@@ -1046,7 +1053,7 @@ def _numbered_payloads(
                 _record_malformed_row(
                     conn, repo,
                     f"exact-number response was not a listing row ({n})",
-                    None, None,
+                    None, None, unobserved_number=n,
                 )
                 state["malformed_seen"] = True
                 continue
@@ -1067,6 +1074,7 @@ def _numbered_payloads(
                     log_fetch(conn, repo, "item", str(n),
                               note="skipped missing number: stored, but the source "
                                    "returned no usable payload this run")
+                    record_unavailable_connections(conn, repo, n)
                     conn.commit()
                 except Exception:
                     conn.rollback()
@@ -1133,6 +1141,7 @@ def _numbered_payloads(
                 log_fetch(conn, repo, "item", str(n),
                           note="skipped missing number: listing contained entries "
                                "this refresh could not match")
+                record_unavailable_connections(conn, repo, n)
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -2090,6 +2099,7 @@ def sync_repo(
                                 # pin from the beginning like the exact-number
                                 # seam; an ordinary run uses its stable start.
                                 None if numbers is not None else since,
+                                unobserved_number=number if target_numbers is not None else None,
                             )
                             malformed_seen = True
                             continue
@@ -2280,6 +2290,8 @@ def sync_repo(
                                             " the item is pending retry"
                                         ),
                                     )
+                                    if target_numbers is not None:
+                                        record_unavailable_connections(conn, repo, number)
                                     conn.commit()
                                 except Exception:
                                     conn.rollback()
@@ -2735,7 +2747,15 @@ def _lock_range(fd: int) -> None:
         import msvcrt
 
         os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            # The CRT reports byte-range contention as EACCES on a file
+            # already opened for read/write. Normalize the signal to match
+            # flock while the owner is still writing its payload.
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise BlockingIOError(exc.errno, exc.strerror) from exc
+            raise
     else:
         import fcntl
 
@@ -2915,10 +2935,10 @@ def acquire_sync_lock(
             fd2 = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
             try:
                 _lock_range(fd2)
-            except OSError:
+            except OSError as retry_fault:
                 os.close(fd2)
                 holder = _observe_lock_file(path)
-                if holder is None:
+                if holder is None and not isinstance(retry_fault, BlockingIOError):
                     raise lock_fault
                 if not wait_for_retry():
                     return None

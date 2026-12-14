@@ -275,7 +275,8 @@ connection was last observed complete. Older stores and offline replay may repor
 Run `zaxbygraph doctor --graphify-check --graphify-path PATH/graph.json`
 to inspect an explicit Graphify artifact. Doctor reports artifact and checkout
 revisions, Graphify and ZaxbyGraph versions, and the selected SQLite store and
-schema. Missing revision evidence is reported as unknown. The artifact and
+schema. A sibling report can supply its own reported revision; only metadata
+inside the selected graph establishes its declared revision and staleness. The artifact and
 database stay untouched.
 
 ## Commands

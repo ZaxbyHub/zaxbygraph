@@ -22,7 +22,7 @@ class ConnectionCoverageProvenanceTest(TempDBTest):
             )
         self.conn.commit()
 
-    def _replay(self, *, incomplete=False):
+    def _replay(self, *, incomplete=False, recorded_only=False):
         payload = {
             "number": 1,
             "item": issue(1),
@@ -32,8 +32,8 @@ class ConnectionCoverageProvenanceTest(TempDBTest):
             "reviews": [],
             "files": [],
             "timeline": [],
-            "links": {"blocked_by": [{"number": 3}]},
-            "links_incomplete": ["blocked_by"] if incomplete else [],
+            "links": {"blocked_by": [] if recorded_only else [{"number": 3}]},
+            "links_incomplete": ["blocked_by"] if incomplete and not recorded_only else [],
             "children_complete": {
                 "issue_comments": True, "review_comments": True,
                 "reviews": True, "files": True, "pull": True,
@@ -106,3 +106,46 @@ class ConnectionCoverageProvenanceTest(TempDBTest):
         self.assertEqual(row["unknown_items"], 0)
         self.assertEqual(row["historical_notes"], 0)
         self.assertEqual(row["historical_items"], 0)
+
+    def test_replay_recorded_incomplete_gate_preserves_prior_links(self):
+        self._observe_live()
+        self._replay(incomplete=True, recorded_only=True)
+        row = self.conn.execute(
+            "SELECT dst_id FROM edges WHERE repo=? AND src_id='1' "
+            "AND rel='blocked_by' AND source='link'", (REPO,)
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], "3")
+
+    def test_malformed_event_does_not_retract_observed_reopen(self):
+        details = dict(
+            pull_raw=None, issue_comments=[], review_comments=[], reviews=[],
+            files=[], include_patches=False, children_complete={"timeline": True},
+        )
+        stamp = "2026-01-01T12:00:00Z"
+        store.ingest_item(self.conn, REPO, issue(1),
+                          timeline=[{"type": "reopened", "created_at": stamp}], **details)
+        store.ingest_item(self.conn, REPO, issue(1),
+                          timeline=[{"type": "reopened", "created_at": None}], **details)
+        self.conn.commit()
+        row = self._coverage()["connections"]["timeline"]
+        self.assertEqual(row["complete_items"], 0)
+        self.assertEqual(row["retained_items"], 1)
+        self.assertEqual(self.conn.execute("SELECT created_at FROM item_events").fetchone()[0], stamp)
+
+    def test_malformed_commit_does_not_retract_observed_commit(self):
+        raw = issue(1)
+        raw["pull_request"] = {}
+        details = dict(
+            pull_raw=None, issue_comments=[], review_comments=[], reviews=[],
+            files=[], include_patches=False, children_complete={"pr_commits": True},
+        )
+        store.ingest_item(self.conn, REPO, raw,
+                          pr_commits=[{"sha": "abc", "message": "prior commit"}], **details)
+        store.ingest_item(self.conn, REPO, raw,
+                          pr_commits=[{"sha": None, "message": "malformed node"}], **details)
+        self.conn.commit()
+        row = self._coverage()["connections"]["pr_commits"]
+        self.assertEqual(row["complete_items"], 0)
+        self.assertEqual(row["retained_items"], 1)
+        self.assertEqual(self.conn.execute("SELECT sha FROM pr_commits").fetchone()[0], "abc")
