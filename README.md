@@ -1089,6 +1089,9 @@ before and after the REST file lookup. Changed or missing revision information
 leaves optional origins unresolved. When a truncated GraphQL response lacks
 revision fields, sync uses a complete REST inventory with matching before-and-after
 REST pull revisions. An unverified required continuation stops for retry.
+With matching GraphQL and REST revisions, a partial inventory retains unseen
+file rows and is reported as incomplete. A later complete refresh can remove
+files that it no longer reports.
 GitHub does not provide an immutable snapshot of that paginated file response.
 Existing rows keep unknown former
 names until those PRs are synced again. Use `sync --numbers N` for known PRs.

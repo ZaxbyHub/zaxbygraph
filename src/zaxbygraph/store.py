@@ -1799,23 +1799,27 @@ def ingest_item(
         conn, repo, number
     )
     rev_snap = snapshot_revision_state(conn, repo, number, int(merged["id"]))
-    # Keep a known rename witness when a later observation cannot answer it.
-    # Reconcile before replacement so storage, file edges and replay see the
-    # same rows in this item's transaction.
-    prior_renames = {
-        row["path"]: dict(row)
-        for row in conn.execute(
-            "SELECT path, status, additions, deletions, changes, sha, patch, previous_path "
-            "FROM pr_files WHERE repo = ? AND number = ? "
-            "AND status = 'renamed' AND previous_path IS NOT NULL",
-            (repo, number),
-        )
-    }
     inventory_complete = (
         children_complete.get("files_inventory", children_complete.get("files", True)) is True
         if isinstance(children_complete, dict)
         else True
     )
+    union_only = (
+        not inventory_complete and isinstance(children_complete, dict)
+        and children_complete.get("files_union_only") is True
+    )
+    # Reconcile before replacement so storage, file edges and replay see
+    # the same rows. Incomplete revision-checked inventory cannot retract
+    # unseen file records, including ones with no rename evidence.
+    prior_files = {
+        row["path"]: dict(row)
+        for row in conn.execute(
+            "SELECT path, status, additions, deletions, changes, sha, patch, previous_path "
+            "FROM pr_files WHERE repo = ? AND number = ? "
+            "AND (? OR (status = 'renamed' AND previous_path IS NOT NULL))",
+            (repo, number, union_only),
+        )
+    }
     reconciled_files = []
     observed_paths = set()
     for file_rec in reconcile_file_duplicates(files):
@@ -1823,7 +1827,9 @@ def ingest_item(
         path = rec.get("filename")
         if isinstance(path, str):
             observed_paths.add(path)
-        prior_file = prior_renames.get(path) if isinstance(path, str) else None
+        prior_file = prior_files.get(path) if isinstance(path, str) else None
+        if prior_file and (prior_file["status"] != "renamed" or prior_file["previous_path"] is None):
+            prior_file = None
         if prior_file is not None and rec.get("_change_type_unknown"):
             rec["status"] = prior_file["status"]
             rec["previous_filename"] = prior_file["previous_path"]
@@ -1837,7 +1843,7 @@ def ingest_item(
             rec["_rename_origin_retained"] = True
         reconciled_files.append(rec)
     if not inventory_complete:
-        for path, row in prior_renames.items():
+        for path, row in prior_files.items():
             if path not in observed_paths:
                 reconciled_files.append({
                     "filename": path,
@@ -1846,9 +1852,9 @@ def ingest_item(
                     "deletions": row["deletions"],
                     "changes": row["changes"],
                     "sha": row["sha"],
-                    "patch": row["patch"],
+                    "patch": row["patch"] if include_patches else None,
                     "previous_filename": row["previous_path"],
-                    "_rename_origin_retained": True,
+                    "_rename_origin_retained": row["previous_path"] is not None,
                 })
     files[:] = reconciled_files
     replace_item_children(conn, repo, number)

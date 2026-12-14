@@ -309,6 +309,51 @@ class GraphQLRenameEnrichmentTests(TempDBTest):
         finally:
             replay.close()
 
+    def test_short_matched_continuation_retains_unseen_files_until_complete(self) -> None:
+        first = FakeGitHubSource()
+        fresh = dict(pr_file("new.py"), status="renamed", previous_filename="old.py")
+        self._add_pr(first, 601, 10, [
+            fresh, pr_file("outside.py"),
+            dict(pr_file("unseen.py"), status="renamed", previous_filename="before.py"),
+        ])
+        sync_repo(self.conn, first, REPO)
+        after = GraphQLRenameSource()
+        self._add_pr(after, 601, 100, [fresh, pr_file("appeared.py")])
+        after.pulls[601]["changed_files"] = 4
+        after.incomplete_graph_files.add(601)
+        bundle = self.db_path.with_name("short-inventory")
+        sync_repo(self.conn, after, REPO, jsonl_path=bundle)
+
+        statement = (
+            "SELECT path, previous_path, previous_path_retained FROM pr_files ORDER BY path"
+        )
+        stored = [tuple(row) for row in self.conn.execute(statement)]
+        self.assertEqual(stored, [
+            ("appeared.py", None, 0), ("new.py", "old.py", 0), ("outside.py", None, 0),
+            ("unseen.py", "before.py", 1),
+        ])
+        self.assertEqual(
+            self.conn.execute("SELECT issues_since FROM sync_state").fetchone()[0], ts(100)
+        )
+        self.assertIsNotNone(self.conn.execute(
+            "SELECT note FROM fetch_log WHERE resource='item' AND resource_id='601' "
+            "AND note LIKE 'children incomplete:%files%'"
+        ).fetchone())
+        replay = connect(self.db_path.with_name("short-inventory-replay.db"))
+        try:
+            init_schema(replay)
+            sync_repo(replay, JsonlReplaySource(bundle / "events.jsonl"), REPO)
+            self.assertEqual([tuple(row) for row in replay.execute(statement)], stored)
+        finally:
+            replay.close()
+
+        self._add_pr(after, 601, 200, [fresh, pr_file("different.py")])
+        after.pulls[601]["changed_files"] = 2
+        sync_repo(self.conn, after, REPO)
+        self.assertEqual([tuple(row) for row in self.conn.execute(statement)], [
+            ("different.py", None, 0), ("new.py", "old.py", 0),
+        ])
+
     def test_partial_enrichment_retains_known_lineage_and_marks_fresh_path_unknown(self) -> None:
         first = FakeGitHubSource()
         self._add_pr(

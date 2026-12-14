@@ -645,6 +645,8 @@ def _resolve_children(
             complete["files_inventory"] = bool(
                 recorded_complete.get("files_inventory", complete[name])
             )
+            if recorded_complete.get("files_union_only") is True:
+                complete["files_union_only"] = True
         elif (
             name == "files"
             and name not in list_raw
@@ -750,6 +752,9 @@ def _resolve_children(
             complete["files_inventory"] = (
                 (carried_valid and not provided_flagged) or complete_rest
             )
+            if provided_flagged and not rest_only and not complete_rest:
+                # Same-revision evidence is useful but cannot prove removal.
+                complete["files_union_only"] = True
             complete[name] = complete["files_inventory"] and all(
                 rec.get("status") != "renamed" or (
                     observed_rename_origin(rec) is not None
