@@ -43,9 +43,11 @@ jobs:
         shell: powershell
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'zxg-suite.log'
-          docker run --rm --isolation process -e PYTHONPATH=C:\\src\\src zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} python -m unittest discover -s tests -v 2>&1 | Tee-Object -FilePath $log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $proc = Start-Process -FilePath 'docker' -ArgumentList @('run','--rm','--isolation','process','-e','PYTHONPATH=C:\src\src',"zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }}",'python','-m','unittest','discover','-s','tests','-v') -Wait -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+          if ($proc.ExitCode -ne 0) { Get-Content $log, "$log.err"; exit $proc.ExitCode }
+          Get-Content $log, "$log.err"
           $m = Select-String -LiteralPath $log -Pattern '^Ran (\d+) tests'
+          if (-not $m) { $m = Select-String -LiteralPath "$log.err" -Pattern '^Ran (\d+) tests' }
           if (-not $m) { throw 'unittest summary not found (empty discovery?)' }
           $n = [int]$m.Matches[0].Groups[1].Value
           Write-Host "unittest_count=$n floor=1900"
