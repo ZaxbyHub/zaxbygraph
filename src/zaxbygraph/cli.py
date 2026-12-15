@@ -2098,14 +2098,12 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
         # Dedicated handler BEFORE the generic ValueError branch: these
         # errors carry their own code (issue #68 AC6; cubic 4576304784)
         # and the generic arm would relabel them bad_request and mask it.
-        result_payload = getattr(exc, "payload", None)
         error = _error_for(getattr(exc, "code", "bad_request"), str(exc))
-        if result_payload:
-            # Error envelopes keep data=null for compatibility; coded eval
-            # diagnostics travel additively under error.details.
-            error["details"] = result_payload
+        details = getattr(exc, "payload", None)
+        if details:
+            error["details"] = details
         emit_result(
-            args, result_payload, slug=repo, db_path=db_path, error=error,
+            args, None, slug=repo, db_path=db_path, error=error,
             identity=False,
         )
         return 2
@@ -2318,6 +2316,11 @@ def cmd_coupling(args: argparse.Namespace) -> int:
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
+    if args.mode != "triage":
+        if args.sample is not None:
+            return emit_failure(args, 2, "bad_request: --sample is triage-only")
+        if args.pair_replay:
+            return emit_failure(args, 2, "bad_request: --pair-replay is triage-only")
     return _run_derived_read(
         args, _eval_query, args.mode, args.config, args.sample, args.pair_replay
     )

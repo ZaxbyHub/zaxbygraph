@@ -310,7 +310,7 @@ class LocalizePrefilterParityTest(unittest.TestCase):
         cls.conn.close()
         cls._td.cleanup()
 
-    def _counted_localize(self):
+    def _counted_localize(self, route: str = "optimized"):
         """Run localize_files with the cross-product work counted."""
         counters = {"minmax": 0}
         real_min, real_max = builtins.min, builtins.max
@@ -321,23 +321,17 @@ class LocalizePrefilterParityTest(unittest.TestCase):
             except ValueError:
                 return False
             name = caller.f_code.co_name
-            if name == "localize_files":
+            if name in ("localize_files", "_scan_candidate_items"):
                 return True
-            if name == "_scan_candidate_items":
-                try:
-                    return sys._getframe(2).f_code.co_name == "localize_files"
-                except ValueError:
-                    return False
             if name == "<genexpr>":
                 try:
                     parent = sys._getframe(3)
-                    grandparent = sys._getframe(4)
                 except ValueError:
                     return False
-                return (
-                    parent.f_code.co_name == "_scan_candidate_items"
-                    and grandparent.f_code.co_name == "localize_files"
-                ) or parent.f_code.co_name == "localize_files"
+                return parent.f_code.co_name in (
+                    "localize_files",
+                    "_scan_candidate_items",
+                )
             return False
 
         def counted_min(*args, **kwargs):
@@ -354,7 +348,7 @@ class LocalizePrefilterParityTest(unittest.TestCase):
             builtins, "max", counted_max
         ):
             out = derive.localize_files(
-                self.conn, REPO, 1, cutoff=T0, top=5
+                self.conn, REPO, 1, cutoff=T0, top=5, route=route
             )
         return out, counters["minmax"]
 
@@ -377,49 +371,30 @@ class LocalizePrefilterParityTest(unittest.TestCase):
         self.assertEqual(len(out["files"]), 5, "AC3-LOCALIZE-PARITY")
 
     def test_localize_scan_work_is_proportional_to_linked_items(self) -> None:
-        """Unlinked eligible items must not be cross-product scanned."""
-        out, work = self._counted_localize()
-        # A prefiltered scan may afford ONE cross-product path pair per
-        # eligible item (the index build); the exhaustive scan pays one per
-        # (other path, target path) pair of EVERY eligible item.
+        """One instrument captures the exhaustive and filtered routes."""
+        optimized, optimized_work = self._counted_localize("optimized")
+        reference, reference_work = self._counted_localize("reference")
         budget = self.eligible_count
-        self.assertLessEqual(
-            work,
-            budget,
-            f"AC3-LOCALIZE-WORK-PROPORTIONAL: the scan evaluated {work}"
-            f" cross-product path pairs for {self.eligible_count} eligible"
-            f" items (budget {budget}); only the linked items may be"
-            f" examined",
+        self.assertEqual(
+            optimized["files"],
+            reference["files"],
+            "AC3-LOCALIZE-PARITY: counted routes produced different rankings",
         )
-        self.assertTrue(out["files"], "AC3-LOCALIZE-PARITY")
-
-    def test_localize_counter_bites_on_base_style_scan(self) -> None:
-        """The work proxy is live: the base-style cross-product moves it."""
-        counters = {"minmax": 0}
-        real_min, real_max = builtins.min, builtins.max
-
-        def counted_min(*args, **kwargs):
-            counters["minmax"] += 1
-            return real_min(*args, **kwargs)
-
-        def counted_max(*args, **kwargs):
-            counters["minmax"] += 1
-            return real_max(*args, **kwargs)
-
-        with patch.object(builtins, "min", counted_min), patch.object(
-            builtins, "max", counted_max
-        ):
-            for fa in ("src/x.py", "src/y.py"):
-                for fb in ("src/t0.py", "src/t1.py"):
-                    (min(fa, fb), max(fa, fb))
         self.assertGreater(
-            counters["minmax"],
-            0,
-            "AC3-LOCALIZE-COUNTER-BITES: the cross-product work proxy did not"
-            " move for a base-style scan — the instrument is broken, so the"
-            " work-proportionality check proves nothing",
+            reference_work,
+            budget,
+            f"AC3-LOCALIZE-COUNTER-REFERENCE: exhaustive route evaluated only "
+            f"{reference_work} pairs for {self.eligible_count} eligible items "
+            f"(budget {budget}); the instrument missed its control scan",
         )
-
+        self.assertLessEqual(
+            optimized_work,
+            budget,
+            f"AC3-LOCALIZE-WORK-PROPORTIONAL: optimized route evaluated "
+            f"{optimized_work} path pairs for {self.eligible_count} eligible "
+            f"items (budget {budget})",
+        )
+        self.assertTrue(optimized["files"], "AC3-LOCALIZE-PARITY")
 
 if __name__ == "__main__":
     unittest.main()

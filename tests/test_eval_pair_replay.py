@@ -271,6 +271,41 @@ class EvalPairReplayTest(unittest.TestCase):
             " pair must be versioned",
         )
 
+    def test_uninstrumented_reverse_drift_refuses(self) -> None:
+        import inspect
+
+        original = derive.triage
+
+        def drift(*args, **kwargs):
+            result = original(*args, **kwargs)
+            caller = inspect.currentframe().f_back
+            if (kwargs.get("route") == "optimized" and
+                    "reverse_started" in caller.f_locals):
+                result = dict(result)
+                result["rows"] = list(result.get("rows", [])) + [{"injected": True}]
+            return result
+
+        with patch.object(derive, "triage", drift):
+            code, envelope, _ = self._run(["--pair-replay"])
+        self.assertEqual(code, 2)
+        self.assertEqual(envelope["error"]["code"], "pair_replay_divergence")
+        block = envelope["error"]["details"]["pair_replay"]
+        self.assertFalse(block["reverse_equivalence"])
+        self.assertTrue(block["reverse_identity_diff"])
+
+    def test_pair_replay_digest_tracks_effective_triage_config(self) -> None:
+        baseline = self._pair_replay()["config_digest"]
+        original = derive.load_triage_config
+
+        def altered(*args, **kwargs):
+            cfg = dict(original(*args, **kwargs))
+            cfg["top_k"] += 1
+            return cfg
+
+        with patch.object(derive, "load_triage_config", altered):
+            changed = self._pair_replay()["config_digest"]
+        self.assertNotEqual(baseline["triage"], changed["triage"])
+
     def test_pair_replay_detects_an_injected_mutation(self) -> None:
         """A perturbed optimized-side scorer must break the equivalence."""
         seams = (
@@ -293,8 +328,8 @@ class EvalPairReplayTest(unittest.TestCase):
                 code, envelope, raw = self._run(["--pair-replay"])
             if not calls:
                 continue  # this seam is not on the replayed route
-            data = envelope.get("data") or {}
-            block = data.get("pair_replay") or {}
+            error = envelope.get("error") or {}
+            block = (error.get("details") or {}).get("pair_replay") or {}
             equivalence = block.get("equivalence")
             identity_diff = block.get("identity_diff")
             if identity_diff and equivalence is not False:
@@ -304,7 +339,8 @@ class EvalPairReplayTest(unittest.TestCase):
                     " still claimed equivalence — the equivalence verdict is"
                     " not computed from the comparison",
                 )
-            detected = code != 0 or equivalence is False
+            detected = (code != 0 and error.get("code") == "pair_replay_divergence"
+                        and equivalence is False and bool(identity_diff))
             detections.append((name, detected, code, equivalence))
             if detected:
                 break
@@ -320,6 +356,48 @@ class EvalPairReplayTest(unittest.TestCase):
                 ]
             ),
         )
+
+
+    def test_candidate_rows_are_released_before_the_next_case(self) -> None:
+        import weakref
+
+        from zaxbygraph import evaluate
+
+        class CandidateRows(list):
+            pass
+
+        rank = derive._rank_candidates_reference
+        prepare = evaluate.prepare_snapshot
+        current_case = first_case = None
+        references = []
+        prior_rows_released = None
+
+        def track_case(*args, **kwargs):
+            nonlocal current_case, prior_rows_released
+            current_case = kwargs.get("exclude_pr")
+            if (
+                first_case is not None and current_case is not None
+                and current_case != first_case and prior_rows_released is None
+            ):
+                prior_rows_released = all(ref() is None for ref in references)
+            return prepare(*args, **kwargs)
+
+        def track_candidates(*args, **kwargs):
+            nonlocal first_case
+            rows = CandidateRows(rank(*args, **kwargs))
+            if first_case is None:
+                first_case = current_case
+            if current_case == first_case:
+                references.append(weakref.ref(rows))
+            return rows
+
+        with (
+            patch.object(evaluate, "prepare_snapshot", track_case),
+            patch.object(derive, "_rank_candidates_reference", track_candidates),
+        ):
+            self._pair_replay()
+        self.assertTrue(references, "the reference ranker must have run")
+        self.assertIs(prior_rows_released, True, "prior-case rankings survived into another case")
 
 
 if __name__ == "__main__":

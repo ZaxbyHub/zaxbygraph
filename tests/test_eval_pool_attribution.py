@@ -1016,11 +1016,6 @@ class EvalPoolAttributionTest(unittest.TestCase):
             " — the baseline the triage mode measures against is disclosed"
             " on its own",
         )
-        disclosed = _numbers_in(entry)
-        self.assertTrue(
-            disclosed,
-            f"{tag}: the disclosed baseline carries no value ({entry!r})",
-        )
         payload_baseline = (self.payload.get("baselines") or {}).get(
             "lowest_number_first"
         )
@@ -1030,19 +1025,16 @@ class EvalPoolAttributionTest(unittest.TestCase):
             f"{tag}: the payload carries no `lowest_number_first` baseline"
             " block to compare the disclosure against",
         )
-        expected = _numbers_in(payload_baseline)
-        self.assertTrue(
-            expected,
-            f"{tag}: the payload's own baseline block carries no value"
-            f" ({payload_baseline!r})",
+        self.assertEqual(
+            entry,
+            payload_baseline,
+            f"{tag}: each disclosed metric key must retain its own value;"
+            " flattening values could compare precision against recall",
         )
-        for number in disclosed:
-            self.assertIn(
-                number,
-                expected,
-                f"{tag}: the disclosed baseline value {number!r} contradicts"
-                f" the payload's own baseline block {payload_baseline!r}",
-            )
+        self.assertTrue(
+            any(value is not None for key, value in entry.items() if key != "reason"),
+            f"{tag}: the disclosed baseline carries no metric value ({entry!r})",
+        )
 
     def test_disclosures_report_the_candidate_ceilings(self) -> None:
         """The candidate ceilings are disclosed INDEPENDENTLY: the limit AND
@@ -1282,22 +1274,19 @@ class EvalPoolAttributionModesTest(unittest.TestCase):
                     " block does not claim exactly-once attribution"
                 )
             records = _records(attribution)
-            counts = _stage_counts(records)
-            if not counts:
+            expected = _stage_counts(records)
+            counts = attribution.get("counts")
+            if not isinstance(counts, dict) or not counts:
+                problems.append(f"AC6-MODE-ATTRIBUTION: {mode} reported no per-stage counts")
+            elif any(
+                stage not in STAGES or type(count) is not int or count < 0
+                for stage, count in counts.items()
+            ):
+                problems.append(f"AC6-MODE-ATTRIBUTION: {mode} reported invalid counts {counts!r}")
+            elif {stage: count for stage, count in counts.items() if count} != expected:
                 problems.append(
-                    f"AC6-MODE-ATTRIBUTION: the {mode} payload's attribution"
-                    " block carries no per-stage counts"
-                )
-            for stage in counts:
-                if stage not in STAGES:
-                    problems.append(
-                        f"AC6-MODE-ATTRIBUTION: the {mode} payload's"
-                        f" attribution uses the unknown stage {stage!r}"
-                    )
-            if counts and sum(counts.values()) != len(records):
-                problems.append(
-                    f"AC6-MODE-ATTRIBUTION: the {mode} payload's per-stage"
-                    " counts do not reconcile with its records"
+                    f"AC6-MODE-ATTRIBUTION: {mode} reported counts {counts!r},"
+                    f" but the records have counts {expected!r}"
                 )
             if "disclosures" not in payload:
                 problems.append(

@@ -757,6 +757,10 @@ def _fix_pr_cases(
     """Merged fix PRs and their closed-issue sets under closes UNION
     admissible closes_keyword, with per-case provenance ('closes' when the
     GitHub-reported stream alone meets ``threshold``)."""
+    if not any(column[1] == "source" for column in conn.execute("PRAGMA table_info(edges)")):
+        # Before v5, closes also represented keyword links. The old rows
+        # cannot identify GitHub-reported fix cases without migration.
+        return []
     gh: dict[int, set[int]] = {}
     for row in conn.execute(
         "SELECT CAST(e.src_id AS INTEGER) AS pr, CAST(e.dst_id AS INTEGER) AS n"
@@ -1045,6 +1049,115 @@ def _truth_control_counts(conn: sqlite3.Connection, repo: str) -> dict[str, dict
     }
 
 
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?",
+        (name,),
+    ).fetchone() is not None
+
+
+def _normalized_timestamp(value: object) -> str | None:
+    parsed = _parse_instant(value) if isinstance(value, str) else None
+    if parsed is None:
+        return None
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _timeline_timestamp(evidence: object) -> str | None:
+    if not isinstance(evidence, str):
+        return None
+    prefix = "timeline closed event "
+    for part in evidence.split(extract.EVIDENCE_SEP):
+        if part.startswith(prefix):
+            candidate = part[len(prefix):]
+            if _parse_instant(candidate) is not None:
+                return candidate
+    return None
+
+
+def _closure_arrival(
+    conn: sqlite3.Connection, repo: str, source_pr: int, source: str | None,
+    evidence: str | None,
+) -> tuple[str | None, str]:
+    evidence_stamp = _timeline_timestamp(evidence)
+    if evidence_stamp is not None:
+        return evidence_stamp, "timeline_event_created_at"
+    if source == "closing_ref":
+        row = conn.execute(
+            "SELECT merged_at FROM items WHERE repo = ? AND number = ?",
+            (repo, source_pr),
+        ).fetchone()
+        return (row["merged_at"], "pr_merged_at") if row is not None else (None, "pr_merge_unavailable")
+    if source == "timeline":
+        return None, "timeline_event_timestamp_unavailable"
+    if source == "keyword":
+        return None, "keyword_observation_timestamp_unavailable"
+    return None, "provenance_timestamp_unavailable"
+
+
+def _mode_visibility_cases(
+    conn: sqlite3.Connection,
+    repo: str,
+    mode: str,
+    result: dict,
+) -> list[dict]:
+    """Project only cases the selected scorer actually replayed."""
+    cases: list[dict] = []
+    if mode in ("triage", "bundle"):
+        for entry in result.get("per_fix_pr", ()):
+            pr = entry.get("pr")
+            if pr is None or "visible_paths" not in entry:
+                continue
+            targets = sorted({int(n) for n in entry.get("closed_issues", ())})
+            cases.append({
+                "case_id": str(pr),
+                "pr": int(pr),
+                "item_cutoff": entry.get("created_at"),
+                "comment_cutoff": entry.get("created_at"),
+                "targets": targets,
+                "exclude_pr": int(pr),
+                "visible_files_by_target": entry.get("visible_paths"),
+                "source": "executed_case",
+            })
+    elif mode == "similar":
+        for entry in result.get("per_target", ()):
+            target = entry.get("target")
+            if target is None:
+                continue
+            target = int(target)
+            cases.append({
+                "case_id": str(target),
+                "pr": target,
+                "item_cutoff": entry.get("item_cutoff") or entry.get("created_at") or _item_created(conn, repo, target),
+                "comment_cutoff": entry.get("comment_cutoff"),
+                "targets": [target],
+                "visible_files": entry.get("visible_files"),
+                "source": "executed_scorer",
+            })
+    elif mode == "localize":
+        grouped: dict[int, list[dict]] = {}
+        for entry in result.get("per_fix_pr", ()):
+            try:
+                target = int(entry["issue"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            grouped.setdefault(target, []).append(entry)
+        for target, entries in sorted(grouped.items()):
+            first = entries[0]
+            closing = sorted({int(entry["pr"]) for entry in entries if entry.get("pr") is not None})
+            cases.append({
+                "case_id": str(target),
+                "pr": target,
+                "item_cutoff": first.get("target_created_at") or _item_created(conn, repo, target),
+                "comment_cutoff": first.get("comment_cutoff"),
+                "targets": [target],
+                "closing_prs": first.get("closing_prs") or closing,
+                "visible_files": first.get("visible_files"),
+                "source": "executed_scorer",
+            })
+    return cases
+
+
 def _visibility_diagnostics(
     conn: sqlite3.Connection,
     repo: str,
@@ -1052,132 +1165,211 @@ def _visibility_diagnostics(
     *,
     mode: str,
     result: dict,
+    adapters: dict[str, list[tuple]],
 ) -> dict:
-    """Report visible evidence and the denominators used after the controls ran."""
+    """Report mode-specific historical paths, evidence, and denominators."""
     visible_files: dict[str, list[str]] = {}
+    case_cutoffs: dict[str, dict] = {}
+    path_status: dict[str, dict] = {}
     held_out: list[dict] = []
     seen_held: set[tuple] = set()
-    visible_contexts: dict[tuple, dict] = {}
+
+    def hold(case: dict, issue: int, kind: str, identity: object,
+             stamp: object, *, reason: str, path: str | None = None,
+             time_basis: str | None = None) -> None:
+        normalized = _normalized_timestamp(stamp)
+        unverifiable = normalized is None
+        key = (case["case_id"], issue, kind, str(identity), normalized, path)
+        if key in seen_held:
+            return
+        seen_held.add(key)
+        record = {
+            "pr": case["pr"],
+            "issue": issue,
+            "kind": kind,
+            "id": identity,
+            "created_at": normalized,
+            "unverifiable": unverifiable,
+            "reason": "timestamp_unparseable" if unverifiable else reason,
+        }
+        if path is not None:
+            record["path"] = path
+        if time_basis is not None:
+            record["time_basis"] = time_basis
+        held_out.append(record)
+
+    edge_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(edges)")
+    }
+    edge_fields = ["src_id", "dst_id", "rel"]
+    edge_fields.extend(name for name in ("source", "evidence") if name in edge_columns)
     for case in cases:
-        pr = int(case["pr"])
-        cutoff = case.get("created_at")
-        at = _parse_instant(cutoff)
-        visible: set[str] = set()
-        if at is not None:
-            for issue in case.get("closed", ()):
-                closing = [pr]
-                comment_cutoff = _comment_cutoff(conn, repo, closing, cutoff)
-                context_key = (cutoff, comment_cutoff)
-                visible_context = visible_contexts.get(context_key)
-                if visible_context is None:
-                    caps = derive._Capabilities(conn)
-                    visible_context = derive.build_context(
-                        conn, repo, caps, item_cutoff=cutoff,
-                        comment_cutoff=comment_cutoff,
-                    )
-                    visible_contexts[context_key] = visible_context
-                visible_item = visible_context["items"].get(issue)
-                if visible_item is not None:
-                    visible.update(visible_item.paths)
-                for row in conn.execute("SELECT github_id, created_at FROM comments WHERE repo = ? AND number = ?", (repo, issue)):
+        case_id = case["case_id"]
+        item_cutoff = case.get("item_cutoff")
+        comment_cutoff = case.get("comment_cutoff")
+        item_at = _parse_instant(item_cutoff)
+        comment_at = _parse_instant(comment_cutoff)
+        normalized_item = _normalized_timestamp(item_cutoff)
+        normalized_comment = _normalized_timestamp(comment_cutoff)
+        case_cutoffs[case_id] = {
+            "item_cutoff": normalized_item,
+            "comment_cutoff": normalized_comment,
+            "item_cutoff_unverifiable": item_at is None,
+            "comment_cutoff_applied": comment_cutoff is not None,
+            "comment_cutoff_unverifiable": comment_cutoff is not None and comment_at is None,
+        }
+
+        captured_by_target = case.get("visible_files_by_target")
+        paths_verifiable = True
+        if isinstance(captured_by_target, dict):
+            paths = sorted({
+                str(path).replace(chr(92), "/")
+                for target_paths in captured_by_target.values()
+                if target_paths is not None
+                for path in target_paths
+            })
+            paths_verifiable = all(value is not None for value in captured_by_target.values())
+            source_name = "executed_prepared_snapshot"
+        elif case.get("visible_files") is not None:
+            paths = sorted({str(path).replace(chr(92), "/") for path in case["visible_files"]})
+            source_name = case.get("source", "executed_scorer")
+        else:
+            paths, source_name = None, "executed_scorer_paths_unavailable"
+        visible_files[case_id] = paths or []
+        path_status[case_id] = {
+            "source": source_name,
+            "verifiable": paths is not None and paths_verifiable,
+            **({"unavailable_targets": sorted(
+                int(target) for target, value in captured_by_target.items()
+                if value is None
+            )} if isinstance(captured_by_target, dict) and not paths_verifiable else {}),
+        }
+
+        targets = sorted({int(n) for n in case.get("targets", ())})
+        closing_prs = {int(n) for n in case.get("closing_prs", ())}
+        if case.get("exclude_pr") is not None:
+            closing_prs.add(int(case["exclude_pr"]))
+
+        for issue in targets:
+            if comment_at is not None:
+                for row in conn.execute(
+                    "SELECT github_id, created_at FROM comments"
+                    " WHERE repo = ? AND number = ?",
+                    (repo, issue),
+                ):
                     stamp = row["created_at"]
                     parsed = _parse_instant(stamp)
-                    if parsed is None or parsed > at:
-                        key = (pr, "comment", row["github_id"], stamp)
-                        if key not in seen_held:
-                            seen_held.add(key)
-                            held_out.append({"pr": pr, "kind": "comment", "id": row["github_id"], "created_at": stamp, "unverifiable": parsed is None})
-                for row in conn.execute("SELECT id, submitted_at FROM reviews WHERE repo = ? AND number = ?", (repo, issue)):
+                    if parsed is None or parsed > comment_at:
+                        hold(case, issue, "comment", row["github_id"], stamp,
+                             reason="after_comment_cutoff")
+                for row in conn.execute(
+                    "SELECT id, submitted_at FROM reviews"
+                    " WHERE repo = ? AND number = ?",
+                    (repo, issue),
+                ):
                     stamp = row["submitted_at"]
                     parsed = _parse_instant(stamp)
-                    if parsed is None or parsed > at:
-                        key = (pr, "review", row["id"], stamp)
-                        if key not in seen_held:
-                            seen_held.add(key)
-                            held_out.append({"pr": pr, "kind": "review", "id": row["id"], "created_at": stamp, "unverifiable": parsed is None})
-                try:
-                    path_ref_rows = conn.execute(
-                        "SELECT path, origin FROM item_path_refs WHERE repo = ? AND number = ?",
-                        (repo, issue),
-                    ).fetchall()
-                except sqlite3.OperationalError:
-                    path_ref_rows = []
-                for row in path_ref_rows:
-                    origin = str(row["origin"] or "")
-                    stamp, resolved = derive.origin_timestamp(conn, repo, issue, origin)
-                    parsed = _parse_instant(stamp)
-                    undatable = origin.startswith("rename:") and (not resolved or parsed is None)
-                    if undatable or (parsed is not None and parsed > at):
-                        identity = origin.split(":", 1)[-1] if origin.startswith("rename:") else origin
-                        key = (pr, "rename", identity, stamp)
-                        if key not in seen_held:
-                            seen_held.add(key)
-                            held_out.append({"pr": pr, "kind": "rename", "id": identity or row["path"], "path": row["path"], "created_at": stamp if resolved and parsed is not None else None, "unverifiable": undatable})
-                try:
-                    revision_rows = conn.execute("SELECT id, valid_from FROM revisions WHERE repo = ? AND number = ?", (repo, issue)).fetchall()
-                except sqlite3.OperationalError:
-                    revision_rows = []
-                for row in revision_rows:
+                    if parsed is None or parsed > comment_at:
+                        hold(case, issue, "review", row["id"], stamp,
+                             reason="after_comment_cutoff")
+
+            if item_at is not None and _table_exists(conn, "revisions"):
+                for row in conn.execute(
+                    "SELECT id, valid_from FROM revisions"
+                    " WHERE repo = ? AND number = ?",
+                    (repo, issue),
+                ):
                     stamp = row["valid_from"]
                     parsed = _parse_instant(stamp)
-                    if parsed is not None and parsed > at:
-                        key = (pr, "revision", row["id"], stamp)
-                        if key not in seen_held:
-                            seen_held.add(key)
-                            held_out.append({"pr": pr, "kind": "revision", "id": row["id"], "created_at": stamp, "unverifiable": False})
+                    if parsed is None or parsed > item_at:
+                        hold(case, issue, "revision", row["id"], stamp,
+                             reason="after_item_cutoff")
+
+            if comment_at is not None and _table_exists(conn, "item_path_refs"):
+                origin_stamps: dict[str, tuple[str | None, bool]] = {}
+                for row in conn.execute(
+                    "SELECT origin, path FROM item_path_refs"
+                    " WHERE repo = ? AND number = ?",
+                    (repo, issue),
+                ):
+                    origin = str(row["origin"] or "")
+                    if origin == "body" or origin.startswith("body:"):
+                        continue
+                    if origin not in origin_stamps:
+                        origin_stamps[origin] = derive.origin_timestamp(
+                            conn, repo, issue, origin
+                        )
+                    stamp, resolved = origin_stamps[origin]
+                    parsed = _parse_instant(stamp)
+                    if parsed is None or parsed > comment_at or not resolved:
+                        prefix = origin.split(":", 1)[0]
+                        kind = {
+                            "issue_comment": "comment_path",
+                            "review_comment": "review_comment_path",
+                            "review": "review_path",
+                            "rename": "rename",
+                        }.get(prefix, "path_ref")
+                        identity = origin.split(":", 1)[-1] if ":" in origin else origin
+                        hold(case, issue, kind, identity, stamp,
+                             reason="after_comment_cutoff", path=row["path"])
+
+            if item_at is not None:
+                sql = (
+                    "SELECT " + ", ".join(edge_fields)
+                    + " FROM edges WHERE repo = ? AND dst_id = ?"
+                    " AND src_type = 'item' AND dst_type = 'item'"
+                    " AND rel IN ('closes', 'closes_keyword')"
+                )
+                for row in conn.execute(sql, (repo, str(issue))):
+                    try:
+                        source_pr = int(row["src_id"])
+                    except (TypeError, ValueError):
+                        continue
+                    source = row["source"] if "source" in row.keys() else None
+                    evidence = row["evidence"] if "evidence" in row.keys() else None
+                    arrival, time_basis = _closure_arrival(conn, repo, source_pr, source, evidence)
+                    parsed = _parse_instant(arrival)
+                    if source_pr in closing_prs or parsed is None or parsed > item_at:
+                        hold(
+                            case, issue, "closing_link",
+                            f"{source_pr}:{row['dst_id']}:{row['rel']}", arrival,
+                            reason=(
+                                "closing_pr_excluded" if source_pr in closing_prs
+                                else "closure_via_merge" if time_basis == "pr_merged_at"
+                                else "after_item_cutoff"
+                            ),
+                            time_basis=time_basis,
+                        )
+
+        if item_at is not None:
             for row in conn.execute(
                 "SELECT pf.number, pf.path, i.merged_at FROM pr_files pf"
                 " JOIN items i ON i.repo = pf.repo AND i.number = pf.number"
-                " WHERE pf.repo = ? AND i.kind = 'pr' AND i.merged_at IS NOT NULL",
-                (repo,),
+                " WHERE pf.repo = ? AND i.kind = 'pr'"
+                " AND i.merged_at IS NOT NULL"
+                " AND (julianday(i.merged_at) >= julianday(?)"
+                " OR julianday(i.merged_at) IS NULL)",
+                (repo, normalized_item or str(item_cutoff)),
             ):
-                merged = _parse_instant(row["merged_at"])
-                if merged is not None and merged > at:
-                    key = (pr, "pr_file", row["number"], row["path"], row["merged_at"])
-                    if key not in seen_held:
-                        seen_held.add(key)
-                        held_out.append({"pr": pr, "kind": "pr_file", "id": f"{row['number']}:{row['path']}", "created_at": row["merged_at"], "unverifiable": False})
-            for row in conn.execute(
-                "SELECT src_id, dst_id, rel FROM edges WHERE repo = ?"
-                " AND src_type = 'item' AND rel IN ('closes', 'closes_keyword')",
-                (repo,),
-            ):
-                try:
-                    source_pr = int(row["src_id"])
-                except (TypeError, ValueError):
-                    continue
-                stamp = _item_created(conn, repo, source_pr)
-                arrival = _parse_instant(stamp)
-                if arrival is not None and arrival > at:
-                    key = (pr, "closing_link", source_pr, row["dst_id"], row["rel"])
-                    if key not in seen_held:
-                        seen_held.add(key)
-                        held_out.append({"pr": pr, "kind": "closing_link", "id": f"{source_pr}:{row['dst_id']}:{row['rel']}", "created_at": stamp, "unverifiable": False})
-        visible_files[str(pr)] = sorted(visible)
+                stamp = row["merged_at"]
+                merged = _parse_instant(stamp)
+                if merged is None or merged > item_at:
+                    hold(case, int(row["number"]), "pr_file",
+                         f"{row['number']}:{row['path']}", stamp,
+                         reason="after_item_cutoff", path=row["path"])
 
-    adapters = _truth_adapters(conn, repo)
     store_truth_counts = {name: len(instances) for name, instances in adapters.items()}
     per_mode_denominators = dict(store_truth_counts)
     controlled_modes = {"triage": 1, "localize": 1, "bundle": 2}
-    invalid_prs_by_mode = {}
     for controlled_mode, threshold in controlled_modes.items():
         invalid_prs = {
             case["pr"]
             for case in _fix_pr_cases(conn, repo, threshold)
             if _parse_instant(case.get("created_at")) is None
         }
-        invalid_prs_by_mode[controlled_mode] = invalid_prs
         per_mode_denominators[controlled_mode] -= sum(
             1 for instance in adapters[controlled_mode] if instance[0] in invalid_prs
         )
-    denominator_status = {
-        name: {
-            "kind": "post_control_estimate",
-            "for_executed_mode": name == mode,
-        }
-        for name in EVAL_MODES
-    }
-    measured_case_denominators = {}
     metric_name = {
         "triage": "eligible_targets",
         "similar": "eligible_targets",
@@ -1185,51 +1377,25 @@ def _visibility_diagnostics(
         "bundle": "truth_case_total",
     }[mode]
     metrics = result.get("metrics") or {}
-    measured_case_denominators[mode] = metrics.get(metric_name, 0)
-    if not isinstance(measured_case_denominators[mode], int):
-        measured_case_denominators[mode] = 0
+    measured = metrics.get(metric_name, 0)
+    measured_case_denominators = {mode: measured if isinstance(measured, int) else 0}
+    denominator_status = {
+        name: {
+            "kind": "post_control_estimate",
+            "for_executed_mode": name == mode,
+        }
+        for name in EVAL_MODES
+    }
     return {
         "visible_files": visible_files,
+        "case_cutoffs": case_cutoffs,
+        "path_status": path_status,
         "held_out_identities": held_out,
         "per_mode_denominators": per_mode_denominators,
         "store_truth_counts": store_truth_counts,
         "denominator_status": denominator_status,
         "measured_case_denominators": measured_case_denominators,
     }
-
-
-def _anchorless(
-    conn: sqlite3.Connection,
-    repo: str,
-    number: int,
-    cutoff: str | None = None,
-    weights: dict | None = None,
-) -> bool:
-    caps = derive._Capabilities(conn)
-    context = derive.build_context(conn, repo, caps, item_cutoff=cutoff)
-    target = context["items"].get(number)
-    if target is None:
-        return False
-    weights = load_weights() if weights is None else weights
-    for other in context["items"].values():
-        if other.number == number:
-            continue
-        if target.signatures & other.signatures or target.neighbors & other.neighbors:
-            return False
-        shared = target.paths & other.paths
-        if shared and len(shared) / min(len(target.paths), len(other.paths)) >= derive._FILES_DIRECT_SHARE:
-            return False
-    support, file_support, population = derive._coupling_index(conn, repo, caps, item_cutoff=cutoff)
-    if population:
-        context.update(coupling_support=support, coupling_filesupport=file_support, coupling_population=population)
-        for other in context["items"].values():
-            if other.number == number:
-                continue
-            score, _pairs = derive._cochange_between(target.paths, other.paths, context)
-            components = {"cochange": {"score": score}}
-            if "cochange" in derive._anchor_list(target, other, components, context, weights):
-                return False
-    return True
 
 
 def replay_reconciliation(
@@ -1240,19 +1406,34 @@ def replay_reconciliation(
     result: dict | None = None,
     leakage: dict[int, list[str]] | None = None,
     replayed_prs: set[int] | None = None,
-    weights: dict | None = None,
+    sample: dict | None = None,
 ) -> dict:
-    """Reconcile each mode's complete truth set with replay outcomes."""
+    """Reconcile native truth against evidence recorded by the executed mode."""
     result = result or {}
+    sample = sample or result.get("sample") or result.get("_sample") or {}
     adapters = _truth_adapters(conn, repo)
     stages: list[dict] = []
     not_replayed: list[dict] = []
     cases_by_pr = {case["pr"]: case for case in _fix_pr_cases(conn, repo, 1)}
     per_pr_entries: dict[int, list[dict]] = {}
     for entry in result.get("per_fix_pr", []):
-        per_pr_entries.setdefault(entry.get("pr"), []).append(entry)
+        try:
+            pr = int(entry["pr"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        per_pr_entries.setdefault(pr, []).append(entry)
     per_fix = {pr: entries[-1] for pr, entries in per_pr_entries.items()}
-    per_target = {entry.get("target"): entry for entry in result.get("per_target", [])}
+    per_target = {}
+    for entry in result.get("per_target", []):
+        try:
+            per_target[int(entry["target"])] = entry
+        except (KeyError, TypeError, ValueError):
+            continue
+    sample_exclusions = {
+        entry["pr"]: entry["reason"]
+        for entry in sample.get("exclusions", ())
+        if entry.get("pr") is not None
+    }
     for identity in adapters[mode]:
         if mode == "triage" and replayed_prs is not None and identity[0] not in replayed_prs:
             pr, issue = identity
@@ -1260,90 +1441,119 @@ def replay_reconciliation(
                 "instance": f"{pr}:{issue}",
                 "pr": pr,
                 "issue": issue,
-                "reason": (
-                    "not_replayed (case created_at missing/unparseable)"
-                    if _parse_instant(cases_by_pr.get(identity[0], {}).get("created_at")) is None
-                    else "not_replayed (case not selected by sample)"
-                ),
+                "reason": sample_exclusions.get(pr, "not_replayed (case not selected by sample)"),
             })
             continue
+
+        reason = None
         if mode in ("triage", "bundle"):
-            pr, issue = identity[:2]
+            pr = int(identity[0])
+            endpoints = [int(number) for number in identity[1:]]
             case = cases_by_pr.get(pr)
-            endpoint = int(issue)
-            missing = case is None or _parse_instant(case.get("created_at")) is None
-            unassigned = False
-            if case is not None and not missing:
-                created = _parse_instant(_item_created(conn, repo, endpoint))
-                unassigned = created is None or created > _parse_instant(case["created_at"])
             entry = per_fix.get(pr, {})
-            gated = endpoint in set((entry.get("gated") or {}).get("numbers", ()))
+            missing = case is None or _parse_instant(case.get("created_at")) is None
+            excluded = {int(number) for number in entry.get("excluded_endpoints", ())}
+            endpoint_times = [_parse_instant(_item_created(conn, repo, number)) for number in endpoints]
+            post_cutoff = case is not None and _parse_instant(case.get("created_at")) is not None and any(
+                stamp is None or stamp > _parse_instant(case["created_at"])
+                for stamp in endpoint_times
+            )
             if mode == "triage":
                 ranked = list(entry.get("ranked", ()))
-                hit = endpoint in set(ranked[:3])
+                candidate_pool = set(ranked)
+                hit = any(number in ranked[:3] for number in endpoints)
+                gated_numbers = set((entry.get("gated") or {}).get("numbers", ()))
+                gated = any(number in gated_numbers for number in endpoints)
+                if missing:
+                    stage, reason = "missing", "case_cutoff_unavailable"
+                elif any(number in excluded for number in endpoints) or post_cutoff:
+                    stage, reason = "unassigned", "endpoint_excluded_or_after_cutoff"
+                elif hit:
+                    stage = "hit"
+                elif gated:
+                    stage, reason = "gated", "executed_ranker_gate"
+                elif endpoints[0] in candidate_pool:
+                    issue_number = endpoints[0]
+                    has_analog = entry.get("analog_admissions", {}).get(issue_number)
+                    resolved_paths = entry.get("visible_paths", {}).get(issue_number)
+                    if has_analog is False and resolved_paths == []:
+                        stage, reason = "anchorless", "no_resolved_paths_or_merged_pr_anchor"
+                    else:
+                        stage, reason = "ranked_out", "outside_top3"
+                else:
+                    stage = "unassigned"
+                    reason = "rank_limit_exclusion" if entry.get("cap_bound") else "anchor_admission_not_recorded"
             else:
-                ranked = list(entry.get("pool", ()))
-                proposed_pairs = {tuple(sorted(pair)) for pair in entry.get("proposed_pairs", ())}
-                hit = tuple(sorted(identity[1:])) in proposed_pairs
-            if hit:
-                stage = "hit"
-            elif missing:
-                stage = "missing"
-            elif gated:
-                stage = "gated"
-            elif unassigned:
-                stage = "unassigned"
-            elif mode == "triage" and endpoint not in set(entry.get("gated", {}).get("numbers", ())) and _anchorless(conn, repo, endpoint, case.get("created_at") if case else None, weights):
-                stage = "anchorless"
-            elif case and endpoint in case["closed"]:
-                stage = "ranked_out"
-            else:
-                stage = "missing"
+                pool = {int(number) for number in entry.get("pool", ())}
+                proposals = {tuple(sorted(map(int, pair))) for pair in entry.get("proposed_pairs", ())}
+                hit = tuple(sorted(endpoints)) in proposals
+                if missing:
+                    stage, reason = "missing", "case_cutoff_unavailable"
+                elif any(number in excluded for number in endpoints) or post_cutoff:
+                    stage, reason = "unassigned", "endpoint_excluded_or_after_cutoff"
+                elif hit:
+                    stage = "hit"
+                elif all(number in pool for number in endpoints):
+                    stage, reason = "ranked_out", "both_endpoints_admitted_pair_not_proposed"
+                else:
+                    stage = "unassigned"
+                    missing_endpoints = set(endpoints) - pool
+                    ranked_out = set(entry.get("initial_pool_ranked_out_endpoints", ()))
+                    reason = (
+                        "rank_limit_exclusion" if missing_endpoints <= ranked_out
+                        else "endpoint_admission_not_recorded"
+                    )
+            issue = endpoints[0]
+
         elif mode == "similar":
-            target, partner = identity
+            target, partner = map(int, identity)
             entry = per_target.get(target, {})
-            visible = set(entry.get("visible", ()))
-            ranked = set(entry.get("ranked", ()))
-            if partner in ranked:
+            cutoff = _parse_instant(entry.get("item_cutoff") or entry.get("created_at") or _item_created(conn, repo, target))
+            visible = {int(number) for number in entry.get("visible", ())}
+            ranked = {int(number) for number in entry.get("ranked", ())}
+            present = {int(number) for number in entry.get("present", ())}
+            partner_cutoff = _parse_instant(_item_created(conn, repo, partner))
+            if not entry:
+                stage, reason = "unassigned", "executed_case_not_recorded"
+            elif cutoff is None:
+                stage, reason = "missing", "target_cutoff_unavailable"
+            elif partner_cutoff is None or partner_cutoff > cutoff:
+                stage, reason = "unassigned", "partner_after_or_without_target_cutoff"
+            elif partner in ranked:
                 stage = "hit"
-            elif _parse_instant(_item_created(conn, repo, target)) is None:
-                stage = "missing"
-            elif _anchorless(conn, repo, target, _item_created(conn, repo, target), weights):
-                stage = "anchorless"
             elif partner in visible:
-                stage = "ranked_out"
+                stage, reason = "ranked_out", "outside_top5"
+            elif partner in present:
+                stage, reason = "anchorless", "present_in_executed_context_not_admitted"
             else:
-                stage = "unassigned"
+                stage, reason = "unassigned", "partner_not_admitted_by_executed_scorer"
             pr, issue = target, partner
+
         elif mode == "localize":
             pr, path = identity
-            entries = per_pr_entries.get(pr, [])
-            ranked_any = any(path in set(entry.get("ranked", ())) for entry in entries)
-            missing = not entries or all(
-                _parse_instant(entry.get("created_at")) is None for entry in entries
-            )
-            issue_entries = {
-                entry.get("issue"): entry
-                for entry in entries
-                if entry.get("issue") is not None
-            }
-            anchorless = bool(issue_entries) and len(issue_entries) == len(entries) and all(
-                _anchorless(conn, repo, issue_number, entry.get("created_at"), weights)
-                for issue_number, entry in issue_entries.items()
-            )
-            pool_any = any(path in set(entry.get("pool", ())) for entry in entries)
-            if ranked_any:
+            entries = per_pr_entries.get(int(pr), [])
+            issue_entries = [entry for entry in entries if entry.get("issue") is not None]
+            ranked_any = any(path in set(entry.get("ranked", ())) for entry in issue_entries)
+            pool_any = any(path in set(entry.get("pool", ())) for entry in issue_entries)
+            issue_cutoffs = [
+                _parse_instant(entry.get("target_created_at") or _item_created(conn, repo, int(entry["issue"])))
+                for entry in issue_entries
+            ]
+            if not issue_entries:
+                stage, reason = "missing", "executed_issue_case_not_recorded"
+            elif all(cutoff is None for cutoff in issue_cutoffs):
+                stage, reason = "missing", "target_cutoff_unavailable"
+            elif ranked_any:
                 stage = "hit"
-            elif missing:
-                stage = "missing"
-            elif anchorless:
-                stage = "anchorless"
             elif pool_any:
-                stage = "ranked_out"
+                stage, reason = "ranked_out", "outside_top5"
             else:
-                stage = "unassigned"
+                stage, reason = "unassigned", "path_not_in_executed_path_pool"
             issue = path
+
         record = {"instance": f"{pr}:{issue}", "pr": pr, "issue": issue, "stage": stage}
+        if reason is not None:
+            record["reason"] = reason
         if mode == "similar":
             record.update(target=pr, partner=issue)
         elif mode == "localize":
@@ -1352,26 +1562,21 @@ def replay_reconciliation(
             record["issues"] = list(identity[1:])
             record["instance"] = f"{pr}:{identity[1]}:{identity[2]}"
         stages.append(record)
-    counts = {stage: sum(record["stage"] == stage for record in stages) for stage in _ATTRIBUTION_STAGES}
-    controlled_modes = {"triage": 1, "localize": 1, "bundle": 2}
-    invalid_prs_by_mode = {
-        controlled_mode: {
-            case["pr"]
-            for case in _fix_pr_cases(conn, repo, threshold)
-            if _parse_instant(case.get("created_at")) is None
-        }
-        for controlled_mode, threshold in controlled_modes.items()
+
+    counts = {
+        stage: sum(record["stage"] == stage for record in stages)
+        for stage in _ATTRIBUTION_STAGES
     }
-    denominators = {name: len(instances) for name, instances in adapters.items()}
-    for controlled_mode in controlled_modes:
-        denominators[controlled_mode] -= sum(
-            1 for instance in adapters[controlled_mode]
-            if instance[0] in invalid_prs_by_mode[controlled_mode]
-        )
-    if mode == "triage" and result and not any(
-        entry.get("scoreable") for entry in result.get("per_fix_pr", [])
-    ):
-        denominators["triage"] = 0
+    visibility = _visibility_diagnostics(
+        conn, repo, _mode_visibility_cases(conn, repo, mode, result),
+        mode=mode, result=result, adapters=adapters,
+    )
+    store_truth_counts = visibility["store_truth_counts"]
+    denominators = {
+        **visibility["per_mode_denominators"],
+        **visibility["measured_case_denominators"],
+    }
+
     baselines = result.get("baselines") or {}
     baseline = baselines.get("lowest_number_first")
     baseline_disclosure = baseline if baseline is not None else {"value": None, "reason": "no replayed pool"}
@@ -1380,6 +1585,28 @@ def replay_reconciliation(
     if mode == "triage" and not cap_cases:
         cap_cases = [entry["pr"] for entry in result.get("per_fix_pr", ()) if entry.get("cap_bound")]
     ceilings = {"limit": _POOL_CAP, "bound": bool(cap_cases), "cases": cap_cases}
+    if mode == "bundle":
+        applied = {
+            entry["pr"]: entry["pool_limit"]
+            for entry in result.get("per_fix_pr", ())
+            if isinstance(entry.get("pool_limit"), int)
+        }
+        limits = set(applied.values())
+        cap_cases = [
+            entry["pr"] for entry in result.get("per_fix_pr", ())
+            if entry.get("initial_pool_bound")
+        ]
+        ceilings = {
+            "limit": next(iter(limits)) if len(limits) == 1 else None,
+            "bound": bool(cap_cases),
+            "cases": cap_cases,
+            "scope": "initial_ungated_pool",
+            "blocker_relaxation_may_expand": True,
+        }
+        if len(limits) > 1:
+            ceilings["per_case_limits"] = applied
+    elif mode in ("similar", "localize"):
+        ceilings = {"limit": None, "bound": False, "cases": [], "rank_window": 5}
     disclosed_baselines = {"lowest_number_first": baseline_disclosure}
     mode_keys = {"similar": "random_recall_at_5", "localize": "most_touched", "bundle": "random_same_size", "triage": "lowest_number_first"}
     for name, key in mode_keys.items():
@@ -1387,23 +1614,12 @@ def replay_reconciliation(
         disclosed_baselines[name] = value if value is not None else {"value": None, "reason": f"no replayed pool for {name}"}
     if mode == "triage":
         disclosed_baselines["lowest_number_first"] = baseline_disclosure
-    if not stages:
-        for stage in _ATTRIBUTION_STAGES:
-            counts[stage] = 0
-    all_instances = [record["instance"] for record in stages] + [
-        record["instance"] for record in not_replayed
-    ]
-    # exactly_once covers the full store-truth partition: sampled-out
-    # undatable instances remain in not_replayed, and controlled instances
-    # remain attributed to their lifecycle stage.
-    expected_instances = len(adapters[mode])
+
+    all_instances = [record["instance"] for record in stages + not_replayed]
     attribution = {
         "stages": stages,
         "counts": counts,
-        "exactly_once": (
-            len(all_instances) == len(set(all_instances))
-            and len(all_instances) == expected_instances
-        ),
+        "exactly_once": len(all_instances) == len(set(all_instances)) == len(adapters[mode]),
         "truth_controls": _truth_control_counts(conn, repo),
         "not_replayed": not_replayed,
         "sampling": {
@@ -1412,13 +1628,32 @@ def replay_reconciliation(
             "not_replayed_instances": len(not_replayed),
         },
     }
+    empty_denominators = {}
+    for name, count in denominators.items():
+        if count == 0:
+            reason = (
+                f"{name} has no eligible denominator after controls"
+                if name == mode and store_truth_counts.get(name, 0) > 0
+                else f"{name} has no store-derived truth"
+            )
+            empty_denominators[name] = {"denominator": 0, "reason": reason}
+        else:
+            empty_denominators[name] = count
     return {
         "attribution": attribution,
-        "visibility": _visibility_diagnostics(
-            conn, repo, _fix_pr_cases(conn, repo, 1), mode=mode, result=result
-        ),
-        "disclosures": {"empty_denominators": {name: ({"denominator": count, "reason": f"{name} has no store-derived truth"} if count == 0 else count) for name, count in denominators.items()}, "baselines": disclosed_baselines, "candidate_ceilings": ceilings,
-                       "denominator_units": "per_mode_denominators count store-truth instances after controls; visibility.measured_case_denominators counts cases for the executed mode"},
+        "visibility": visibility,
+        "disclosures": {
+            "empty_denominators": empty_denominators,
+            "baselines": disclosed_baselines,
+            "candidate_ceilings": ceilings,
+            "denominator_units": (
+                "visibility.per_mode_denominators estimates post-control store-truth instances; "
+                "visibility.measured_case_denominators counts eligible targets (similar, "
+                "localize, triage) or eligible truth pairs across fix-PR cases (bundle) "
+                "for the executed mode. empty_denominators uses the measured unit for the "
+                "executed mode and the estimated unit for the other modes."
+            ),
+        },
     }
 
 
@@ -1435,285 +1670,230 @@ def _paired_route_replay(conn: sqlite3.Connection, repo: str, weights: dict, cas
         return _paired_route_replay_locked(conn, repo, weights, cases, corpus_sha256)
 
 
-def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: dict, cases: list[dict], corpus_sha256: str | None) -> dict:
-    """Run both instrumented passes while holding the shared scoring lock."""
-    operation_counts: dict[str, int] = {}
-    operation_timings: dict[str, dict[str, float]] = {}
-    measured_selection_timings: dict[str, float] = {}
-    route_timings: dict[str, float] = {}
-    triage_total_timings: dict[str, float] = {}
-    capture_timings: dict[str, float] = {}
-    reverse_timings: dict[str, float] = {}
-    enrichment_timings: dict[str, float] = {}
-    instrumentation_overhead: dict[str, float] = {}
-    row_counts = {"reference": 0, "optimized": 0}
+def _paired_route_replay_locked(
+    conn: sqlite3.Connection,
+    repo: str,
+    weights: dict,
+    cases: list[dict],
+    corpus_sha256: str | None,
+) -> dict:
+    """Compare both routes before moving on to another case."""
+    route_order = ("reference", "optimized")
+    diagnostic_route_order = ("optimized", "reference")
+    operations = ("pair_components", "_rank_candidates", "_anchor_list", "path_parts")
+    operation_counts = {f"{route}.{op}": 0 for route in route_order for op in operations}
+    operation_timings = {route: dict.fromkeys(operations, 0.0) for route in route_order}
+    selection_timings = dict.fromkeys(route_order, 0.0)
+    triage_timings = dict.fromkeys(route_order, 0.0)
+    capture_timings = dict.fromkeys(route_order, 0.0)
+    reverse_timings = dict.fromkeys(route_order, 0.0)
+    row_counts = dict.fromkeys(route_order, 0)
+    capture_ranker_calls = {route: {} for route in route_order}
+    capture_candidate_counts = {route: {} for route in route_order}
+    capture_candidate_list_lengths = {route: {} for route in route_order}
+    capture_case_targets = {route: [] for route in route_order}
+    case_count = 0
     identity_diff = []
-    route_results: dict[str, dict[int, list[dict]]] = {"reference": {}, "optimized": {}}
-    candidate_results: dict[str, dict[int, list[list[dict]]]] = {"reference": {}, "optimized": {}}
-    capture_ranker_calls: dict[str, dict[str, dict[str, int]]] = {
-        "reference": {}, "optimized": {},
-    }
-    capture_candidate_counts: dict[str, dict[str, dict[str, int]]] = {
-        "reference": {}, "optimized": {},
-    }
-    capture_candidate_list_lengths: dict[str, dict[str, int]] = {
-        "reference": {}, "optimized": {},
-    }
-    capture_case_targets: dict[str, list[dict]] = {"reference": [], "optimized": []}
-    route_order = ["reference", "optimized"]
-    for route in route_order:
-        operation_counts.update({
-            f"{route}.{operation}": 0
-            for operation in ("pair_components", "_rank_candidates", "_anchor_list", "path_parts")
-        })
-        operation_timings[route] = {
-            operation: 0.0
-            for operation in ("pair_components", "_rank_candidates", "_anchor_list", "path_parts")
+    reverse_identity_diff = []
+    config_digest = None
+
+    def check_config(out: dict) -> None:
+        nonlocal config_digest
+        effective = dict(out["weights"])
+        affinity = effective.pop("affinity")
+        actual_digest = {
+            key: hashlib.sha256(
+                json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            for key, value in (
+                ("derive", affinity), ("triage", effective),
+                ("claims", out["claims_config"]),
+            )
         }
-        measured_selection_timings[route] = 0.0
-        route_timings[route] = 0.0
-        triage_total_timings[route] = 0.0
-        capture_timings[route] = 0.0
-        reverse_timings[route] = 0.0
-        enrichment_timings[route] = 0.0
-        instrumentation_overhead[route] = 0.0
-        row_counts[route] = 0
-    derive_digest = hashlib.sha256(json.dumps(weights, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
-    triage_cfg = derive.load_triage_config(*derive._triage_config_chain(conn, None))
-    triage_echo = {key: value for key, value in triage_cfg.items() if key != "_config_source"}
-    triage_digest = hashlib.sha256(json.dumps(triage_echo, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
-    config_digest = {"derive": derive_digest, "triage": triage_digest}
-    for route in route_order:
-        capture_elapsed = 0.0
-        capture_ranker_elapsed = 0.0
-        row_elapsed = 0.0
-        selection_elapsed = 0.0
-        triage_total_elapsed = 0.0
-        selection_active = False
-        counts = {"pair_components": 0, "_rank_candidates": 0, "_anchor_list": 0, "path_parts": 0, "capture_ranker": 0}
-        original = {
-            name: getattr(derive, name)
-            for name in ("pair_components", "_rank_candidates", "_anchor_list", "_cached_path_meta", "_rank_candidates_reference", "_pair_components_reference", "_anchor_list_reference", "PurePosixPath")
-        }
-        current_pr: int | None = None
-        capture_mode = {"active": False}
-        ranker_active = {"active": False}
+        if config_digest is None:
+            config_digest = actual_digest
+        elif actual_digest != config_digest:
+            raise PairReplayDivergenceError(
+                "pair_replay_divergence: effective configuration changed during replay",
+                {"pair_replay": {"config_digest": config_digest,
+                                 "changed_config_digest": actual_digest}},
+            )
 
-        def _record_ranker_call(pr_key, target_key):
-            pr_text = str(pr_key)
-            target_text = str(target_key)
-            call_counts = capture_ranker_calls[route].setdefault(pr_text, {})
-            call_counts[target_text] = call_counts.get(target_text, 0) + 1
-
-        def _record_candidate(route_key, pr_key, target_key, value):
-            candidate_results[route_key].setdefault(pr_key, []).append(value)
-            pr_text = str(pr_key)
-            target_text = str(target_key)
-            append_counts = capture_candidate_counts[route_key].setdefault(pr_text, {})
-            append_counts[target_text] = append_counts.get(target_text, 0) + 1
-            append_key = f"{pr_text}:{target_text}"
-            append_lengths = capture_candidate_list_lengths[route_key]
-            append_lengths[append_key] = len(value)
-
-        def wrap(name, function):
-            def counted(*args, **kwargs):
-                nonlocal capture_ranker_elapsed, selection_elapsed
-                if name == "path_parts" and not ranker_active["active"]:
-                    return function(*args, **kwargs)
-                previous_ranker_active = ranker_active["active"]
-                if name == "_rank_candidates":
-                    ranker_active["active"] = True
-                started = time.perf_counter()
-                try:
-                    value = function(*args, **kwargs)
-                finally:
-                    elapsed = time.perf_counter() - started
-                    ranker_active["active"] = previous_ranker_active
-                    if name == "_rank_candidates" and capture_mode["active"]:
-                        capture_ranker_elapsed += elapsed
-                        counts["capture_ranker"] += 1
-                    else:
-                        operation_timings.setdefault(route, {}).setdefault(name, 0.0)
-                        operation_timings[route][name] += elapsed
-                        if name == "_rank_candidates" and selection_active:
-                            selection_elapsed += elapsed
-                        counts[name] += 1
-                if name == "_rank_candidates" and current_pr is not None:
-                    _record_ranker_call(current_pr, int(args[2]))
-                    if isinstance(value, list) and not capture_mode["active"]:
-                        _record_candidate(route, current_pr, int(args[2]), value)
-                return value
-            return counted
-
-        def wrap_reference(name, function):
-            def counted(*args, **kwargs):
-                nonlocal capture_ranker_elapsed, selection_elapsed
-                if name == "path_parts" and not ranker_active["active"]:
-                    return function(*args, **kwargs)
-                previous_ranker_active = ranker_active["active"]
-                if name == "_rank_candidates":
-                    ranker_active["active"] = True
-                started = time.perf_counter()
-                try:
-                    value = function(*args, **kwargs)
-                finally:
-                    elapsed = time.perf_counter() - started
-                    ranker_active["active"] = previous_ranker_active
-                    if name == "_rank_candidates" and capture_mode["active"]:
-                        capture_ranker_elapsed += elapsed
-                        counts["capture_ranker"] += 1
-                    else:
-                        operation_timings.setdefault(route, {}).setdefault(name, 0.0)
-                        operation_timings[route][name] += elapsed
-                        if name == "_rank_candidates" and selection_active:
-                            selection_elapsed += elapsed
-                        counts[name] += 1
-                if name == "_rank_candidates" and current_pr is not None:
-                    _record_ranker_call(current_pr, int(args[2]))
-                    if isinstance(value, list) and not capture_mode["active"]:
-                        _record_candidate(route, current_pr, int(args[2]), value)
-                return value
-            return counted
-        if route == "optimized":
-            derive.pair_components = wrap("pair_components", derive.pair_components)
-            derive._rank_candidates = wrap("_rank_candidates", derive._rank_candidates)
-            derive._anchor_list = wrap("_anchor_list", derive._anchor_list)
-            derive.PurePosixPath = wrap("path_parts", derive.PurePosixPath)
-        else:
-            derive._rank_candidates_reference = wrap_reference("_rank_candidates", original["_rank_candidates_reference"])
-            derive._pair_components_reference = wrap_reference("pair_components", original["_pair_components_reference"])
-            derive._anchor_list_reference = wrap_reference("_anchor_list", original["_anchor_list_reference"])
-            derive.PurePosixPath = wrap_reference("path_parts", original["PurePosixPath"])
-        try:
-            for case in cases:
-                stamp = case.get("created_at")
-                if _parse_instant(stamp) is None:
-                    continue
-                prepared = prepare_snapshot(conn, repo, as_of=stamp, exclude_pr=case["pr"], reopen=True)
-                try:
-                    current_pr = int(case["pr"])
-                    candidate_results[route].setdefault(current_pr, [])
-                    route_results[route].setdefault(current_pr, [])
-                    selection_started = time.perf_counter()
-                    selection_active = True
-                    try:
-                        out = derive.triage(prepared, repo, limit=1000, include_gated=True, weights=weights, route=route)
-                    finally:
-                        selection_active = False
-                    triage_total_elapsed += time.perf_counter() - selection_started
-                    enrichment_started = time.perf_counter()
-                    rows = list(out.get("rows", []))
-                    row_counts[route] += len(rows)
-                    route_results[route][current_pr] = rows
-                    row_elapsed += time.perf_counter() - enrichment_started
-                    caps = derive._Capabilities(prepared)
-                    context = derive.build_context(prepared, repo, caps)
-                    coupling, file_support, population = derive._coupling_index(prepared, repo, caps)
-                    context.update(coupling_support=coupling, coupling_filesupport=file_support, coupling_population=population, route=route)
-                    ranker = (
-                        derive._rank_candidates_reference
-                        if route == "reference" else derive._rank_candidates
-                    )
-                    capture_started = time.perf_counter()
-                    expected_targets: set[int] = set()
-                    capture_mode["active"] = True
-                    try:
-                        for target in context["items"]:
-                            try:
-                                candidates = ranker(
-                                    context, weights, target, None, frozenset(), False
-                                )
-                            except LookupError:
-                                continue
-                            target_number = int(target)
-                            expected_targets.add(target_number)
-                            _record_candidate(route, int(case["pr"]), target_number, candidates)
-                    finally:
-                        capture_mode["active"] = False
-                    capture_case_targets[route].append({
-                        "pr": int(case["pr"]),
-                        "eligible_targets": sorted(expected_targets),
-                    })
-                    capture_elapsed += time.perf_counter() - capture_started
-                finally:
-                    drop_snapshot(prepared)
-        finally:
-            for name, function in original.items():
-                setattr(derive, name, function)
-        measured_selection_timings[route] = selection_elapsed
-        route_timings[route] = selection_elapsed
-        triage_total_timings[route] = triage_total_elapsed
-        capture_timings[route] = capture_ranker_elapsed
-        enrichment_timings[route] = max(0.0, triage_total_elapsed - selection_elapsed)
-        ranker_total = counts["capture_ranker"] + counts["_rank_candidates"]
-        captured_targets = sum(
-            len(targets) for targets in capture_candidate_counts[route].values()
+    def forward(case: dict, route: str) -> tuple[list[dict], list[tuple[int, list[dict]]]]:
+        prepared = prepare_snapshot(
+            conn, repo, as_of=case["created_at"], exclude_pr=case["pr"], reopen=True,
         )
-        if ranker_total:
-            operation_counts[f"{route}.rank_candidates_total"] = ranker_total
-        if captured_targets:
-            operation_counts[f"{route}.capture_candidate_targets"] = captured_targets
-        for operation, count in counts.items():
-            if operation == "capture_ranker":
-                if count:
-                    operation_counts[f"{route}.capture_ranker"] = count
-            elif operation == "path_parts" and count:
-                operation_counts[f"{route}.path_parts"] = count
-            else:
-                operation_counts[f"{route}.{operation}"] = count
-    for pr in sorted(set(route_results["reference"]) | set(route_results["optimized"])):
-        reference = {"triage": route_results["reference"].get(pr, []), "candidates": candidate_results["reference"].get(pr, [])}
-        optimized = {"triage": route_results["optimized"].get(pr, []), "candidates": candidate_results["optimized"].get(pr, [])}
+        candidate_lists = []
+        in_triage = True
+        ranker_active = False
+        names = (
+            ("pair_components", "_rank_candidates", "_anchor_list", "PurePosixPath")
+            if route == "optimized"
+            else ("_pair_components_reference", "_rank_candidates_reference",
+                  "_anchor_list_reference", "PurePosixPath")
+        )
+        originals = {name: getattr(derive, name) for name in names}
+
+        def wrap(op, run_operation):
+            def measured(*args, **kwargs):
+                nonlocal ranker_active
+                if not derive.paired_scoring_replay_active() or (op == "path_parts" and not ranker_active):
+                    return run_operation(*args, **kwargs)
+                previous_ranker_active = ranker_active
+                if op == "_rank_candidates":
+                    ranker_active = True
+                started = time.perf_counter()
+                try:
+                    result = run_operation(*args, **kwargs)
+                finally:
+                    elapsed = time.perf_counter() - started
+                    ranker_active = previous_ranker_active
+                    if op == "_rank_candidates" and not in_triage:
+                        key = f"{route}.capture_ranker"
+                        operation_counts[key] = operation_counts.get(key, 0) + 1
+                        capture_timings[route] += elapsed
+                    else:
+                        operation_counts[f"{route}.{op}"] += 1
+                        operation_timings[route][op] += elapsed
+                        if op == "_rank_candidates":
+                            selection_timings[route] += elapsed
+                if op == "_rank_candidates":
+                    number = args[2] if len(args) > 2 else kwargs["number"]
+                    candidate_lists.append((number, result))
+                    pr_key, target_key = str(case["pr"]), str(number)
+                    calls = capture_ranker_calls[route].setdefault(pr_key, {})
+                    calls[target_key] = calls.get(target_key, 0) + 1
+                    appends = capture_candidate_counts[route].setdefault(pr_key, {})
+                    appends[target_key] = appends.get(target_key, 0) + 1
+                    capture_candidate_list_lengths[route][f"{pr_key}:{target_key}"] = len(result)
+                return result
+            return measured
+
+        try:
+            for name, op in zip(names, operations):
+                setattr(derive, name, wrap(op, originals[name]))
+            started = time.perf_counter()
+            out = derive.triage(
+                prepared, repo, limit=1000, include_gated=True,
+                weights=weights, route=route,
+            )
+            triage_timings[route] += time.perf_counter() - started
+            in_triage = False
+            check_config(out)
+            rows = out["rows"]
+            row_counts[route] += len(rows)
+            capabilities = derive._Capabilities(prepared)
+            context = derive.build_context(prepared, repo, capabilities)
+            coupling, support, population = derive._coupling_index(prepared, repo, capabilities)
+            context.update(
+                coupling_support=coupling, coupling_filesupport=support,
+                coupling_population=population, route=route,
+            )
+            ranker = getattr(derive, names[1])
+            captured_targets = []
+            for target in context["items"]:
+                try:
+                    ranker(context, weights, target, None, frozenset(), False)
+                except LookupError:
+                    continue
+                captured_targets.append(target)
+            capture_case_targets[route].append({
+                "pr": case["pr"], "eligible_targets": sorted(captured_targets),
+            })
+            return rows, candidate_lists
+        finally:
+            for name, function in originals.items():
+                setattr(derive, name, function)
+            drop_snapshot(prepared)
+
+    def first_difference(reference: list, optimized: list) -> int:
+        return next(
+            (index for index, (a, b) in enumerate(zip(reference, optimized)) if a != b),
+            min(len(reference), len(optimized)),
+        )
+
+    def compare_case(case: dict) -> None:
+        pr = case["pr"]
+        reference, reference_candidates = forward(case, "reference")
+        optimized, optimized_candidates = forward(case, "optimized")
+        differences = {}
         if reference != optimized:
-            identity_diff.append({"pr": pr, "reference": reference, "optimized": optimized})
-    equivalent = not identity_diff
-    reverse_results: dict[str, dict[int, list[dict]]] = {"reference": {}, "optimized": {}}
-    for route in ("optimized", "reference"):
-        reverse_elapsed = 0.0
-        triage_total_uninstrumented = 0.0
-        reverse_results[route] = {}
-        for case in cases:
-            stamp = case.get("created_at")
-            if _parse_instant(stamp) is None:
-                continue
-            prepared = prepare_snapshot(conn, repo, as_of=stamp, exclude_pr=case["pr"], reopen=True)
+            index = first_difference(reference, optimized)
+            differences["triage"] = {
+                "reference_rows": len(reference),
+                "optimized_rows": len(optimized),
+                "reference_number": reference[index].get("number") if index < len(reference) else None,
+                "optimized_number": optimized[index].get("number") if index < len(optimized) else None,
+            }
+        if reference_candidates != optimized_candidates:
+            mismatch = first_difference(reference_candidates, optimized_candidates)
+            differences["candidates"] = {
+                "call_index": mismatch,
+                "reference_target": (
+                    reference_candidates[mismatch][0] if mismatch < len(reference_candidates) else None
+                ),
+                "optimized_target": (
+                    optimized_candidates[mismatch][0] if mismatch < len(optimized_candidates) else None
+                ),
+            }
+        if differences:
+            identity_diff.append({"pr": pr, **differences})
+        del reference_candidates, optimized_candidates
+        for route, expected in (("optimized", optimized), ("reference", reference)):
+            prepared = prepare_snapshot(
+                conn, repo, as_of=case["created_at"], exclude_pr=pr, reopen=True,
+            )
             try:
                 reverse_started = time.perf_counter()
                 replayed = derive.triage(
                     prepared, repo, limit=1000, include_gated=True,
                     weights=weights, route=route,
                 )
-                reverse_case_elapsed = time.perf_counter() - reverse_started
-                reverse_elapsed += reverse_case_elapsed
-                triage_total_uninstrumented += reverse_case_elapsed
-                reverse_results[route][int(case["pr"])] = replayed.get("rows", [])
+                reverse_timings[route] += time.perf_counter() - reverse_started
+                check_config(replayed)
+                if replayed["rows"] != expected:
+                    reverse_identity_diff.append({"pr": pr, "route": route})
             finally:
                 drop_snapshot(prepared)
-        reverse_timings[route] = reverse_elapsed
-        instrumentation_overhead[route] = max(
-            0.0, triage_total_timings[route] - triage_total_uninstrumented
+
+    for case in cases:
+        if _parse_instant(case.get("created_at")) is not None:
+            compare_case(case)
+            case_count += 1
+
+    for route in route_order:
+        total = operation_counts[f"{route}._rank_candidates"] + operation_counts.get(
+            f"{route}.capture_ranker", 0,
         )
-    reverse_equivalent = all(
-        route_results[route].get(pr) == reverse_results[route].get(pr)
+        if total:
+            operation_counts[f"{route}.rank_candidates_total"] = total
+        targets = sum(len(counts) for counts in capture_candidate_counts[route].values())
+        if targets:
+            operation_counts[f"{route}.capture_candidate_targets"] = targets
+    equivalent = not identity_diff
+    reverse_equivalent = not reverse_identity_diff
+    enrichment_timings = {
+        route: max(0.0, triage_timings[route] - selection_timings[route])
         for route in route_order
-        for pr in set(route_results[route]) | set(reverse_results[route])
-    )
+    }
+    instrumentation_overhead = {
+        route: max(0.0, triage_timings[route] - reverse_timings[route])
+        for route in route_order
+    }
     out = {
         "identity_diff": identity_diff,
+        "reverse_identity_diff": reverse_identity_diff,
         "operation_counts": operation_counts,
         "selection_cost": {
-            "reference_cases": len(route_results["reference"]),
-            "optimized_cases": len(route_results["optimized"]),
-            "reverse_cases": {route: len(reverse_results[route]) for route in reverse_results},
-            "route_timings": route_timings,
+            "reference_cases": case_count,
+            "optimized_cases": case_count,
+            "reverse_cases": dict.fromkeys(route_order, case_count),
+            "route_timings": selection_timings,
             "operation_timings": operation_timings,
-            "ranker_total_seconds": {
-                route: operation_timings[route].get("_rank_candidates", 0.0)
-                for route in route_order
-            },
-            "seconds": measured_selection_timings,
-            "selection_seconds": measured_selection_timings,
-            "triage_total_seconds": triage_total_timings,
+            "ranker_total_seconds": selection_timings,
+            "seconds": selection_timings,
+            "selection_seconds": selection_timings,
+            "triage_total_seconds": triage_timings,
             "capture_seconds": capture_timings,
             "reverse_seconds": reverse_timings,
             "instrumented": True,
@@ -1725,8 +1905,11 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
             ),
             "definitions": {
                 "selection": "cumulative time inside the _rank_candidates wrapper",
-                "capture": "ranker time inside the all-items candidate-capture loop; path_parts is PurePosixPath construction count for _rank_candidates only, same set of routes and capture/selection windows",
-                "reverse": "same triage-replay workload in optimized-first order",
+                "capture": (
+                    "ranker time inside the all-items candidate-capture loop; "
+                    "path_parts counts PurePosixPath constructions during ranker calls only"
+                ),
+                "reverse": "same per-case triage workload in optimized-first order",
                 "enrichment": "derived triage total minus measured selection",
             },
         },
@@ -1739,10 +1922,11 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
             "method": "triage total minus measured selection (includes gates, stage-2 analog, vocab, serialization)",
             "seconds": enrichment_timings,
         },
-        "diagnostic_route_order": ["optimized", "reference"],
+        "diagnostic_route_order": list(diagnostic_route_order),
         "reverse_equivalence": reverse_equivalent,
-        "equivalence": equivalent,
-        "route_order": route_order,
+        "equivalence": equivalent and reverse_equivalent,
+        "route_order": list(route_order),
+        "order_scope": "per_case",
         "cache_state": "fresh",
         "config_digest": config_digest,
         "corpus_sha256": corpus_sha256,
@@ -1752,10 +1936,12 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
         "capture_case_targets": capture_case_targets,
         "envelope_version": "0.3",
     }
-    if not equivalent:
-        raise PairReplayDivergenceError("pair_replay_divergence: reference and optimized routes differ", {"pair_replay": out})
+    if not out["equivalence"]:
+        raise PairReplayDivergenceError(
+            "pair_replay_divergence: forward or reverse replay results differ",
+            {"pair_replay": out},
+        )
     return out
-
 
 
 def run_eval(
@@ -1811,7 +1997,11 @@ def run_eval(
             prior_payload = getattr(exc, "payload", None) or {}
             diagnostics = replay_reconciliation(
                 conn, repo, mode=mode, result=prior_payload,
-                leakage=leakage, weights=weights,
+                leakage=leakage,
+                replayed_prs=(set(prior_payload["sample"]["ids"])
+                              if mode == "triage" and prior_payload.get("sample") is not None
+                              else None),
+                sample=prior_payload.get("sample"),
             )
             exc.payload = {**prior_payload, **diagnostics}
             if prior_payload.get("disclosures"):
@@ -1819,11 +2009,11 @@ def run_eval(
             raise
         result.update(replay_reconciliation(
             conn, repo, mode=mode, result=result, leakage=leakage,
+            sample=result.get("_sample"),
             replayed_prs=(
                 {entry["pr"] for entry in result.get("per_fix_pr", [])}
                 if sample is not None and mode == "triage" else None
             ),
-            weights=weights,
         ))
         if sample is not None and mode == "triage":
             result["sample"] = result.pop("_sample", None)
@@ -1889,6 +2079,9 @@ def _eval_similar(
         excluded_adjacency = {
             frozenset((target, partner)) for partner in partners
         } | {frozenset((target, pr)) for pr in closing}
+        comment_cutoff = _comment_cutoff(conn, repo, closing, cutoff)
+        target_paths: set[str] = set()
+        present_numbers: set[int] = set(partners)
         try:
             out = derive_similar(
                 conn,
@@ -1900,7 +2093,9 @@ def _eval_similar(
                 filtered_sources={"keyword"},
                 suppress_signals={"signature"},
                 item_cutoff=cutoff,
-                comment_cutoff=_comment_cutoff(conn, repo, closing, cutoff),
+                comment_cutoff=comment_cutoff,
+                _target_paths=target_paths,
+                _present_numbers=present_numbers,
             )
         except LookupError:
             leakage.setdefault(target, []).append("target_missing")
@@ -1910,7 +2105,14 @@ def _eval_similar(
             leakage.setdefault(target, []).append("candidate_created_at_unknown")
         visible_numbers = [c["number"] for c in visible]
         in_scope = [p for p in partners if p in set(visible_numbers)]
-        per_target.append({"target": target, "visible": visible_numbers, "truth": in_scope, "ranked": visible_numbers[:5]})
+        per_target.append({
+            "target": target, "created_at": cutoff, "item_cutoff": cutoff,
+            "comment_cutoff": comment_cutoff, "closing_prs": closing,
+            "visible_files": sorted(target_paths),
+            "present": sorted(present_numbers),
+            "visible": visible_numbers, "truth": in_scope,
+            "ranked": visible_numbers[:5],
+        })
         if not in_scope:
             continue
         ranked = visible_numbers[:5]
@@ -2020,6 +2222,7 @@ def _eval_localize(
         comment_cutoff = min((t for t in fix_created if t), default=None)
         if comment_cutoff is None:
             leakage.setdefault(target, []).append("fix_pr_created_at_unknown")
+        target_paths: set[str] = set()
         out = localize_files(
             conn,
             repo,
@@ -2029,6 +2232,7 @@ def _eval_localize(
             top=5,
             excluded_prs=set(closing),
             comment_cutoff=comment_cutoff,
+            _target_paths=target_paths,
         )
         for note in out.get("leakage_notes", []):
             leakage.setdefault(target, []).append(note)
@@ -2036,7 +2240,16 @@ def _eval_localize(
         reachable_truth = truth_files & pool
         for pr in closing:
             truth_for_pr = _merged_pr_files(conn, repo, pr)
-            per_fix.append({"pr": pr, "issue": target, "created_at": conn.execute("SELECT created_at FROM items WHERE repo = ? AND number = ?", (repo, pr)).fetchone()["created_at"], "pool": sorted(pool), "ranked": [f["path"] for f in out["files"][:5]], "truth_files": sorted(truth_for_pr)})
+            per_fix.append({
+                "pr": pr, "issue": target,
+                "created_at": conn.execute("SELECT created_at FROM items WHERE repo = ? AND number = ?", (repo, pr)).fetchone()["created_at"],
+                "target_created_at": cutoff, "comment_cutoff": comment_cutoff,
+                "closing_prs": closing,
+                "visible_files": sorted(target_paths) if pr == closing[0] else None,
+                "pool": sorted(pool),
+                "ranked": [f["path"] for f in out["files"][:5]],
+                "truth_files": sorted(truth_for_pr),
+            })
 
         if not reachable_truth:
             continue
@@ -2307,28 +2520,20 @@ def _eval_bundle(
         prepared = prepare_snapshot(
             conn, repo, as_of=stamp, exclude_pr=case["pr"], reopen=True
         )
+        visible_paths = dict.fromkeys(case["closed"])
+        initial_pool_stats = {"endpoints": set(case["closed"])}
+        pool_bound = False
         try:
-            snapshot = derive_bundle(prepared, repo, weights=weights)
-            # IA-6 (disclosure vocabulary parity): the default bundle pool
-            # STARTS as the top-k ungated ranking — the SAME bounded-pool
-            # fact the triage mode discloses as eval_triage_pool_cap. The
-            # cut is the INITIAL pool only: the bundler's in-pool blocker
-            # relaxation can still admit blocked-only rows beyond it, so
-            # the disclosure must never claim otherwise (round-3 wording
-            # fix). Detect the cut from the replay itself (open ungated
-            # rows vs the echoed top_k) and disclose it per case when it
-            # bound.
-            top_k_echo = (snapshot.get("weights") or {}).get("top_k")
-            if isinstance(top_k_echo, int) and top_k_echo >= 1:
-                open_count = prepared.execute(
-                    "SELECT COUNT(*) FROM items WHERE repo = ?"
-                    " AND kind = 'issue' AND state = 'open'",
-                    (repo,),
-                ).fetchone()[0]
-                ungated_count = open_count - int(
-                    (snapshot.get("gated") or {}).get("count", 0)
-                )
-                if ungated_count > top_k_echo:
+            snapshot = derive_bundle(
+                prepared, repo, weights=weights, _visible_paths=visible_paths,
+                _initial_pool_stats=initial_pool_stats,
+            )
+            # Blocker relaxation can expand the pool after this initial cut.
+            top_k_echo = initial_pool_stats.get("limit")
+            if top_k_echo is not None:
+                ungated_count = initial_pool_stats["ungated"]
+                pool_bound = ungated_count > top_k_echo
+                if pool_bound:
                     disclosures.append(
                         f"eval_triage_pool_cap: the replayed bundler's"
                         f" initial pool was the top-k ungated ranking cut"
@@ -2341,8 +2546,12 @@ def _eval_bundle(
                     )
         finally:
             drop_snapshot(prepared)
+        entry["visible_paths"] = visible_paths
         proposed = _bundle_pair_numbers(snapshot)
         entry["pool"] = list(snapshot.get("pool", []))
+        entry["pool_limit"] = top_k_echo
+        entry["initial_pool_bound"] = pool_bound
+        entry["initial_pool_ranked_out_endpoints"] = initial_pool_stats.get("ranked_out_endpoints", [])
         entry["proposed_pairs"] = [list(p) for p in sorted(proposed)]
         entry["bundles"] = snapshot.get("bundles", [])
         hits = len(proposed & truth)
@@ -2457,7 +2666,7 @@ def _eval_triage(
     ranking. ``lowest_number_first`` is the baseline over the same pool."""
     cases = _fix_pr_cases(conn, repo, 1)
     if not cases:
-        diagnostics = replay_reconciliation(conn, repo, mode="triage", weights=weights)
+        diagnostics = replay_reconciliation(conn, repo, mode="triage")
         raise NoGroundTruthError(
             "no_ground_truth: no merged PR closes >= 1 issue (closes or"
             " admissible closes_keyword evidence) in this store",
@@ -2480,7 +2689,7 @@ def _eval_triage(
             "sample_size": len(selected_cases),
             "population": len(eligible_cases),
             "cutoff": f"{repo}|{corpus_sha256}|sample" if corpus_sha256 is not None else None,
-            "note": "cutoff is the deterministic hash-ranking seed namespace, not a replay timestamp",
+            "note": "cutoff is the deterministic hash-ranking seed namespace",
             "exclusions": sample_exclusions + ([{"pr": None, "reason": f"shortfall: requested {sample}, eligible population {len(eligible_cases)}"}] if len(eligible_cases) < sample else []),
         }
         cases = selected_cases
@@ -2518,11 +2727,15 @@ def _eval_triage(
         prepared = prepare_snapshot(
             conn, repo, as_of=stamp, exclude_pr=case["pr"], reopen=True
         )
+        visible_paths = dict.fromkeys(case["closed"])
+        analog_admissions = dict.fromkeys(case["closed"])
         try:
             out = derive_triage(
                 prepared, repo, limit=pool_cap, include_gated=False,
                 weights=weights,
                 route=route,
+                _visible_paths=visible_paths,
+                _analog_admissions=analog_admissions,
             )
         finally:
             drop_snapshot(prepared)
@@ -2531,6 +2744,9 @@ def _eval_triage(
         disclosures = [
             f"excluded_endpoint:{n}" for n in info["excluded_endpoints"]
         ]
+        disclosures.append(
+            "ranked_all is a compatibility alias of ranked; pool is the same bounded candidate list"
+        )
         # IA-6 (disclosure vocabulary parity): the bundle mode discloses
         # text_as_of_unknown when a truth endpoint's as-of text cannot be
         # certified from the store; the triage mode replays the same
@@ -2553,12 +2769,12 @@ def _eval_triage(
             "ground_truth": case["ground_truth"],
             "closed_issues": sorted(case["closed"]),
             "excluded_endpoints": info["excluded_endpoints"],
+            "visible_paths": visible_paths,
+            "analog_admissions": analog_admissions,
             "disclosures": disclosures,
             "ranked": pool,
             "ranked_all": pool,
             "gated": out.get("gated", {}),
-            "disclosures": disclosures
-            + ["ranked_all is a compatibility alias of ranked; pool is the same bounded candidate list"],
             "pool": pool,
             "cap_bound": bool(out.get("truncated")),
         }
@@ -2579,15 +2795,10 @@ def _eval_triage(
             1.0 if any(n in truth for n in lowest_first[:3]) else 0.0
         )
     if not top1:
-        diagnostics = replay_reconciliation(
-            conn, repo, mode="triage", result={"per_fix_pr": per_fix},
-            replayed_prs={entry["pr"] for entry in per_fix} if sample is not None else None,
-            weights=weights,
-        )
         raise NoGroundTruthError(
             "no_ground_truth: no fix PR whose closed issues sit in the"
             " replayed pool after controls in this store",
-            diagnostics,
+            {"per_fix_pr": per_fix, **({"sample": sample_block} if sample_block is not None else {})},
         )
     payload = {
         "metrics": {

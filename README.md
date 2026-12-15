@@ -323,7 +323,8 @@ repository: with a resolvable store, `--repo ''` is refused with
 zaxbygraph similar 42 [--limit 20] [--ls-files] [--config WEIGHTS.toml]
 zaxbygraph explain 42 57 [--ls-files] [--config WEIGHTS.toml]
 zaxbygraph coupling "src/zaxbygraph/query.py" [--limit 20]
-zaxbygraph eval similar|localize|bundle|triage [--config WEIGHTS.toml] [--sample N] [--pair-replay]
+zaxbygraph eval similar|localize|bundle [--config WEIGHTS.toml]
+zaxbygraph eval triage [--config WEIGHTS.toml] [--sample N] [--pair-replay]
 ```
 
 | Command | Meaning |
@@ -332,6 +333,23 @@ zaxbygraph eval similar|localize|bundle|triage [--config WEIGHTS.toml] [--sample
 | `explain A B` | The exact per-signal breakdown one pair scored — the same function `similar` slices, so the two cannot diverge. |
 | `coupling PATH` | Files that change together with PATH over merged PRs touching 2–50 files: `support` (co-occurrence count), `confidence` (support/support(PATH)), `lift` (N·support/(support(PATH)·support(other)), `null` instead of NaN when either file never appears in the population), `population_prs` (how many merged PRs are inside the 2–50 population). Unmerged PRs never count. An unknown path answers `reason: unknown_path`, a known path whose PRs all fall outside the population answers `reason: excluded_from_population`, and a repo with no qualifying PRs answers `reason: no_merged_prs` — never a silent empty list. |
 | `eval MODE` | Measure the derived tier against GitHub's own ground truth — `duplicate_of` pairs (similar: recall@5 / MRR), files a merged fix PR touched (localize: Acc@5 + precision@5), the issue sets single merged PRs closed (bundle: a per-fix-PR backtest that replays the FULL production bundler over a temp-table as-of snapshot at each merged multi-issue fix PR's created_at, with the fix PR excluded, and scores micro-aggregate pair recall/precision with macro per-fix-PR averages, `per_fix_pr` audit entries, the distinct `proposed_pairs` union, per-case `disclosures` and a `ground_truth` label naming which stream supplied the truth: `closes` edges UNION admissible `closes_keyword` evidence (body@/commit, never comment-origin). The values differ by level: each `per_fix_pr` case's own `ground_truth` is 'closes' or 'keyword' (whether that case's threshold was met by the GitHub-reported stream alone), while the top-level `ground_truth` is the exclusive 'github'/'keyword'/'mixed' summary over the cases)), and how often the next issues fixed sit at the top of the ranking (triage: top1/top3 next-fix rates over the same per-fix-PR snapshots, with the `lowest_number_first` baseline). Triage accepts `--sample N` for deterministic SHA-256 hash-ranked case replay and `--pair-replay` to compare exhaustive reference scoring with the optimized scorer; both flags are triage-only. Payloads disclose per-instance `attribution` stages (`hit`, `missing`, `gated`, `anchorless`, `ranked_out`, `unassigned`), time-cut `visibility` (`visible_files`, `held_out_identities`, and per-mode denominators), and three independent `disclosures` blocks (`empty_denominators`, `baselines`, `candidate_ceilings`). Sampling adds `sample`/`sample_size` with population, cutoff, exclusions and shortfall detail; paired replay reports route order, operation counts, costs, config/corpus digests, and equivalence, refusing a detected divergence. Every mode carries a same-geometry baseline (`random_recall_at_5`, `most_touched`, `random_same_size`, `lowest_number_first`); headline floors should be read against them. A mode whose controls leave zero eligible ground truth RAISES the coded `no_ground_truth` error (exit 2) instead of reporting empty metrics; per-target control notes ride `with_leakage`. Current stores print the `corpus_sha256` of the exact snapshot the metrics were computed on; stores below the export floor or ahead of this build return `corpus_sha256: null` with a `store_too_old` / `store_too_new` label. |
+
+Triage sampling limits scoring replays. Attribution diagnostics can still
+inspect the full truth population. `sample.cutoff` is the deterministic hash
+seed. Each replay case carries its own evidence timestamp.
+`visibility.per_mode_denominators` estimates truth instances after controls.
+`visibility.measured_case_denominators` counts eligible targets for similar,
+localize, and triage, or eligible truth pairs across fix-PR cases for bundle.
+`disclosures.empty_denominators` uses the measured unit for the mode that ran
+and the estimated unit for the other modes. Bundle cases report which truth
+endpoints were in the ungated ranking beyond the initial pool cut, under
+`initial_pool_ranked_out_endpoints`.
+
+JSON refusals keep `data` null and include available diagnostics in
+`error.details`. Paired replay compares both route outputs within each case,
+then reruns the case in reverse route order to check uninstrumented triage.
+Candidate capture can still be expensive on dense snapshots. Use `--sample`
+to limit the number of cases for a diagnostic run.
 
 Scale: everything here is computed at query time from the local store — a
 `similar` read measured ~0.93 s at ~4k items and extrapolates to ~2.3 s at

@@ -48,7 +48,7 @@ from pathlib import Path
 
 from fixtures import REPO, FakeGitHubSource, comment, issue, pr_file, pull
 from fixtures_eval import _insert_edge
-import zaxbygraph
+from zaxbygraph import evaluate
 from zaxbygraph.db import connect, init_schema
 from zaxbygraph.evaluate import EVAL_MODES, run_eval
 from zaxbygraph.sync import sync_repo
@@ -63,23 +63,13 @@ HELD_OUT_PATH = "src/late.py"
 #: The comment ids (their identities).
 MID_COMMENT_ID = 777001
 LATE_COMMENT_ID = 777002
+MALFORMED_COMMENT_ID = 777003
 #: The fix PR whose created_at is the early decision cutoff.
 FIX_PR = 21
 #: The target issue the fix PR closes.
 TARGET_ISSUE = 11
 #: A LATER fix PR: its closing link arrives after the early cutoff.
 LATE_PR = 31
-
-
-def _assert_tree_under_test() -> None:
-    """The imported package must come from THIS checkout, never an installed copy."""
-    root = Path(__file__).resolve().parents[1]
-    imported = Path(zaxbygraph.__file__).resolve()
-    if root not in imported.parents:
-        raise AssertionError(
-            f"zaxbygraph was imported from {imported}, not from the checkout"
-            f" under test ({root})"
-        )
 
 
 def _merged_pull(number: int, merged_at: str) -> dict:
@@ -136,7 +126,7 @@ def _build_store(conn) -> None:
         issue(
             TARGET_ISSUE,
             title="fault one",
-            body=f"refs {VISIBLE_PATH}:1:1",
+            body=f"refs {HELD_OUT_PATH}:2:2",
             labels=[{"name": "bug", "color": "ff0000"}],
             created_at="2027-01-04T00:00:00Z",
         )
@@ -167,10 +157,21 @@ def _build_store(conn) -> None:
     )
     src.issue_comments.setdefault(TARGET_ISSUE, []).append(mid)
     src.issue_comments.setdefault(TARGET_ISSUE, []).append(late)
-    src.issues[TARGET_ISSUE]["comments"] = 2
+    src.issue_comments[TARGET_ISSUE].append(comment(
+        MALFORMED_COMMENT_ID, "an undatable comment",
+        author="alice", created_at="2027-01-26T00:00:00Z",
+    ))
+    src.issues[TARGET_ISSUE]["comments"] = 3
     sync_repo(conn, src, REPO)
+    conn.execute(
+        "UPDATE comments SET created_at = ? WHERE repo = ? AND github_id = ?",
+        ("not-a-timestamp", REPO, MALFORMED_COMMENT_ID),
+    )
     _insert_edge(conn, REPO, FIX_PR, "closes", TARGET_ISSUE, source="closing_ref")
-    _insert_edge(conn, REPO, LATE_PR, "closes", TARGET_ISSUE, source="closing_ref")
+    _insert_edge(
+        conn, REPO, LATE_PR, "closes", TARGET_ISSUE, source="closing_ref",
+        evidence="closingIssuesReferences; timeline closed event 2027-01-22T00:00:00Z",
+    )
     # The undated rename reference: the store cannot date it.
     conn.execute(
         "INSERT INTO item_path_refs (repo, number, origin, path)"
@@ -274,7 +275,9 @@ class EvalTimeVisibleTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        _assert_tree_under_test()
+        checkout = Path(__file__).resolve().parents[1]
+        if Path(evaluate.__file__).resolve() != checkout / "src/zaxbygraph/evaluate.py":
+            raise AssertionError("evaluation was imported outside the checkout under test")
         cls._td = tempfile.TemporaryDirectory()
         cls.db_path = Path(cls._td.name) / "visible.db"
         cls.conn = connect(cls.db_path)
@@ -374,24 +377,25 @@ class EvalTimeVisibleTest(unittest.TestCase):
         )
 
     def test_held_out_identities_name_the_post_cutoff_evidence(self) -> None:
-        """The held-out identities must name what was held out."""
-        visibility = self._visibility()
-        held = _held_out(visibility["held_out_identities"])
-        self.assertTrue(
-            held,
-            "AC7-HELD-OUT-IDENTITIES: data.visibility.held_out_identities is"
-            " empty — the post-cutoff identities are not reported",
-        )
-        text = json.dumps(held, sort_keys=True)
-        self.assertTrue(
-            MID_PATH in text
-            or str(MID_COMMENT_ID) in text
-            or HELD_OUT_PATH in text
-            or str(LATE_COMMENT_ID) in text,
-            "AC7-HELD-OUT-IDENTITIES: the held-out identities name neither the"
-            f" post-cutoff path ({HELD_OUT_PATH}) nor the post-cutoff comment"
-            f" ({LATE_COMMENT_ID}): {text[:400]}",
-        )
+        held = _held_out(self._visibility()["held_out_identities"])
+        observed_comments = {
+            (row["pr"], row["id"], row["created_at"])
+            for row in held
+            if row.get("kind") == "comment"
+            and row.get("id") in (MID_COMMENT_ID, LATE_COMMENT_ID)
+        }
+        self.assertEqual(observed_comments, {
+            (FIX_PR, MID_COMMENT_ID, "2027-01-10T00:00:00Z"),
+            (FIX_PR, LATE_COMMENT_ID, "2027-01-25T00:00:00Z"),
+            (LATE_PR, LATE_COMMENT_ID, "2027-01-25T00:00:00Z"),
+        })
+        for row in held:
+            if row.get("kind") == "rename":
+                self.assertNotIn(
+                    str(row["id"]),
+                    {str(MID_COMMENT_ID), str(LATE_COMMENT_ID),
+                     f"comment:{MID_COMMENT_ID}", f"comment:{LATE_COMMENT_ID}"},
+                )
 
     def test_held_out_identities_carry_their_stamp_or_null(self) -> None:
         """A held-out identity is dated, or null plus unverifiable."""
@@ -402,6 +406,34 @@ class EvalTimeVisibleTest(unittest.TestCase):
             "AC7-HELD-OUT-IDENTITIES: data.visibility.held_out_identities is"
             " empty — the post-cutoff identities are not reported",
         )
+        rename = {
+            (entry["pr"], entry["created_at"], entry["unverifiable"])
+            for entry in held
+            if entry.get("kind") == "rename"
+            and entry.get("id") == VISIBLE_PATH
+            and entry.get("path") == "src/renamed.py"
+        }
+        self.assertEqual(rename, {(FIX_PR, None, True), (LATE_PR, None, True)})
+        undated_comments = {
+            (entry["pr"], entry["created_at"], entry["unverifiable"])
+            for entry in held
+            if entry.get("kind") == "comment" and entry.get("id") == MALFORMED_COMMENT_ID
+        }
+        self.assertEqual(undated_comments, {(FIX_PR, None, True), (LATE_PR, None, True)})
+
+        stamp = "2027-01-25T00:00:00Z"
+        revision_id = self.conn.execute(
+            "SELECT id FROM revisions WHERE repo = ? AND number = ?"
+            " AND entity = 'item_body' AND valid_from = ?",
+            (REPO, TARGET_ISSUE, stamp),
+        ).fetchone()[0]
+        revisions = {
+            (entry["pr"], entry["created_at"], entry["unverifiable"])
+            for entry in held
+            if entry.get("kind") == "revision" and entry.get("id") == revision_id
+        }
+        self.assertEqual(revisions, {(FIX_PR, stamp, False), (LATE_PR, stamp, False)})
+
         for entry in held:
             self.assertIn(
                 "created_at",
@@ -412,13 +444,7 @@ class EvalTimeVisibleTest(unittest.TestCase):
             )
             stamp = entry.get("created_at")
             if stamp is None:
-                self.assertIn(
-                    "unverifiable",
-                    json.dumps(entry, sort_keys=True).lower(),
-                    "AC7-HELD-OUT-STAMP: a held-out identity with no stamp"
-                    " carries no unverifiable marker — an undated arrival"
-                    " must never be presented as a dated fact",
-                )
+                self.assertIs(entry.get("unverifiable"), True)
             else:
                 self.assertIsInstance(
                     stamp,
@@ -466,6 +492,14 @@ class EvalTimeVisibleTest(unittest.TestCase):
 
     def test_the_late_closing_link_does_not_change_the_earlier_case(self) -> None:
         """The case measured at the earlier cutoff is unaffected."""
+        matching = [
+            row for row in _held_out(self._visibility()["held_out_identities"])
+            if row.get("pr") == FIX_PR and row.get("kind") == "closing_link"
+            and row.get("id") == f"{LATE_PR}:{TARGET_ISSUE}:closes"
+        ]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0]["created_at"], "2027-01-22T00:00:00Z")
+        self.assertEqual(matching[0]["time_basis"], "timeline_event_created_at")
         entries = {e["pr"]: e for e in self.payload.get("per_fix_pr") or []}
         self.assertIn(
             FIX_PR,
@@ -484,6 +518,21 @@ class EvalTimeVisibleTest(unittest.TestCase):
             "AC7-LATE-CLOSING-LINK: the earlier case stopped being scoreable"
             " — the post-cutoff closing link leaked into it",
         )
+
+
+    def test_case_visibility_uses_the_historical_issue_body(self) -> None:
+        """A later live body edit cannot replace the path seen at either cutoff."""
+        visibility = self._visibility()
+        per_case = _per_case(visibility["visible_files"])
+        for pr in (FIX_PR, LATE_PR):
+            with self.subTest(pr=pr):
+                self.assertIn(VISIBLE_PATH, per_case[str(pr)])
+                self.assertNotIn(
+                    HELD_OUT_PATH,
+                    per_case[str(pr)],
+                    f"AC7-HISTORICAL-BODY-PATH: PR {pr} reports a path from the "
+                    "later live body instead of the body preserved at its cutoff",
+                )
 
 
 if __name__ == "__main__":

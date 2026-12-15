@@ -41,6 +41,7 @@ import tomllib
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from itertools import groupby
 from datetime import datetime, timedelta, timezone
@@ -89,15 +90,30 @@ def _serialized_scoring(function):
     return wrapped
 
 
+_PAIRED_SCORING_REPLAY_ACTIVE: ContextVar[bool] = ContextVar(
+    "zaxbygraph_paired_scoring_replay_active", default=False
+)
+
+
+def paired_scoring_replay_active() -> bool:
+    """Whether this caller is inside the paired replay invocation."""
+    return _PAIRED_SCORING_REPLAY_ACTIVE.get()
+
+
 @contextmanager
 def paired_scoring_replay():
-    """Serialize the replay's temporary scoring instrumentation."""
+    """Serialize replay instrumentation and mark this caller's context."""
     with _SCORING_LOCK:
-        yield
+        token = _PAIRED_SCORING_REPLAY_ACTIVE.set(True)
+        try:
+            yield
+        finally:
+            _PAIRED_SCORING_REPLAY_ACTIVE.reset(token)
 
 
 DEFAULT_HUB_SHARE = 0.5
 DEFAULT_HUB_FLOOR = 0.25
+_MISSING_HUB_FLOOR = object()
 
 #: Hotspot decay time constant (issues #68/#69 AC7): one merged file's
 #: recency contribution is ``exp(-age_days / 45)`` (half-life ~31.2 days),
@@ -690,7 +706,11 @@ def _cached_path_meta(path: str, ctx: dict | None = None) -> tuple[str, str]:
 
 
 def _cached_file_weight(path: str, ctx: dict, weights: dict) -> float:
-    key = (path, weights["hub_share"], weights["hub_floor"])
+    key = (
+        path,
+        weights["hub_share"],
+        weights.get("hub_floor", _MISSING_HUB_FLOOR),
+    )
     cache = ctx.setdefault("_file_weight_cache", {})
     if key not in cache:
         cache[key] = _file_weight(path, ctx, weights)
@@ -698,7 +718,11 @@ def _cached_file_weight(path: str, ctx: dict, weights: dict) -> float:
 
 
 def _item_file_mass(item: _ItemData, ctx: dict, weights: dict) -> float:
-    key = (item.number, weights["hub_share"], weights["hub_floor"])
+    key = (
+        item.number,
+        weights["hub_share"],
+        weights.get("hub_floor", _MISSING_HUB_FLOOR),
+    )
     cache = ctx.setdefault("_item_file_mass", {})
     if key not in cache:
         # Preserve the exact per-item set iteration and sum order used by
@@ -1326,6 +1350,9 @@ def similar(
     item_cutoff: str | None = None,
     comment_cutoff: str | None = None,
     route: str = "optimized",
+    *,
+    _target_paths: set[str] | None = None,
+    _present_numbers: set[int] | None = None,
 ) -> dict:
     """Rank items related to ``number`` with per-signal evidence.
 
@@ -1353,6 +1380,8 @@ def similar(
     be reconstructed — the same conservative anchor suppression the eval
     applies to origin-less ``item_signatures`` rows.
     """
+    if route not in ("optimized", "reference"):
+        raise ValueError(f"unknown scoring route: {route!r}")
     weights = weights or load_weights()
     caps = _Capabilities(conn)
     ctx = build_context(
@@ -1382,6 +1411,10 @@ def similar(
         frozenset(suppress_signals or ()),
         scoped,
     )
+    if _target_paths is not None:
+        _target_paths.update(ctx["items"][number].paths)
+    if _present_numbers is not None:
+        _present_numbers.intersection_update(ctx["items"])
     return {
         "target": number,
         "repo": repo,
@@ -1720,6 +1753,8 @@ def localize_files(
     excluded_prs: set[int] | None = None,
     comment_cutoff: str | None = None,
     route: str = "optimized",
+    *,
+    _target_paths: set[str] | None = None,
 ) -> dict:
     """Rank candidate files for an issue (the ranked input eval scores).
 
@@ -1826,6 +1861,9 @@ def localize_files(
                     eligible.setdefault(row["number"], set()).add(path)
                     pool.add(path)
     target_paths = {p for p in target_paths if p in pool}
+
+    if _target_paths is not None:
+        _target_paths.update(target_paths)
 
     # Co-change within the cutoff window only.
     pr_paths: dict[int, set[str]] = {}
@@ -3295,6 +3333,15 @@ def _cursor_key(total: float, number: int) -> str:
     return f"{round(total, 9):.9f}:{number}"
 
 
+def _capture_visible_paths(
+    items: dict[int, _ItemData], paths: dict[int, list[str] | None],
+) -> None:
+    """Copy only requested item paths from the context used by the scorer."""
+    for number in paths:
+        if number in items:
+            paths[number] = sorted(items[number].paths)
+
+
 @_serialized_scoring
 def triage(
     conn: sqlite3.Connection,
@@ -3308,6 +3355,9 @@ def triage(
     as_of: str | None = None,
     explain: bool = False,
     route: str = "optimized",
+    *,
+    _visible_paths: dict[int, list[str] | None] | None = None,
+    _analog_admissions: dict[int, bool | None] | None = None,
 ) -> dict:
     """Two-stage triage of every open issue (issue #30, 04-root-cause.md
     section 2). Read-only; ``config`` is an explicit ``[triage]`` TOML path
@@ -3335,6 +3385,8 @@ def triage(
     view built and torn down around the computation (evaluate's
     prepare_snapshot owns the view; an unparseable stamp is a
     ``bad_request`` ValueError)."""
+    if route not in ("optimized", "reference"):
+        raise ValueError(f"unknown scoring route: {route!r}")
     cfg = load_triage_config(*_triage_config_chain(conn, config))
     effective_top_k = top_k if top_k is not None else cfg["top_k"]
     if not isinstance(effective_top_k, int) or effective_top_k < 1:
@@ -3348,12 +3400,14 @@ def triage(
         try:
             return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
                            include_gated, weights, claims_explicit=config,
-                           explain=explain, route=route)
+                           explain=explain, route=route, _visible_paths=_visible_paths,
+                           _analog_admissions=_analog_admissions)
         finally:
             drop_snapshot(conn)
     return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
                    include_gated, weights, claims_explicit=config,
-                   explain=explain, route=route)
+                   explain=explain, route=route, _visible_paths=_visible_paths,
+                   _analog_admissions=_analog_admissions)
 
 
 def _triage(
@@ -3368,11 +3422,20 @@ def _triage(
     claims_explicit: str | None = None,
     explain: bool = False,
     route: str = "optimized",
+    _visible_paths: dict[int, list[str] | None] | None = None,
+    _analog_admissions: dict[int, bool | None] | None = None,
 ) -> dict:
     compute = _triage_compute(
         conn, repo, cfg, effective_top_k, weights=weights,
         claims_explicit=claims_explicit, route=route,
     )
+    if _visible_paths is not None:
+        _capture_visible_paths(compute["ctx"]["items"], _visible_paths)
+    if _analog_admissions is not None:
+        for row in compute["ungated"]:
+            number = row["number"]
+            if number in _analog_admissions and row["stage2"] is not None:
+                _analog_admissions[number] = row["analog"] is not None
 
     def _sort_key(row: dict) -> tuple[float, int]:
         return (-row["total_score"], row["number"])
@@ -3541,6 +3604,9 @@ def bundle(
     weights: dict | None = None,
     as_of: str | None = None,
     with_briefs: bool = False,
+    *,
+    _visible_paths: dict[int, list[str] | None] | None = None,
+    _initial_pool_stats: dict | None = None,
 ) -> dict:
     """Greedy work bundles over the triage pool (issue #30, 04-root-cause.md
     section 3). Pool = the top-K UNGATED triage rows (or the named
@@ -3595,13 +3661,15 @@ def bundle(
             return _bundle(conn, repo, size, count, pool, exclude,
                            allow_shared_files, max_files, config,
                            budget_tokens, weights, cfg=cfg,
-                           with_briefs=with_briefs)
+                           with_briefs=with_briefs, _visible_paths=_visible_paths,
+                           _initial_pool_stats=_initial_pool_stats)
         finally:
             drop_snapshot(conn)
     return _bundle(conn, repo, size, count, pool, exclude,
                    allow_shared_files, max_files, config,
                    budget_tokens, weights, cfg=cfg,
-                   with_briefs=with_briefs)
+                   with_briefs=with_briefs, _visible_paths=_visible_paths,
+                   _initial_pool_stats=_initial_pool_stats)
 
 
 def _bundle(
@@ -3618,10 +3686,14 @@ def _bundle(
     weights: dict | None,
     cfg: dict,
     with_briefs: bool = False,
+    _visible_paths: dict[int, list[str] | None] | None = None,
+    _initial_pool_stats: dict | None = None,
 ) -> dict:
     compute = _triage_compute(
         conn, repo, cfg, cfg["top_k"], weights=weights, claims_explicit=config
     )
+    if _visible_paths is not None:
+        _capture_visible_paths(compute["ctx"]["items"], _visible_paths)
     size_min, size_max = _parse_size(size)
     file_cap = max_files if max_files is not None else cfg["max_files"]
     excluded_set = {int(n) for n in (exclude or [])}
@@ -3633,6 +3705,14 @@ def _bundle(
         members = requested & ranked_map.keys()
     else:
         members = {r["number"] for r in compute["ungated"][: cfg["top_k"]]}
+        if _initial_pool_stats is not None:
+            ranked_out = sorted(
+                number for number in _initial_pool_stats["endpoints"]
+                if number in ranked_map and number not in members
+            )
+            _initial_pool_stats.update(
+                ungated=len(ranked_map), limit=cfg["top_k"], ranked_out_endpoints=ranked_out
+            )
     members -= excluded_set
 
     # In-pool blocker relaxation (fixpoint: a relaxed member can unblock the
@@ -4962,6 +5042,8 @@ def _brief(
     view: str = "full",
     *,
     _prepared: dict | None = None,
+    _live_prs_out: list[int] | None = None,
+    _defer_budget: bool = False,
 ) -> dict:
     """The work packet for one issue (issue #30, 04-root-cause.md section
     4): the triage feature row, the body truncated at paragraph boundaries,
@@ -5283,18 +5365,21 @@ def _brief(
         # filter removed (comments, linked PRs, a dropped analog).
         packet["bots_omitted"] = bots_omitted
 
-    # The live block attaches BEFORE the budget enforcement so the envelope
-    # covers the complete packet, --live content included.
+    # Public brief defers only gh enrichment until after the scoring lock;
+    # packet budgeting still happens after the live block attaches.
     if live:
-        live_block, live_error = _brief_live(repo, sorted(live_prs), gh_path)
-        packet["live"] = live_block
-        if live_block is not None and live_block.get("omitted_prs"):
-            # The live fan is aggregate-capped (pr49 review PRR-010); the
-            # packet must not look complete when linked PRs were trimmed
-            # (cubic r2, comment 4434043108).
-            packet["truncated"] = True
-        if live_error is not None:
-            packet["live_error"] = live_error
+        if _live_prs_out is not None:
+            _live_prs_out.extend(sorted(live_prs))
+        else:
+            live_block, live_error = _brief_live(repo, sorted(live_prs), gh_path)
+            packet["live"] = live_block
+            if live_block is not None and live_block.get("omitted_prs"):
+                # The live fan is aggregate-capped (pr49 review PRR-010); the
+                # packet must not look complete when linked PRs were trimmed
+                # (cubic r2, comment 4434043108).
+                packet["truncated"] = True
+            if live_error is not None:
+                packet["live_error"] = live_error
 
     if comments_capped:
         packet["truncated"] = True
@@ -5382,13 +5467,12 @@ def _brief(
             "truncated": bool(packet.get("truncated") or packet.get("live_error")),
             "derived": True,
         }
-        return _budget_decision(decision, budget_tokens)
+        return decision if _defer_budget else _budget_decision(decision, budget_tokens)
 
     packet["derived"] = True
-    return _budget_full_brief(packet, budget_tokens)
+    return packet if _defer_budget else _budget_full_brief(packet, budget_tokens)
 
 
-@_serialized_scoring
 def brief(
     conn: sqlite3.Connection,
     repo: str,
@@ -5401,11 +5485,35 @@ def brief(
     exclude_bots: bool = False,
     view: str = "full",
 ) -> dict:
-    """Build the work packet for one open issue."""
-    return _brief(
-        conn, repo, number, budget_tokens, config, live, gh_path, weights,
-        exclude_bots, view,
-    )
+    """Build the work packet, then do optional live enrichment outside the lock."""
+    if not live:
+        with _SCORING_LOCK:
+            return _brief(
+                conn, repo, number, budget_tokens, config, False, gh_path,
+                weights, exclude_bots, view,
+            )
+
+    live_prs: list[int] = []
+    with _SCORING_LOCK:
+        packet = _brief(
+            conn, repo, number, budget_tokens, config, True, gh_path,
+            weights, exclude_bots, view, _live_prs_out=live_prs,
+            _defer_budget=True,
+        )
+
+    live_block, live_error = _brief_live(repo, live_prs, gh_path)
+    packet["live"] = live_block
+    if live_block is not None and live_block.get("omitted_prs"):
+        packet["truncated"] = True
+    if live_error is not None:
+        packet["live_error"] = live_error
+
+    if view == "decision":
+        packet["truncated"] = bool(
+            packet.get("truncated") or packet.get("live_error")
+        )
+        return _budget_decision(packet, budget_tokens)
+    return _budget_full_brief(packet, budget_tokens)
 
 
 brief.__doc__ = _brief.__doc__

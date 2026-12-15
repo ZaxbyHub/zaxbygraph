@@ -573,102 +573,22 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             conn.close()
 
     def test_anchorless_uses_effective_configured_weights(self) -> None:
-        path = Path(self._td.name) / "anchorless-weights.db"
-        conn = connect(path)
-        init_schema(conn)
-        _insert_item(conn, 10, kind="pr", created_at="2027-01-01T00:00:00Z", merged_at="2027-01-02T00:00:00Z")
-        cutoff = "2027-01-05T00:00:00Z"
-        _insert_item(conn, 11, created_at="2027-01-01T00:00:00Z", state="open")
-        _insert_item(conn, 12, created_at="2027-01-02T00:00:00Z", state="open")
-        _insert_item(conn, 99, kind="pr", created_at=cutoff, merged_at="2027-01-08T00:00:00Z")
-        _insert_close(conn, 99, 11)
-        for number, paths in (
-            (13, ("src/x.py", "src/c.py")),
-            (14, ("src/e.py", "src/f.py")),
-            (15, ("src/x.py", "src/d.py")),
-        ):
-            _insert_item(
-                conn, number, kind="pr", created_at="2027-01-01T00:00:00Z",
-                merged_at="2027-01-02T00:00:00Z",
-            )
-            conn.executemany(
-                "INSERT INTO pr_files (repo, number, path, status)"
-                " VALUES (?, ?, ?, 'modified')",
-                [(REPO, number, path) for path in paths],
-            )
-        conn.executemany(
-            "INSERT INTO pr_files (repo, number, path, status)"
-            " VALUES (?, 10, ?, 'modified')",
-            [(REPO, "src/x.py"), (REPO, "src/y.py")],
-        )
-        conn.executemany(
-            "INSERT INTO item_path_refs (repo, number, origin, path)"
-            " VALUES (?, ?, 'body', ?)",
-            [(REPO, 11, "src/x.py"), (REPO, 12, "src/y.py")],
-        )
-        conn.commit()
+        conn = self._open_sample()
+        weights = load_weights()
+        weights["hub_share"] = 0.9
         try:
-            custom = load_weights()
-            custom["hub_share"] = 0.9
-            default_weights = load_weights()
-            result = {
-                "per_fix_pr": [{"pr": 99, "issue": 11, "created_at": cutoff,
-                                "closed_issues": [11], "ranked": [], "pool": []}],
-            }
-            real_cases = evaluate._fix_pr_cases
-
-            def with_weight_witness(_conn, _repo, threshold):
-                cases = real_cases(_conn, _repo, threshold)
-                if threshold == 1:
-                    cases.append({"pr": 99, "created_at": cutoff, "closed": {11}})
-                return cases
-
-            scoring_and_reconciliation = {}
-            load_weight_calls = []
-            real_load_weights = evaluate.load_weights
-
-            def counting_load_weights(*args, **kwargs):
-                load_weight_calls.append(args)
-                return real_load_weights(*args, **kwargs)
-
-            with patch.object(evaluate, "load_weights", side_effect=counting_load_weights):
-                for label, weights in (("default", default_weights), ("custom", custom)):
-                    prepared = evaluate.prepare_snapshot(
-                        conn, REPO, as_of=cutoff, exclude_pr=99, reopen=True
-                    )
-                    try:
-                        with patch.object(evaluate, "_truth_adapters", return_value={
-                            "triage": [(99, 11)], "similar": [], "localize": [], "bundle": [],
-                        }), patch.object(evaluate, "_fix_pr_cases", side_effect=with_weight_witness):
-                            diagnostics = evaluate.replay_reconciliation(
-                                prepared, REPO, mode="triage", result=result, weights=weights
-                            )
-                        stage = diagnostics["attribution"]["stages"][0]["stage"]
-                        scoring_and_reconciliation[label] = stage
-                    finally:
-                        evaluate.drop_snapshot(prepared)
-
-                # R2 fix witness: with effective weights threaded through
-                # replay_reconciliation, the anchor probe never reloads
-                # defaults (the defect was _anchorless calling load_weights()
-                # internally). The unthreaded path still default-loads.
-                self.assertEqual(load_weight_calls, [])
-                unthreaded = evaluate.prepare_snapshot(
-                    conn, REPO, as_of=cutoff, exclude_pr=99, reopen=True
-                )
-                try:
-                    evaluate._anchorless(unthreaded, REPO, 11, cutoff)
-                finally:
-                    evaluate.drop_snapshot(unthreaded)
-                self.assertEqual(len(load_weight_calls), 1)
-
-            default_stage = scoring_and_reconciliation["default"]
-            custom_stage = scoring_and_reconciliation["custom"]
-            # This fixture's geometry does not straddle the hub threshold
-            # (both weight sets attribute the same stage); the load-weight
-            # spy above carries the effective-weights regression detection.
-            self.assertEqual(default_stage, "anchorless")
-            self.assertEqual(custom_stage, "anchorless")
+            original_analog = derive._analog_for
+            with (
+                patch.object(derive, "_analog_for", wraps=original_analog) as scoring,
+                patch.object(evaluate, "load_weights",
+                             side_effect=AssertionError("explicit weights were replaced")),
+            ):
+                payload = evaluate.run_eval(conn, REPO, "triage", weights=weights)
+            self.assertTrue(scoring.call_args_list)
+            for call in scoring.call_args_list:
+                self.assertEqual(call.kwargs["weights"], weights)
+            self.assertEqual(payload["weights"], weights)
+            self.assertTrue(payload["attribution"]["exactly_once"])
         finally:
             conn.close()
 
@@ -708,12 +628,9 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
                     },
                 ]
             }
-            with patch.object(
-                evaluate, "_anchorless", side_effect=lambda _c, _r, number, _cutoff, _weights=None: number == 42
-            ):
-                diagnostics = evaluate.replay_reconciliation(
-                    conn, REPO, mode="localize", result=result
-                )
+            diagnostics = evaluate.replay_reconciliation(
+                conn, REPO, mode="localize", result=result
+            )
             stages = {record["path"]: record["stage"] for record in diagnostics["attribution"]["stages"]}
             self.assertEqual(stages["p_A"], "hit")
             self.assertEqual(stages["p_B"], "hit")
@@ -924,6 +841,13 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         self.assertIsNotNone(derive.similar)
         self.assertIsNotNone(evaluate._paired_route_replay)
 
+        conn = self._open_sample()
+        try:
+            cases = evaluate._fix_pr_cases(conn, REPO, 1)
+            sha, _labels = evaluate._snapshot_sha(conn, REPO)
+            baseline = evaluate._paired_route_replay(conn, REPO, load_weights(), cases, sha)
+        finally:
+            conn.close()
         outputs: list[dict | None] = [None, None]
         errors: list[BaseException] = []
         barrier = threading.Barrier(2)
@@ -934,49 +858,50 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         class ObservedLock:
             def __init__(self, wrapped):
                 self.wrapped = wrapped
-                self.sequence = 0
-                self.depth = {}
+                self.depth = 0
                 self.owner = None
+                self.first = True
+                self.contender_attempted = threading.Event()
 
-            def _record(self, event):
-                with events_lock:
-                    self.sequence += 1
-                    events.append((threading.current_thread().name, event, self.sequence))
+            def record(self, thread_name, event):
+                events.append((thread_name, event, len(events) + 1))
 
-            def acquire(self, *args, **kwargs):
+            def acquire(self):
                 thread_name = threading.current_thread().name
                 with events_lock:
-                    self.sequence += 1
-                    events.append((thread_name, "attempt", self.sequence))
-                    depth = self.depth.get(thread_name, 0)
-                    reentrant = self.owner == thread_name
-                if reentrant:
-                    acquired = self.wrapped.acquire(*args, **kwargs)
-                elif not self.wrapped.acquire(blocking=False):
-                    acquired = self.wrapped.acquire(*args, **kwargs)
-                else:
-                    acquired = True
-                if acquired:
+                    self.record(thread_name, "attempt")
+                    acquired = self.wrapped.acquire(blocking=False)
+                    if acquired and self.owner == thread_name:
+                        self.depth += 1
+                        return True
+                    if acquired:
+                        self.owner = thread_name
+                        self.depth = 1
+                        self.record(thread_name, "acquired")
+                        hold_for_contender = self.first
+                        self.first = False
+                    else:
+                        self.contender_attempted.set()
+                        hold_for_contender = False
+                if not acquired:
+                    if not self.wrapped.acquire(timeout=20):
+                        raise AssertionError("the prior replay did not release the scoring lock")
                     with events_lock:
-                        self.depth[thread_name] = depth + 1
-                        if not reentrant:
-                            self.owner = thread_name
-                            self.sequence += 1
-                            events.append((thread_name, "acquired", self.sequence))
-                return acquired
+                        self.owner = thread_name
+                        self.depth = 1
+                        self.record(thread_name, "acquired")
+                if hold_for_contender and not self.contender_attempted.wait(timeout=10):
+                    self.release()
+                    raise AssertionError("the second replay never tried to enter the scoring lock")
+                return True
 
             def release(self):
-                thread_name = threading.current_thread().name
                 with events_lock:
-                    depth = max(0, self.depth.get(thread_name, 1) - 1)
-                    self.depth[thread_name] = depth
-                    if depth == 0 and self.owner == thread_name:
+                    self.depth -= 1
+                    if self.depth == 0:
+                        self.record(self.owner, "released")
                         self.owner = None
-                self.wrapped.release()
-                if depth == 0:
-                    with events_lock:
-                        self.sequence += 1
-                        events.append((thread_name, "released", self.sequence))
+                    self.wrapped.release()
 
             def __enter__(self):
                 self.acquire()
@@ -1038,8 +963,8 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         self.assertIsNotNone(outputs[0])
         self.assertIsNotNone(outputs[1])
         for output in outputs:
-            self.assertEqual(output["equivalence"], outputs[0]["equivalence"])
-            self.assertEqual(output["operation_counts"], outputs[0]["operation_counts"])
+            self.assertEqual(output["equivalence"], baseline["equivalence"])
+            self.assertEqual(output["operation_counts"], baseline["operation_counts"])
 
     def test_default_pool_cap_disclosure_is_unbound(self) -> None:
         conn = self._open_sample()
@@ -1094,16 +1019,183 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         conn = self._open_sample()
         try:
             payload = evaluate.run_eval(conn, REPO, "triage")
-            truth = evaluate._truth_adapters(conn, REPO)["triage"]
-            records = payload["attribution"]["stages"]
-            instances = [record["instance"] for record in records]
-            self.assertEqual(len(instances), len(truth))
-            self.assertEqual(len(instances), len(set(instances)))
-            self.assertEqual(
-                set(instances), {f"{pr}:{issue_number}" for pr, issue_number in truth}
+            expected = {"21:11", "22:12", "23:13", "24:14"}
+            instances = [record["instance"] for record in payload["attribution"]["stages"]]
+            self.assertCountEqual(instances, expected)
+        finally:
+            conn.close()
+
+    def test_bundle_attribution_requires_endpoint_evidence_of_the_initial_cut(self) -> None:
+        db = Path(self._td.name) / "bundle-uncut.db"
+        conn = connect(db)
+        try:
+            init_schema(conn)
+            _build_triage_store(conn, invalid_bundle_case=True)
+            conn.execute(
+                "UPDATE items SET created_at = ? WHERE repo = ? AND number = 33",
+                ("2027-01-05T08:00:00Z", REPO),
+            )
+            original_config = derive.load_triage_config
+
+            def narrow_pool(*args, **kwargs):
+                return {**original_config(*args, **kwargs), "top_k": 1}
+
+            scenarios = (
+                (None, False, "endpoint_admission_not_recorded"),
+                (11, True, "endpoint_admission_not_recorded"),
+                (32, True, "rank_limit_exclusion"),
+            )
+            for unlocked, bound, reason in scenarios:
+                with self.subTest(unlocked=unlocked, bound=bound):
+                    conn.execute(
+                        "UPDATE items SET locked = CASE"
+                        " WHEN number IN (31, ?) THEN 0 ELSE 1 END"
+                        " WHERE repo = ? AND kind = 'issue'",
+                        (unlocked, REPO),
+                    )
+                    conn.commit()
+                    with patch.object(derive, "load_triage_config", narrow_pool):
+                        payload = evaluate.run_eval(conn, REPO, "bundle")
+                    case = payload["per_fix_pr"][0]
+                    self.assertEqual(len(case["pool"]), 1)
+                    if unlocked != 32:
+                        self.assertNotIn(32, case["pool"])
+                    self.assertIs(case["initial_pool_bound"], bound)
+                    eligible_endpoints = {31, 32} if unlocked == 32 else {31}
+                    self.assertEqual(
+                        case["initial_pool_ranked_out_endpoints"],
+                        sorted(eligible_endpoints - set(case["pool"])),
+                    )
+                    stage, = payload["attribution"]["stages"]
+                    self.assertEqual(stage["instance"], "33:31:32")
+                    self.assertEqual(stage["stage"], "unassigned")
+                    self.assertEqual(stage["reason"], reason)
+        finally:
+            conn.close()
+
+    def test_bundle_ceiling_reports_the_executed_initial_pool_cut(self) -> None:
+        db = Path(self._td.name) / "bundle-ceiling.db"
+        conn = connect(db)
+        try:
+            init_schema(conn)
+            _build_triage_store(conn, invalid_bundle_case=True)
+            conn.execute(
+                "UPDATE items SET created_at = ? WHERE repo = ? AND number = 33",
+                ("2027-01-05T08:00:00Z", REPO),
+            )
+            conn.commit()
+            original_config = derive.load_triage_config
+
+            def narrow_pool(*args, **kwargs):
+                return {**original_config(*args, **kwargs), "top_k": 1}
+
+            with patch.object(derive, "load_triage_config", narrow_pool):
+                payload = evaluate.run_eval(conn, REPO, "bundle")
+            ceilings = payload["disclosures"]["candidate_ceilings"]
+            self.assertEqual(ceilings["limit"], 1)
+            self.assertIs(ceilings["bound"], True)
+            self.assertEqual(ceilings["cases"], [33])
+            self.assertEqual(ceilings["scope"], "initial_ungated_pool")
+            self.assertIs(ceilings["blocker_relaxation_may_expand"], True)
+        finally:
+            conn.close()
+
+
+    def test_live_brief_releases_scoring_lock_during_gh_io(self) -> None:
+        path = Path(self._td.name) / "brief-live-lock.db"
+        conn = connect(path)
+        try:
+            init_schema(conn)
+            _build_triage_store(conn)
+            _insert_edge(conn, 11, "linked_pr", 21)
+            conn.commit()
+        finally:
+            conn.close()
+
+        live_started = threading.Event()
+        release_live = threading.Event()
+        triage_completed = threading.Event()
+        errors: list[BaseException] = []
+
+        def blocking_live(*_args, **_kwargs):
+            live_started.set()
+            if not release_live.wait(timeout=10):
+                raise TimeoutError("test live enrichment was not released")
+            return {"prs": []}, None
+
+        def run_brief() -> None:
+            connection = connect(path)
+            try:
+                derive.brief(connection, REPO, 11, live=True)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        def run_triage() -> None:
+            connection = connect(path)
+            try:
+                derive.triage(connection, REPO, limit=1)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                connection.close()
+                triage_completed.set()
+
+        brief_worker = threading.Thread(target=run_brief, daemon=True)
+        triage_worker = None
+        with patch.object(derive, "_brief_live", side_effect=blocking_live):
+            brief_worker.start()
+            try:
+                self.assertTrue(
+                    live_started.wait(timeout=5),
+                    "live brief did not reach its gh enrichment seam",
+                )
+                triage_worker = threading.Thread(target=run_triage, daemon=True)
+                triage_worker.start()
+                self.assertTrue(
+                    triage_completed.wait(timeout=1),
+                    "triage waited for live brief gh I/O while the scoring lock was held",
+                )
+            finally:
+                release_live.set()
+                brief_worker.join(timeout=30)
+                if triage_worker is not None:
+                    triage_worker.join(timeout=30)
+
+        self.assertFalse(brief_worker.is_alive(), "brief worker exceeded 30 seconds")
+        if triage_worker is not None:
+            self.assertFalse(triage_worker.is_alive(), "triage worker exceeded 30 seconds")
+        self.assertFalse(errors, f"concurrent workers raised: {errors!r}")
+
+
+    def test_similar_attributes_signature_only_pair_after_suppression(self) -> None:
+        conn = connect(Path(self._td.name) / "signature-only.db")
+        try:
+            init_schema(conn)
+            for number in (101, 102):
+                _insert_item(conn, number, created_at=STAMP)
+                conn.execute(
+                    "INSERT INTO item_signatures"
+                    " (repo, number, exception, error_line, frame_function)"
+                    " VALUES (?, ?, 'RuntimeError', 'same failure', 'worker')",
+                    (REPO, number),
+                )
+            _insert_edge(conn, 101, "duplicate_of", 102)
+            conn.commit()
+            candidates = derive.similar(conn, REPO, 101)["candidates"]
+            self.assertEqual([row["number"] for row in candidates], [102])
+            self.assertGreater(candidates[0]["components"]["signature"]["score"], 0)
+            with self.assertRaises(evaluate.NoGroundTruthError) as caught:
+                evaluate.run_eval(conn, REPO, "similar")
+            stages = caught.exception.payload["attribution"]["stages"]
+            self.assertCountEqual(
+                [(row["instance"], row["stage"]) for row in stages],
+                [("101:102", "anchorless"), ("102:101", "anchorless")],
             )
         finally:
             conn.close()
+
 
 
 if __name__ == "__main__":

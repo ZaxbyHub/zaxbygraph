@@ -504,18 +504,38 @@ class PathPrecomputeTest(unittest.TestCase):
         self._assert_helper_shape("//a/b", "AC2-DOUBLE-SLASH-LEAD")
 
     def test_cache_helper_matches_pureposixpath_for_every_shape(self) -> None:
-        """Every slash shape agrees with the stdlib."""
+        """The cache-backed helper returns (parent, basename), in that order."""
+        ctx = {}
         for shape in SLASH_SHAPES:
-            tag = (
-                "AC2-EMPTY-PATH-SHAPE"
-                if shape == ""
-                else (
-                    "AC2-DOUBLE-SLASH-LEAD"
-                    if shape == "//a/b"
-                    else "AC2-PATH-SHAPE"
-                )
+            expected = _stdlib_path_meta(shape)
+            actual = derive._cached_path_meta(shape, ctx)
+            self.assertEqual(
+                actual,
+                expected,
+                f"AC2-PATH-ORDER: expected parent then basename for {shape!r}",
             )
-            self._assert_helper_shape(shape, tag)
+            self.assertEqual(ctx["path_parts"][shape], expected)
+
+    def test_public_scoring_entries_reject_unknown_routes(self) -> None:
+        """Unknown routes fail before empty-work and missing-target exits."""
+        with self.assertRaisesRegex(ValueError, "unknown scoring route"):
+            derive.triage(self.conn, REPO, route="mystery")
+        with self.assertRaisesRegex(ValueError, "unknown scoring route"):
+            derive.similar(self.conn, REPO, 999999, route="mystery")
+
+    def test_similar_allows_missing_hub_floor_when_no_file_is_a_hub(self) -> None:
+        """Caller weights need no hub floor when the configured cut never fires."""
+        weights = dict(self.weights)
+        weights["hub_share"] = 1.0
+        weights.pop("hub_floor")
+        reference = derive.similar(
+            self.conn, REPO, 2000, weights=weights, route="reference"
+        )
+        optimized = derive.similar(
+            self.conn, REPO, 2000, weights=weights, route="optimized"
+        )
+        self.assertIn(2006, {row["number"] for row in reference["candidates"]})
+        self.assertEqual(optimized["candidates"], reference["candidates"])
 
     def test_values_are_unchanged_by_the_caching(self) -> None:
         """The cached derivations must feed the same numbers."""

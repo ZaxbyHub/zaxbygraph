@@ -224,6 +224,25 @@ class EvalSampleFlagTest(unittest.TestCase):
         )
         return data
 
+    def test_unscoreable_sample_keeps_sample_diagnostics(self) -> None:
+        original = evaluate.derive_triage
+
+        def empty_pool(*args, **kwargs):
+            result = dict(original(*args, **kwargs))
+            result["rows"] = []
+            result["gated"] = {"numbers": list(range(11, 11 + CASES))}
+            return result
+
+        with patch.object(evaluate, "derive_triage", empty_pool):
+            code, envelope, _ = self._run(self.big, ["--sample", "1"])
+        self.assertNotEqual(code, 0)
+        details = envelope["error"]["details"]
+        self.assertEqual(len(details["sample"]["ids"]), 1)
+        self.assertEqual(details["sample"]["population"], CASES)
+        self.assertTrue(details["attribution"]["sampling"]["sampled"])
+        self.assertGreater(details["attribution"]["counts"]["gated"], 0)
+        self.assertEqual(len(details["attribution"]["not_replayed"]), CASES - 1)
+
     def test_sample_flag_exists_and_reports_its_block(self) -> None:
         """The flag exists and the payload discloses the sample."""
         data = self._sample(self.big, ["--sample", str(SAMPLE)])
@@ -337,6 +356,46 @@ class EvalSampleFlagTest(unittest.TestCase):
             "AC5-SAMPLE-SHORT-POPULATION: the shorter-than-requested sample"
             " is not disclosed anywhere in data.sample",
         )
+
+    def test_sample_exact_hash_order_and_replay_ids(self) -> None:
+        import hashlib
+
+        data = self._sample(self.big, ["--sample", str(SAMPLE)])
+        sample = data["sample"]
+        seed = sample["cutoff"]
+        expected = sorted(range(21, 21 + CASES),
+                          key=lambda pr: (hashlib.sha256(f"{seed}|{pr}".encode()).hexdigest(), pr))[:SAMPLE]
+        self.assertEqual(sample["ids"], expected)
+        self.assertEqual({entry["pr"] for entry in data["per_fix_pr"]}, set(expected))
+
+    def test_shortfall_has_explicit_reason(self) -> None:
+        sample = self._sample(self.small, ["--sample", str(SAMPLE)])["sample"]
+        self.assertEqual(sample["exclusions"], [
+            {"pr": None, "reason": f"shortfall: requested {SAMPLE}, eligible population {FEW_CASES}"}
+        ])
+
+    def test_undated_case_keeps_its_timestamp_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / "history.db")
+            conn = connect(Path(db))
+            try:
+                init_schema(conn)
+                _build_store(conn, 2)
+                conn.execute(
+                    "UPDATE items SET created_at = NULL WHERE repo = ? AND number = 21",
+                    (REPO,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            data = self._sample(db, ["--sample", "1"])
+
+        self.assertEqual(data["sample"]["ids"], [22])
+        exclusions = {entry["pr"]: entry["reason"] for entry in data["sample"]["exclusions"]}
+        self.assertIn(21, exclusions)
+        self.assertEqual(data["attribution"]["not_replayed"], [
+            {"instance": "21:11", "pr": 21, "issue": 11, "reason": exclusions[21]},
+        ])
 
     def test_sample_replays_only_the_sampled_cases(self) -> None:
         """The sampled run must bound the replayed work."""
