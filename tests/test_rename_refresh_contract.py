@@ -11,6 +11,41 @@ from zaxbygraph.sync import SyncError, sync_repo
 
 
 class RenameRefreshContractTests(TempDBTest):
+    def test_retained_file_is_replayed_without_an_unqualified_touches_edge(self) -> None:
+        first = FakeGitHubSource()
+        self._add_rename(first, 100, "old.py")
+        first.files[610].append(pr_file("retained.py"))
+        first.pulls[610]["base"]["sha"] = "a" * 40
+        first.pulls[610]["head"]["sha"] = "b" * 40
+        sync_repo(self.conn, first, REPO)
+
+        touches = (
+            "SELECT dst_id FROM edges WHERE repo=? AND src_type='item' AND src_id='610' "
+            "AND rel='touches' AND dst_type='file' ORDER BY dst_id"
+        )
+        self.assertEqual([row[0] for row in self.conn.execute(touches, (REPO,))],
+                         ["new.py", "retained.py"])
+        partial = GraphQLRenameSource()
+        self._add_rename(partial, 200, "old.py")
+        partial.pulls[610]["changed_files"] = 2
+        partial.incomplete_graph_files.add(610)
+        bundle = self.db_path.with_name("partial-touches")
+        sync_repo(self.conn, partial, REPO, jsonl_path=bundle)
+
+        files = {row["path"]: row for row in query.item(self.conn, 610, repo=REPO)["files"]}
+        self.assertTrue(files["retained.py"]["file_observation_retained"])
+        self.assertEqual([row[0] for row in self.conn.execute(touches, (REPO,))], ["new.py"])
+
+        replay = connect(self.db_path.with_name("partial-touches-replay.db"))
+        try:
+            init_schema(replay)
+            sync_repo(replay, JsonlReplaySource(bundle / "events.jsonl"), REPO)
+            replayed = {row["path"]: row for row in query.item(replay, 610, repo=REPO)["files"]}
+            self.assertTrue(replayed["retained.py"]["file_observation_retained"])
+            self.assertEqual([row[0] for row in replay.execute(touches, (REPO,))], ["new.py"])
+        finally:
+            replay.close()
+
     def test_unobserved_removal_does_not_cut_current_rename_history(self) -> None:
         _record_pr(self.conn, REPO, 601, 10, [_file("old.py")])
         listing = issue(602, kind="pr", updated_at=ts(1100))
@@ -85,7 +120,9 @@ class RenameRefreshContractTests(TempDBTest):
         source.add_pr(
             issue(610, kind="pr", updated_at=ts(updated)),
             dict(pull(610, merged=True), updated_at=ts(updated),
-                 merged_at=ts(30), changed_files=len(files)),
+                 merged_at=ts(30), changed_files=len(files),
+                 base={"ref": "main", "sha": "a" * 40},
+                 head={"ref": "feat/610", "sha": "b" * 40}),
             files,
         )
 

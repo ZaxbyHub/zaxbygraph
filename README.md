@@ -1095,7 +1095,9 @@ files that it no longer reports.
 Mandatory REST file responses with unverifiable revisions remain available as
 retained observations, including requested patches. The item and corpus
 outputs and literal file-history rows mark retained file observations.
-Rename boundaries, churn and coupling use current file observations.
+REST-only sync also checks that the pull revision still matches before
+accepting a new former path. Rename boundaries, churn, coupling and graph
+touches use current file observations.
 GitHub serves the REST file pages without pinning them to one immutable revision.
 Existing rows keep unknown former
 names until those PRs are synced again. Use `sync --numbers N` for known PRs.

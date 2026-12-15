@@ -86,6 +86,76 @@ class GraphQLRenameSource(FakeGitHubSource):
 
 
 class GraphQLRenameEnrichmentTests(TempDBTest):
+    def test_rest_only_rename_requires_stable_pull_revision(self) -> None:
+        for number, outcome in ((720, "stable"), (721, "changed"), (722, "missing"), (723, "error")):
+            with self.subTest(outcome=outcome):
+                class RestSource(FakeGitHubSource):
+                    file_read = False
+
+                    def list_pr_files(self, n):
+                        self.file_read = True
+                        return super().list_pr_files(n)
+
+                    def get_pull(self, n):
+                        if self.file_read and outcome == "error":
+                            raise GitHubError("confirmation unavailable", status=404)
+                        result = deepcopy(super().get_pull(n))
+                        if self.file_read and outcome == "changed":
+                            result["head"]["sha"] = "c" * 40
+                        elif self.file_read and outcome == "missing":
+                            result.pop("head", None)
+                        return result
+
+                prior = f"prior-{number}.py"
+                first = FakeGitHubSource()
+                self._add_pr(first, number, number, [pr_file(prior)])
+                sync_repo(self.conn, first, REPO, force=True)
+
+                source = RestSource()
+                path = f"rest-{number}.py"
+                self._add_pr(source, number, number + 1, [dict(
+                    pr_file(path), status="renamed", previous_filename="old.py", patch="patch text"
+                )])
+                bundle = self.db_path.with_name(f"rest-revision-{number}")
+                sync_repo(self.conn, source, REPO, force=True,
+                          include_patches=True, jsonl_path=bundle)
+                statement = (
+                    "SELECT path, previous_path, patch, file_observation_retained "
+                    "FROM pr_files WHERE number = ? ORDER BY path"
+                )
+                expected = [(path, "old.py", "patch text", 0)] if outcome == "stable" else [
+                    (prior, None, None, 1), (path, None, "patch text", 1)
+                ]
+                self.assertEqual(
+                    [tuple(row) for row in self.conn.execute(statement, (number,))],
+                    expected,
+                )
+                replay = connect(self.db_path.with_name(f"replay-rest-{number}.db"))
+                try:
+                    init_schema(replay)
+                    sync_repo(replay, first, REPO, force=True)
+                    sync_repo(replay, JsonlReplaySource(bundle / "events.jsonl"), REPO,
+                              force=True, include_patches=True)
+                    self.assertEqual(
+                        [tuple(row) for row in replay.execute(statement, (number,))],
+                        expected,
+                    )
+                finally:
+                    replay.close()
+
+    def test_rest_only_ordinary_files_do_not_reread_pull(self) -> None:
+        class RestSource(FakeGitHubSource):
+            pull_reads = 0
+
+            def get_pull(self, n):
+                self.pull_reads += 1
+                return super().get_pull(n)
+
+        source = RestSource()
+        self._add_pr(source, 724, 724, [pr_file("ordinary.py")])
+        sync_repo(self.conn, source, REPO, include_patches=True)
+        self.assertEqual(source.pull_reads, 1)
+
     def test_unbound_count_match_keeps_prior_file_inventory(self) -> None:
         first = FakeGitHubSource()
         self._add_pr(first, 718, 10, [pr_file("prior.py")])
@@ -199,7 +269,9 @@ class GraphQLRenameEnrichmentTests(TempDBTest):
     ) -> None:
         source.add_pr(
             issue(number, kind="pr", updated_at=ts(updated)),
-            dict(pull(number, merged=True), updated_at=ts(updated)),
+            dict(pull(number, merged=True), updated_at=ts(updated),
+                 base={"ref": "main", "sha": "a" * 40},
+                 head={"ref": f"feat/{number}", "sha": "b" * 40}),
             files,
         )
 

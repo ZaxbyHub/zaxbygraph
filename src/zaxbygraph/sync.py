@@ -616,17 +616,19 @@ def _resolve_children(
     """
     number = int(list_raw["number"])
     pull_raw = list_raw.get("pull")
+    rest_pull_read = False
     if pull_raw is None and provided is not None:
         pull_raw = provided.get("pull")
     if pull_raw is None and kind == "pr" and "pull" not in list_raw and not (
         provided is not None and "pull" in provided
     ):
         pull_raw = source.get_pull(number)
+        rest_pull_read = True
 
-    rest_matches_graphql = None
+    rest_files_bound = None
 
     def fetch_files() -> list[dict]:
-        nonlocal rest_matches_graphql
+        nonlocal rest_files_bound
         # A mandatory REST fetch still supplies file and patch data if the
         # independent GraphQL revision cannot be proven. Its file facts cannot
         # establish lineage or removals for the selected GraphQL revision.
@@ -634,30 +636,36 @@ def _resolve_children(
             provided is not None and "pull" in provided
             and list_raw.get("pull") is None and provided.get("pull") is not None
         )
-        if not graph_pull:
-            return list(source.list_pr_files(number))
         revision = _file_revision(pull_raw)
         before = None
-        if revision is not None:
+        if graph_pull and revision is not None:
             try:
                 before = _file_revision(source.get_pull(number))
             except GitHubError:
                 pass
+        elif rest_pull_read:
+            before = revision
         try:
             files = list(source.list_pr_files(number))
         except GitHubError as exc:
             status = exc.status if exc.status is not None else exc.response_status
-            if status in (404, 410):
+            if graph_pull and status in (404, 410):
                 raise SyncError(f"PR #{number} file continuation failed: {exc}") from exc
             raise
+        needs_binding = graph_pull or (rest_pull_read and any(
+            isinstance(rec, dict) and observed_rename_origin(rec) is not None
+            for rec in files
+        ))
+        if not needs_binding:
+            return files
         after = None
         if revision is not None and before == revision:
             try:
                 after = _file_revision(source.get_pull(number))
             except GitHubError:
                 pass
-        rest_matches_graphql = revision is not None and before == revision == after
-        if not rest_matches_graphql:
+        rest_files_bound = revision is not None and before == revision == after
+        if not rest_files_bound:
             files = [
                 {**{key: value for key, value in rec.items() if key != "previous_filename"},
                  "_file_observation_retained": True}
@@ -865,10 +873,10 @@ def _resolve_children(
                 and changed >= 0 and changed == len(files) and len(files) < 3000
             )
         )
-    if rest_matches_graphql is False:
+    if rest_files_bound is False:
         complete["files"] = False
         complete["files_inventory"] = False
-    if rest_matches_graphql is not None and not complete["files_inventory"]:
+    if rest_files_bound is not None and not complete["files_inventory"]:
         complete["files_union_only"] = True
     # Timeline events ride only the GraphQL bulk payload (issue #6): there is
     # deliberately NO per-item REST fallback, so a plain REST source yields
