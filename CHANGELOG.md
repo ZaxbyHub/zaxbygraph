@@ -6,6 +6,8 @@
   ahead of rejected pairs. Bundle and brief results report what a budget
   omitted and the compact minimum. MCP 2026-07-28 clients can send a budget for
   brief, bundle, search or related. CLI projections can opt into diagnostics.
+- **#193** Eval adds deterministic `--sample` and `--pair-replay` diagnostics,
+  including visibility, attribution, operation costs, and coded refusal details.
 
 ## [0.10.0]
 

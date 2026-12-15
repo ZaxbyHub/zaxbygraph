@@ -1513,8 +1513,9 @@ Machine-readable rules, worth knowing before scripting against this:
   additionally emits `repo_required`, `bad_include`, `out_is_database`,
   `store_too_old`, `store_too_new`, `incomplete_store`; the derived reads add
   `config_error` for `[derive]` weight problems, `eval` adds `no_ground_truth`
-  (a mode whose controls leave zero eligible ground truth; exit 2), and every
-  store-opening read
+  (a mode whose controls leave zero eligible ground truth; exit 2) and
+  `pair_replay_divergence` (reference and optimized scoring outputs differ; exit 2). A coded refusal that carries computed diagnostics adds `error.details` while keeping `data: null`; current eval producers include `no_ground_truth` reconciliation diagnostics and `pair_replay_divergence`'s `pair_replay` payload.
+  Every store-opening read
   emits `store_unreadable` or `environment_guard` (SQLite floor / FTS5
 rejected the open; exit 2) when the store cannot be opened, and a
 `--max-age` read emits `refresh_failed` (exit 1) when its refresh fails, to

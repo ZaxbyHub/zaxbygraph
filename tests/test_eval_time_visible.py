@@ -48,6 +48,7 @@ from pathlib import Path
 
 from fixtures import REPO, FakeGitHubSource, comment, issue, pr_file, pull
 from fixtures_eval import _insert_edge
+import zaxbygraph
 from zaxbygraph.db import connect, init_schema
 from zaxbygraph.evaluate import EVAL_MODES, run_eval
 from zaxbygraph.sync import sync_repo
@@ -68,6 +69,17 @@ FIX_PR = 21
 TARGET_ISSUE = 11
 #: A LATER fix PR: its closing link arrives after the early cutoff.
 LATE_PR = 31
+
+
+def _assert_tree_under_test() -> None:
+    """The imported package must come from THIS checkout, never an installed copy."""
+    root = Path(__file__).resolve().parents[1]
+    imported = Path(zaxbygraph.__file__).resolve()
+    if root not in imported.parents:
+        raise AssertionError(
+            f"zaxbygraph was imported from {imported}, not from the checkout"
+            f" under test ({root})"
+        )
 
 
 def _merged_pull(number: int, merged_at: str) -> dict:
@@ -262,6 +274,7 @@ class EvalTimeVisibleTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        _assert_tree_under_test()
         cls._td = tempfile.TemporaryDirectory()
         cls.db_path = Path(cls._td.name) / "visible.db"
         cls.conn = connect(cls.db_path)

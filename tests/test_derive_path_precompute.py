@@ -349,6 +349,7 @@ class PathPrecomputeTest(unittest.TestCase):
         )
         for p in cls._patched:
             p.start()
+            cls.addClassCleanup(p.stop)
         derive.similar(cls.conn, REPO, 1000, limit=None, weights=cls.weights)
         cls.shape_items = {}
         for i, shape in enumerate(SHAPE_PATHS):

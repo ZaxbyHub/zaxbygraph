@@ -2100,6 +2100,10 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
         # and the generic arm would relabel them bad_request and mask it.
         result_payload = getattr(exc, "payload", None)
         error = _error_for(getattr(exc, "code", "bad_request"), str(exc))
+        if result_payload:
+            # Error envelopes keep data=null for compatibility; coded eval
+            # diagnostics travel additively under error.details.
+            error["details"] = result_payload
         emit_result(
             args, result_payload, slug=repo, db_path=db_path, error=error,
             identity=False,

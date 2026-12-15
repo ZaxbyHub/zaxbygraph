@@ -323,12 +323,21 @@ class LocalizePrefilterParityTest(unittest.TestCase):
             name = caller.f_code.co_name
             if name == "localize_files":
                 return True
+            if name == "_scan_candidate_items":
+                try:
+                    return sys._getframe(2).f_code.co_name == "localize_files"
+                except ValueError:
+                    return False
             if name == "<genexpr>":
                 try:
                     parent = sys._getframe(3)
+                    grandparent = sys._getframe(4)
                 except ValueError:
                     return False
-                return parent.f_code.co_name == "localize_files"
+                return (
+                    parent.f_code.co_name == "_scan_candidate_items"
+                    and grandparent.f_code.co_name == "localize_files"
+                ) or parent.f_code.co_name == "localize_files"
             return False
 
         def counted_min(*args, **kwargs):

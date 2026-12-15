@@ -1057,6 +1057,7 @@ def _visibility_diagnostics(
     visible_files: dict[str, list[str]] = {}
     held_out: list[dict] = []
     seen_held: set[tuple] = set()
+    visible_contexts: dict[tuple, dict] = {}
     for case in cases:
         pr = int(case["pr"])
         cutoff = case.get("created_at")
@@ -1066,11 +1067,15 @@ def _visibility_diagnostics(
             for issue in case.get("closed", ()):
                 closing = [pr]
                 comment_cutoff = _comment_cutoff(conn, repo, closing, cutoff)
-                caps = derive._Capabilities(conn)
-                visible_context = derive.build_context(
-                    conn, repo, caps, item_cutoff=cutoff,
-                    comment_cutoff=comment_cutoff,
-                )
+                context_key = (cutoff, comment_cutoff)
+                visible_context = visible_contexts.get(context_key)
+                if visible_context is None:
+                    caps = derive._Capabilities(conn)
+                    visible_context = derive.build_context(
+                        conn, repo, caps, item_cutoff=cutoff,
+                        comment_cutoff=comment_cutoff,
+                    )
+                    visible_contexts[context_key] = visible_context
                 visible_item = visible_context["items"].get(issue)
                 if visible_item is not None:
                     visible.update(visible_item.paths)
@@ -1081,7 +1086,7 @@ def _visibility_diagnostics(
                         key = (pr, "comment", row["github_id"], stamp)
                         if key not in seen_held:
                             seen_held.add(key)
-                            held_out.append({"pr": pr, "kind": "comment", "id": row["github_id"], "created_at": stamp, "unverifiable": stamp is None})
+                            held_out.append({"pr": pr, "kind": "comment", "id": row["github_id"], "created_at": stamp, "unverifiable": parsed is None})
                 for row in conn.execute("SELECT id, submitted_at FROM reviews WHERE repo = ? AND number = ?", (repo, issue)):
                     stamp = row["submitted_at"]
                     parsed = _parse_instant(stamp)
@@ -1089,7 +1094,7 @@ def _visibility_diagnostics(
                         key = (pr, "review", row["id"], stamp)
                         if key not in seen_held:
                             seen_held.add(key)
-                            held_out.append({"pr": pr, "kind": "review", "id": row["id"], "created_at": stamp, "unverifiable": stamp is None})
+                            held_out.append({"pr": pr, "kind": "review", "id": row["id"], "created_at": stamp, "unverifiable": parsed is None})
                 try:
                     path_ref_rows = conn.execute(
                         "SELECT path, origin FROM item_path_refs WHERE repo = ? AND number = ?",
@@ -1107,7 +1112,7 @@ def _visibility_diagnostics(
                         key = (pr, "rename", identity, stamp)
                         if key not in seen_held:
                             seen_held.add(key)
-                            held_out.append({"pr": pr, "kind": "rename", "id": identity or row["path"], "path": row["path"], "created_at": stamp if resolved else None, "unverifiable": not resolved or stamp is None})
+                            held_out.append({"pr": pr, "kind": "rename", "id": identity or row["path"], "path": row["path"], "created_at": stamp if resolved and parsed is not None else None, "unverifiable": undatable})
                 try:
                     revision_rows = conn.execute("SELECT id, valid_from FROM revisions WHERE repo = ? AND number = ?", (repo, issue)).fetchall()
                 except sqlite3.OperationalError:
@@ -1131,7 +1136,7 @@ def _visibility_diagnostics(
                     key = (pr, "pr_file", row["number"], row["path"], row["merged_at"])
                     if key not in seen_held:
                         seen_held.add(key)
-                        held_out.append({"pr": pr, "kind": "revision", "id": f"{row['number']}:{row['path']}", "created_at": row["merged_at"], "unverifiable": False})
+                        held_out.append({"pr": pr, "kind": "pr_file", "id": f"{row['number']}:{row['path']}", "created_at": row["merged_at"], "unverifiable": False})
             for row in conn.execute(
                 "SELECT src_id, dst_id, rel FROM edges WHERE repo = ?"
                 " AND src_type = 'item' AND rel IN ('closes', 'closes_keyword')",
@@ -1154,15 +1159,25 @@ def _visibility_diagnostics(
     store_truth_counts = {name: len(instances) for name, instances in adapters.items()}
     per_mode_denominators = dict(store_truth_counts)
     controlled_modes = {"triage": 1, "localize": 1, "bundle": 2}
+    invalid_prs_by_mode = {}
     for controlled_mode, threshold in controlled_modes.items():
         invalid_prs = {
             case["pr"]
             for case in _fix_pr_cases(conn, repo, threshold)
             if _parse_instant(case.get("created_at")) is None
         }
+        invalid_prs_by_mode[controlled_mode] = invalid_prs
         per_mode_denominators[controlled_mode] -= sum(
             1 for instance in adapters[controlled_mode] if instance[0] in invalid_prs
         )
+    denominator_status = {
+        name: {
+            "kind": "post_control_estimate",
+            "for_executed_mode": name == mode,
+        }
+        for name in EVAL_MODES
+    }
+    measured_case_denominators = {}
     metric_name = {
         "triage": "eligible_targets",
         "similar": "eligible_targets",
@@ -1170,32 +1185,32 @@ def _visibility_diagnostics(
         "bundle": "truth_case_total",
     }[mode]
     metrics = result.get("metrics") or {}
-    per_mode_denominators[mode] = metrics.get(metric_name, 0)
-    if not isinstance(per_mode_denominators[mode], int):
-        per_mode_denominators[mode] = 0
-    denominator_status = {
-        name: {
-            "kind": "measured" if name == mode else "post_control_estimate",
-            "for_executed_mode": name == mode,
-        }
-        for name in EVAL_MODES
-    }
+    measured_case_denominators[mode] = metrics.get(metric_name, 0)
+    if not isinstance(measured_case_denominators[mode], int):
+        measured_case_denominators[mode] = 0
     return {
         "visible_files": visible_files,
         "held_out_identities": held_out,
         "per_mode_denominators": per_mode_denominators,
         "store_truth_counts": store_truth_counts,
         "denominator_status": denominator_status,
+        "measured_case_denominators": measured_case_denominators,
     }
 
 
-def _anchorless(conn: sqlite3.Connection, repo: str, number: int, cutoff: str | None = None) -> bool:
+def _anchorless(
+    conn: sqlite3.Connection,
+    repo: str,
+    number: int,
+    cutoff: str | None = None,
+    weights: dict | None = None,
+) -> bool:
     caps = derive._Capabilities(conn)
     context = derive.build_context(conn, repo, caps, item_cutoff=cutoff)
     target = context["items"].get(number)
     if target is None:
         return False
-    weights = load_weights()
+    weights = load_weights() if weights is None else weights
     for other in context["items"].values():
         if other.number == number:
             continue
@@ -1225,6 +1240,7 @@ def replay_reconciliation(
     result: dict | None = None,
     leakage: dict[int, list[str]] | None = None,
     replayed_prs: set[int] | None = None,
+    weights: dict | None = None,
 ) -> dict:
     """Reconcile each mode's complete truth set with replay outcomes."""
     result = result or {}
@@ -1244,7 +1260,11 @@ def replay_reconciliation(
                 "instance": f"{pr}:{issue}",
                 "pr": pr,
                 "issue": issue,
-                "reason": "not_replayed (case not selected by sample)",
+                "reason": (
+                    "not_replayed (case created_at missing/unparseable)"
+                    if _parse_instant(cases_by_pr.get(identity[0], {}).get("created_at")) is None
+                    else "not_replayed (case not selected by sample)"
+                ),
             })
             continue
         if mode in ("triage", "bundle"):
@@ -1273,7 +1293,7 @@ def replay_reconciliation(
                 stage = "gated"
             elif unassigned:
                 stage = "unassigned"
-            elif mode == "triage" and endpoint not in set(entry.get("gated", {}).get("numbers", ())) and _anchorless(conn, repo, endpoint, case.get("created_at") if case else None):
+            elif mode == "triage" and endpoint not in set(entry.get("gated", {}).get("numbers", ())) and _anchorless(conn, repo, endpoint, case.get("created_at") if case else None, weights):
                 stage = "anchorless"
             elif case and endpoint in case["closed"]:
                 stage = "ranked_out"
@@ -1288,7 +1308,7 @@ def replay_reconciliation(
                 stage = "hit"
             elif _parse_instant(_item_created(conn, repo, target)) is None:
                 stage = "missing"
-            elif _anchorless(conn, repo, target, _item_created(conn, repo, target)):
+            elif _anchorless(conn, repo, target, _item_created(conn, repo, target), weights):
                 stage = "anchorless"
             elif partner in visible:
                 stage = "ranked_out"
@@ -1308,7 +1328,7 @@ def replay_reconciliation(
                 if entry.get("issue") is not None
             }
             anchorless = bool(issue_entries) and len(issue_entries) == len(entries) and all(
-                _anchorless(conn, repo, issue_number, entry.get("created_at"))
+                _anchorless(conn, repo, issue_number, entry.get("created_at"), weights)
                 for issue_number, entry in issue_entries.items()
             )
             pool_any = any(path in set(entry.get("pool", ())) for entry in entries)
@@ -1333,7 +1353,21 @@ def replay_reconciliation(
             record["instance"] = f"{pr}:{identity[1]}:{identity[2]}"
         stages.append(record)
     counts = {stage: sum(record["stage"] == stage for record in stages) for stage in _ATTRIBUTION_STAGES}
+    controlled_modes = {"triage": 1, "localize": 1, "bundle": 2}
+    invalid_prs_by_mode = {
+        controlled_mode: {
+            case["pr"]
+            for case in _fix_pr_cases(conn, repo, threshold)
+            if _parse_instant(case.get("created_at")) is None
+        }
+        for controlled_mode, threshold in controlled_modes.items()
+    }
     denominators = {name: len(instances) for name, instances in adapters.items()}
+    for controlled_mode in controlled_modes:
+        denominators[controlled_mode] -= sum(
+            1 for instance in adapters[controlled_mode]
+            if instance[0] in invalid_prs_by_mode[controlled_mode]
+        )
     if mode == "triage" and result and not any(
         entry.get("scoreable") for entry in result.get("per_fix_pr", [])
     ):
@@ -1356,10 +1390,20 @@ def replay_reconciliation(
     if not stages:
         for stage in _ATTRIBUTION_STAGES:
             counts[stage] = 0
+    all_instances = [record["instance"] for record in stages] + [
+        record["instance"] for record in not_replayed
+    ]
+    # exactly_once covers the full store-truth partition: sampled-out
+    # undatable instances remain in not_replayed, and controlled instances
+    # remain attributed to their lifecycle stage.
+    expected_instances = len(adapters[mode])
     attribution = {
         "stages": stages,
         "counts": counts,
-        "exactly_once": len(stages) == len(set(record["instance"] for record in stages)),
+        "exactly_once": (
+            len(all_instances) == len(set(all_instances))
+            and len(all_instances) == expected_instances
+        ),
         "truth_controls": _truth_control_counts(conn, repo),
         "not_replayed": not_replayed,
         "sampling": {
@@ -1373,7 +1417,8 @@ def replay_reconciliation(
         "visibility": _visibility_diagnostics(
             conn, repo, _fix_pr_cases(conn, repo, 1), mode=mode, result=result
         ),
-        "disclosures": {"empty_denominators": {name: ({"denominator": count, "reason": f"{name} has no store-derived truth"} if count == 0 else count) for name, count in denominators.items()}, "baselines": disclosed_baselines, "candidate_ceilings": ceilings},
+        "disclosures": {"empty_denominators": {name: ({"denominator": count, "reason": f"{name} has no store-derived truth"} if count == 0 else count) for name, count in denominators.items()}, "baselines": disclosed_baselines, "candidate_ceilings": ceilings,
+                       "denominator_units": "per_mode_denominators count store-truth instances after controls; visibility.measured_case_denominators counts cases for the executed mode"},
     }
 
 
@@ -1405,6 +1450,16 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
     identity_diff = []
     route_results: dict[str, dict[int, list[dict]]] = {"reference": {}, "optimized": {}}
     candidate_results: dict[str, dict[int, list[list[dict]]]] = {"reference": {}, "optimized": {}}
+    capture_ranker_calls: dict[str, dict[str, dict[str, int]]] = {
+        "reference": {}, "optimized": {},
+    }
+    capture_candidate_counts: dict[str, dict[str, dict[str, int]]] = {
+        "reference": {}, "optimized": {},
+    }
+    capture_candidate_list_lengths: dict[str, dict[str, int]] = {
+        "reference": {}, "optimized": {},
+    }
+    capture_case_targets: dict[str, list[dict]] = {"reference": [], "optimized": []}
     route_order = ["reference", "optimized"]
     for route in route_order:
         operation_counts.update({
@@ -1424,7 +1479,9 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
         instrumentation_overhead[route] = 0.0
         row_counts[route] = 0
     derive_digest = hashlib.sha256(json.dumps(weights, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
-    triage_digest = hashlib.sha256(json.dumps(derive.TRIAGE_DEFAULTS, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+    triage_cfg = derive.load_triage_config(*derive._triage_config_chain(conn, None))
+    triage_echo = {key: value for key, value in triage_cfg.items() if key != "_config_source"}
+    triage_digest = hashlib.sha256(json.dumps(triage_echo, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
     config_digest = {"derive": derive_digest, "triage": triage_digest}
     for route in route_order:
         capture_elapsed = 0.0
@@ -1433,58 +1490,95 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
         selection_elapsed = 0.0
         triage_total_elapsed = 0.0
         selection_active = False
-        counts = {"pair_components": 0, "_rank_candidates": 0, "_anchor_list": 0, "path_parts": 0}
+        counts = {"pair_components": 0, "_rank_candidates": 0, "_anchor_list": 0, "path_parts": 0, "capture_ranker": 0}
         original = {
             name: getattr(derive, name)
             for name in ("pair_components", "_rank_candidates", "_anchor_list", "_cached_path_meta", "_rank_candidates_reference", "_pair_components_reference", "_anchor_list_reference", "PurePosixPath")
         }
         current_pr: int | None = None
         capture_mode = {"active": False}
+        ranker_active = {"active": False}
+
+        def _record_ranker_call(pr_key, target_key):
+            pr_text = str(pr_key)
+            target_text = str(target_key)
+            call_counts = capture_ranker_calls[route].setdefault(pr_text, {})
+            call_counts[target_text] = call_counts.get(target_text, 0) + 1
+
+        def _record_candidate(route_key, pr_key, target_key, value):
+            candidate_results[route_key].setdefault(pr_key, []).append(value)
+            pr_text = str(pr_key)
+            target_text = str(target_key)
+            append_counts = capture_candidate_counts[route_key].setdefault(pr_text, {})
+            append_counts[target_text] = append_counts.get(target_text, 0) + 1
+            append_key = f"{pr_text}:{target_text}"
+            append_lengths = capture_candidate_list_lengths[route_key]
+            append_lengths[append_key] = len(value)
+
         def wrap(name, function):
             def counted(*args, **kwargs):
                 nonlocal capture_ranker_elapsed, selection_elapsed
+                if name == "path_parts" and not ranker_active["active"]:
+                    return function(*args, **kwargs)
+                previous_ranker_active = ranker_active["active"]
+                if name == "_rank_candidates":
+                    ranker_active["active"] = True
                 started = time.perf_counter()
                 try:
                     value = function(*args, **kwargs)
                 finally:
                     elapsed = time.perf_counter() - started
+                    ranker_active["active"] = previous_ranker_active
                     if name == "_rank_candidates" and capture_mode["active"]:
                         capture_ranker_elapsed += elapsed
+                        counts["capture_ranker"] += 1
                     else:
                         operation_timings.setdefault(route, {}).setdefault(name, 0.0)
                         operation_timings[route][name] += elapsed
                         if name == "_rank_candidates" and selection_active:
                             selection_elapsed += elapsed
-                    counts[name] += 1
-                if name == "_rank_candidates" and current_pr is not None and isinstance(value, list):
-                    candidate_results[route].setdefault(current_pr, []).append(value)
+                        counts[name] += 1
+                if name == "_rank_candidates" and current_pr is not None:
+                    _record_ranker_call(current_pr, int(args[2]))
+                    if isinstance(value, list) and not capture_mode["active"]:
+                        _record_candidate(route, current_pr, int(args[2]), value)
                 return value
             return counted
+
         def wrap_reference(name, function):
             def counted(*args, **kwargs):
                 nonlocal capture_ranker_elapsed, selection_elapsed
+                if name == "path_parts" and not ranker_active["active"]:
+                    return function(*args, **kwargs)
+                previous_ranker_active = ranker_active["active"]
+                if name == "_rank_candidates":
+                    ranker_active["active"] = True
                 started = time.perf_counter()
                 try:
                     value = function(*args, **kwargs)
                 finally:
                     elapsed = time.perf_counter() - started
+                    ranker_active["active"] = previous_ranker_active
                     if name == "_rank_candidates" and capture_mode["active"]:
                         capture_ranker_elapsed += elapsed
+                        counts["capture_ranker"] += 1
                     else:
                         operation_timings.setdefault(route, {}).setdefault(name, 0.0)
                         operation_timings[route][name] += elapsed
                         if name == "_rank_candidates" and selection_active:
                             selection_elapsed += elapsed
-                    counts[name] += 1
-                if name == "_rank_candidates" and current_pr is not None and isinstance(value, list):
-                    candidate_results[route].setdefault(current_pr, []).append(value)
+                        counts[name] += 1
+                if name == "_rank_candidates" and current_pr is not None:
+                    _record_ranker_call(current_pr, int(args[2]))
+                    if isinstance(value, list) and not capture_mode["active"]:
+                        _record_candidate(route, current_pr, int(args[2]), value)
                 return value
             return counted
         if route == "optimized":
             derive.pair_components = wrap("pair_components", derive.pair_components)
             derive._rank_candidates = wrap("_rank_candidates", derive._rank_candidates)
             derive._anchor_list = wrap("_anchor_list", derive._anchor_list)
-            derive._cached_path_meta = wrap("path_parts", derive._cached_path_meta)
+            derive.PurePosixPath = wrap("path_parts", derive.PurePosixPath)
         else:
             derive._rank_candidates_reference = wrap_reference("_rank_candidates", original["_rank_candidates_reference"])
             derive._pair_components_reference = wrap_reference("pair_components", original["_pair_components_reference"])
@@ -1521,6 +1615,7 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
                         if route == "reference" else derive._rank_candidates
                     )
                     capture_started = time.perf_counter()
+                    expected_targets: set[int] = set()
                     capture_mode["active"] = True
                     try:
                         for target in context["items"]:
@@ -1530,9 +1625,15 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
                                 )
                             except LookupError:
                                 continue
-                            candidate_results[route].setdefault(int(case["pr"]), []).append(candidates)
+                            target_number = int(target)
+                            expected_targets.add(target_number)
+                            _record_candidate(route, int(case["pr"]), target_number, candidates)
                     finally:
                         capture_mode["active"] = False
+                    capture_case_targets[route].append({
+                        "pr": int(case["pr"]),
+                        "eligible_targets": sorted(expected_targets),
+                    })
                     capture_elapsed += time.perf_counter() - capture_started
                 finally:
                     drop_snapshot(prepared)
@@ -1544,8 +1645,22 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
         triage_total_timings[route] = triage_total_elapsed
         capture_timings[route] = capture_ranker_elapsed
         enrichment_timings[route] = max(0.0, triage_total_elapsed - selection_elapsed)
+        ranker_total = counts["capture_ranker"] + counts["_rank_candidates"]
+        captured_targets = sum(
+            len(targets) for targets in capture_candidate_counts[route].values()
+        )
+        if ranker_total:
+            operation_counts[f"{route}.rank_candidates_total"] = ranker_total
+        if captured_targets:
+            operation_counts[f"{route}.capture_candidate_targets"] = captured_targets
         for operation, count in counts.items():
-            operation_counts[f"{route}.{operation}"] = count
+            if operation == "capture_ranker":
+                if count:
+                    operation_counts[f"{route}.capture_ranker"] = count
+            elif operation == "path_parts" and count:
+                operation_counts[f"{route}.path_parts"] = count
+            else:
+                operation_counts[f"{route}.{operation}"] = count
     for pr in sorted(set(route_results["reference"]) | set(route_results["optimized"])):
         reference = {"triage": route_results["reference"].get(pr, []), "candidates": candidate_results["reference"].get(pr, [])}
         optimized = {"triage": route_results["optimized"].get(pr, []), "candidates": candidate_results["optimized"].get(pr, [])}
@@ -1590,6 +1705,7 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
             "reference_cases": len(route_results["reference"]),
             "optimized_cases": len(route_results["optimized"]),
             "reverse_cases": {route: len(reverse_results[route]) for route in reverse_results},
+            "route_timings": route_timings,
             "operation_timings": operation_timings,
             "ranker_total_seconds": {
                 route: operation_timings[route].get("_rank_candidates", 0.0)
@@ -1609,7 +1725,7 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
             ),
             "definitions": {
                 "selection": "cumulative time inside the _rank_candidates wrapper",
-                "capture": "ranker time inside the all-items candidate-capture loop",
+                "capture": "ranker time inside the all-items candidate-capture loop; path_parts is PurePosixPath construction count for _rank_candidates only, same set of routes and capture/selection windows",
                 "reverse": "same triage-replay workload in optimized-first order",
                 "enrichment": "derived triage total minus measured selection",
             },
@@ -1630,6 +1746,10 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
         "cache_state": "fresh",
         "config_digest": config_digest,
         "corpus_sha256": corpus_sha256,
+        "capture_ranker_calls": capture_ranker_calls,
+        "capture_candidate_counts": capture_candidate_counts,
+        "capture_candidate_list_lengths": capture_candidate_list_lengths,
+        "capture_case_targets": capture_case_targets,
         "envelope_version": "0.3",
     }
     if not equivalent:
@@ -1691,7 +1811,7 @@ def run_eval(
             prior_payload = getattr(exc, "payload", None) or {}
             diagnostics = replay_reconciliation(
                 conn, repo, mode=mode, result=prior_payload,
-                leakage=leakage,
+                leakage=leakage, weights=weights,
             )
             exc.payload = {**prior_payload, **diagnostics}
             if prior_payload.get("disclosures"):
@@ -1703,6 +1823,7 @@ def run_eval(
                 {entry["pr"] for entry in result.get("per_fix_pr", [])}
                 if sample is not None and mode == "triage" else None
             ),
+            weights=weights,
         ))
         if sample is not None and mode == "triage":
             result["sample"] = result.pop("_sample", None)
@@ -2336,7 +2457,7 @@ def _eval_triage(
     ranking. ``lowest_number_first`` is the baseline over the same pool."""
     cases = _fix_pr_cases(conn, repo, 1)
     if not cases:
-        diagnostics = replay_reconciliation(conn, repo, mode="triage")
+        diagnostics = replay_reconciliation(conn, repo, mode="triage", weights=weights)
         raise NoGroundTruthError(
             "no_ground_truth: no merged PR closes >= 1 issue (closes or"
             " admissible closes_keyword evidence) in this store",
@@ -2359,6 +2480,7 @@ def _eval_triage(
             "sample_size": len(selected_cases),
             "population": len(eligible_cases),
             "cutoff": f"{repo}|{corpus_sha256}|sample" if corpus_sha256 is not None else None,
+            "note": "cutoff is the deterministic hash-ranking seed namespace, not a replay timestamp",
             "exclusions": sample_exclusions + ([{"pr": None, "reason": f"shortfall: requested {sample}, eligible population {len(eligible_cases)}"}] if len(eligible_cases) < sample else []),
         }
         cases = selected_cases
@@ -2435,6 +2557,8 @@ def _eval_triage(
             "ranked": pool,
             "ranked_all": pool,
             "gated": out.get("gated", {}),
+            "disclosures": disclosures
+            + ["ranked_all is a compatibility alias of ranked; pool is the same bounded candidate list"],
             "pool": pool,
             "cap_bound": bool(out.get("truncated")),
         }
@@ -2458,6 +2582,7 @@ def _eval_triage(
         diagnostics = replay_reconciliation(
             conn, repo, mode="triage", result={"per_fix_pr": per_fix},
             replayed_prs={entry["pr"] for entry in per_fix} if sample is not None else None,
+            weights=weights,
         )
         raise NoGroundTruthError(
             "no_ground_truth: no fix PR whose closed issues sit in the"

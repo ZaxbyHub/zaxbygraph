@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
+import json
 import math
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -202,6 +205,7 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         init_schema(conn)
         _build_localize_route_store(conn)
         conn.close()
+        cls.addClassCleanup(cls._td.cleanup)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -309,6 +313,11 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             self.assertTrue(
                 all("not_replayed" in record["reason"] for record in not_replayed)
             )
+            self.assertTrue(attribution["exactly_once"])
+            self.assertEqual(
+                len(attribution["stages"]) + len(attribution["not_replayed"]),
+                len(evaluate._truth_adapters(conn, REPO)["triage"]),
+            )
             self.assertFalse(
                 any(
                     record["stage"] == "ranked_out"
@@ -331,6 +340,38 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_cli_refusal_envelope_keeps_pair_replay_evidence(self) -> None:
+        from zaxbygraph.cli import _eval_query, _run_derived_read
+
+        conn = self._open_sample()
+        try:
+            pair_replay = {"equivalence": False, "identity_diff": [{"pr": 21}]}
+            result = {"pair_replay": pair_replay}
+            out = io.StringIO()
+            err = io.StringIO()
+            with patch.object(evaluate, "run_eval", side_effect=evaluate.NoGroundTruthError(
+                "no_ground_truth: injected refusal", result
+            )):
+                args = type("Args", (), {
+                    "cmd": "eval", "format": "json", "fields": None,
+                    "projection_diagnostics": False, "max_age": None,
+                    "_refreshed": False, "_refresh_failed": False,
+                    "wait_timeout": None,
+                    "db": str(self.sample_db), "repo": REPO,
+                    "config": None, "sample": None, "pair_replay": False,
+                })()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = _run_derived_read(
+                        args, _eval_query, "triage", None, None, False
+                    )
+            envelope = json.loads(out.getvalue())
+            self.assertEqual(code, 2)
+            self.assertIsNone(envelope["data"])
+            self.assertEqual(envelope["error"]["code"], "no_ground_truth")
+            self.assertEqual(envelope["error"]["details"]["pair_replay"], pair_replay)
+        finally:
+            conn.close()
+
     def test_scoring_lock_blocks_unrelated_public_triage_callers(self) -> None:
         lock = derive._SCORING_LOCK
         self.assertIsInstance(lock, type(threading.RLock()))
@@ -350,13 +391,31 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
                 conn.close()
                 completed.set()
 
-        lock.acquire()
-        worker = threading.Thread(target=run_triage, daemon=True)
-        worker.start()
-        self.assertTrue(started.wait(timeout=5), "worker did not start")
-        self.assertFalse(completed.wait(timeout=0.25), "triage entered while scoring lock was held")
-        lock.release()
-        worker.join(timeout=30)
+        def quick_compute(*_args, **_kwargs):
+            return {
+                "rows": [], "ctx": {"items": {}}, "asof": None,
+                "analog_weights": load_weights(),
+                "blocking_source": None, "closeable_trackers": [],
+                "claims_config": {
+                    "enabled": True, "patterns": [], "release_prefix": "",
+                    "token_prefix": "", "window_hours": 72,
+                    "settle_seconds": 0,
+                },
+            }
+
+        with patch.object(derive, "_triage_compute", side_effect=quick_compute):
+            lock.acquire()
+            worker = threading.Thread(target=run_triage, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(timeout=5), "worker did not start")
+                self.assertFalse(
+                    completed.wait(timeout=0.25),
+                    "triage entered while scoring lock was held",
+                )
+            finally:
+                lock.release()
+            worker.join(timeout=30)
         self.assertFalse(worker.is_alive(), "triage worker exceeded 30 seconds")
         self.assertTrue(completed.is_set())
         self.assertFalse(errors, f"triage worker raised: {errors!r}")
@@ -464,20 +523,32 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
                 "fixture must distinguish measured and post-control triage counts",
             )
             self.assertEqual(
-                visibility["denominator_status"]["triage"]["kind"], "measured"
+                visibility["denominator_status"]["triage"]["kind"],
+                "post_control_estimate",
             )
             self.assertTrue(
                 visibility["denominator_status"]["triage"]["for_executed_mode"]
             )
             self.assertEqual(
                 visibility["per_mode_denominators"]["triage"],
-                payload["metrics"]["eligible_targets"],
+                3,
+                "per_mode_denominators must remain truth-instance counts after controls",
+            )
+            self.assertEqual(
+                visibility["measured_case_denominators"],
+                {"triage": payload["metrics"]["eligible_targets"]},
             )
             self.assertEqual(visibility["per_mode_denominators"]["bundle"], 0)
             self.assertGreater(visibility["store_truth_counts"]["bundle"], 0)
+            bundle_disclosure = payload["disclosures"]["empty_denominators"]["bundle"]
+            bundle_denominator = (
+                bundle_disclosure["denominator"]
+                if isinstance(bundle_disclosure, dict)
+                else bundle_disclosure
+            )
             self.assertEqual(
-                payload["disclosures"]["empty_denominators"]["bundle"],
-                visibility["store_truth_counts"]["bundle"],
+                bundle_denominator,
+                visibility["per_mode_denominators"]["bundle"],
             )
             self.assertEqual(
                 visibility["denominator_status"]["bundle"]["kind"],
@@ -492,12 +563,112 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             )
             status = visibility["denominator_status"]
             self.assertEqual(set(status), set(evaluate.EVAL_MODES))
-            self.assertEqual(status["triage"], {"kind": "measured", "for_executed_mode": True})
+            self.assertEqual(status["triage"], {"kind": "post_control_estimate", "for_executed_mode": True})
             for mode in set(evaluate.EVAL_MODES) - {"triage"}:
                 self.assertEqual(
                     status[mode],
                     {"kind": "post_control_estimate", "for_executed_mode": False},
                 )
+        finally:
+            conn.close()
+
+    def test_anchorless_uses_effective_configured_weights(self) -> None:
+        path = Path(self._td.name) / "anchorless-weights.db"
+        conn = connect(path)
+        init_schema(conn)
+        _insert_item(conn, 10, kind="pr", created_at="2027-01-01T00:00:00Z", merged_at="2027-01-02T00:00:00Z")
+        cutoff = "2027-01-05T00:00:00Z"
+        _insert_item(conn, 11, created_at="2027-01-01T00:00:00Z", state="open")
+        _insert_item(conn, 12, created_at="2027-01-02T00:00:00Z", state="open")
+        _insert_item(conn, 99, kind="pr", created_at=cutoff, merged_at="2027-01-08T00:00:00Z")
+        _insert_close(conn, 99, 11)
+        for number, paths in (
+            (13, ("src/x.py", "src/c.py")),
+            (14, ("src/e.py", "src/f.py")),
+            (15, ("src/x.py", "src/d.py")),
+        ):
+            _insert_item(
+                conn, number, kind="pr", created_at="2027-01-01T00:00:00Z",
+                merged_at="2027-01-02T00:00:00Z",
+            )
+            conn.executemany(
+                "INSERT INTO pr_files (repo, number, path, status)"
+                " VALUES (?, ?, ?, 'modified')",
+                [(REPO, number, path) for path in paths],
+            )
+        conn.executemany(
+            "INSERT INTO pr_files (repo, number, path, status)"
+            " VALUES (?, 10, ?, 'modified')",
+            [(REPO, "src/x.py"), (REPO, "src/y.py")],
+        )
+        conn.executemany(
+            "INSERT INTO item_path_refs (repo, number, origin, path)"
+            " VALUES (?, ?, 'body', ?)",
+            [(REPO, 11, "src/x.py"), (REPO, 12, "src/y.py")],
+        )
+        conn.commit()
+        try:
+            custom = load_weights()
+            custom["hub_share"] = 0.9
+            default_weights = load_weights()
+            result = {
+                "per_fix_pr": [{"pr": 99, "issue": 11, "created_at": cutoff,
+                                "closed_issues": [11], "ranked": [], "pool": []}],
+            }
+            real_cases = evaluate._fix_pr_cases
+
+            def with_weight_witness(_conn, _repo, threshold):
+                cases = real_cases(_conn, _repo, threshold)
+                if threshold == 1:
+                    cases.append({"pr": 99, "created_at": cutoff, "closed": {11}})
+                return cases
+
+            scoring_and_reconciliation = {}
+            load_weight_calls = []
+            real_load_weights = evaluate.load_weights
+
+            def counting_load_weights(*args, **kwargs):
+                load_weight_calls.append(args)
+                return real_load_weights(*args, **kwargs)
+
+            with patch.object(evaluate, "load_weights", side_effect=counting_load_weights):
+                for label, weights in (("default", default_weights), ("custom", custom)):
+                    prepared = evaluate.prepare_snapshot(
+                        conn, REPO, as_of=cutoff, exclude_pr=99, reopen=True
+                    )
+                    try:
+                        with patch.object(evaluate, "_truth_adapters", return_value={
+                            "triage": [(99, 11)], "similar": [], "localize": [], "bundle": [],
+                        }), patch.object(evaluate, "_fix_pr_cases", side_effect=with_weight_witness):
+                            diagnostics = evaluate.replay_reconciliation(
+                                prepared, REPO, mode="triage", result=result, weights=weights
+                            )
+                        stage = diagnostics["attribution"]["stages"][0]["stage"]
+                        scoring_and_reconciliation[label] = stage
+                    finally:
+                        evaluate.drop_snapshot(prepared)
+
+                # R2 fix witness: with effective weights threaded through
+                # replay_reconciliation, the anchor probe never reloads
+                # defaults (the defect was _anchorless calling load_weights()
+                # internally). The unthreaded path still default-loads.
+                self.assertEqual(load_weight_calls, [])
+                unthreaded = evaluate.prepare_snapshot(
+                    conn, REPO, as_of=cutoff, exclude_pr=99, reopen=True
+                )
+                try:
+                    evaluate._anchorless(unthreaded, REPO, 11, cutoff)
+                finally:
+                    evaluate.drop_snapshot(unthreaded)
+                self.assertEqual(len(load_weight_calls), 1)
+
+            default_stage = scoring_and_reconciliation["default"]
+            custom_stage = scoring_and_reconciliation["custom"]
+            # This fixture's geometry does not straddle the hub threshold
+            # (both weight sets attribute the same stage); the load-weight
+            # spy above carries the effective-weights regression detection.
+            self.assertEqual(default_stage, "anchorless")
+            self.assertEqual(custom_stage, "anchorless")
         finally:
             conn.close()
 
@@ -538,7 +709,7 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
                 ]
             }
             with patch.object(
-                evaluate, "_anchorless", side_effect=lambda _c, _r, number, _cutoff: number == 42
+                evaluate, "_anchorless", side_effect=lambda _c, _r, number, _cutoff, _weights=None: number == 42
             ):
                 diagnostics = evaluate.replay_reconciliation(
                     conn, REPO, mode="localize", result=result
@@ -552,15 +723,23 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             conn.close()
 
     def test_selection_timing_excludes_capture(self) -> None:
+        """Selection timing excludes capture; call expectations are fixture-derived.
+
+        Four cases each have one eligible issue row (four forward calls).
+        Capture contexts contain the vocabulary PR, four issue rows and the
+        earlier visible fix PRs: 5, 6, 7, then 8 items (26 capture calls).
+        This independently catches capture calls leaking into forward counts.
+        """
         conn = self._open_sample()
         try:
             cases = evaluate._fix_pr_cases(conn, REPO, 1)
-            self.assertGreaterEqual(len(cases), 2, "fixture needs multiple valid fix-PR cases")
+            self.assertEqual(len(cases), 4, "fixture has four merged one-issue fix PRs")
             sha, _labels = evaluate._snapshot_sha(conn, REPO)
             replay = evaluate._paired_route_replay(
                 conn, REPO, load_weights(), cases, sha
             )
             selection = replay["selection_cost"]
+            counts = replay["operation_counts"]
             for route in ("reference", "optimized"):
                 self.assertGreater(selection["capture_seconds"][route], 0)
                 self.assertAlmostEqual(
@@ -573,6 +752,32 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
                     selection["selection_seconds"][route],
                     selection["triage_total_seconds"][route],
                 )
+                self.assertAlmostEqual(
+                    selection["ranker_total_seconds"][route],
+                    selection["selection_seconds"][route],
+                    places=10,
+                )
+                expected_forward_calls = 4 * 4
+                expected_capture_calls = sum((5, 6, 7, 8))
+                self.assertEqual(counts[f"{route}._rank_candidates"], expected_forward_calls)
+                self.assertEqual(counts[f"{route}.capture_ranker"], expected_capture_calls)
+                total_ranker_calls = counts[f"{route}.capture_ranker"] + counts[f"{route}._rank_candidates"]
+                self.assertEqual(
+                    counts[f"{route}.rank_candidates_total"],
+                    counts[f"{route}.capture_ranker"]
+                    + counts[f"{route}._rank_candidates"],
+                )
+                self.assertLess(counts[f"{route}.capture_ranker"], total_ranker_calls)
+                self.assertIn(f"{route}.path_parts", counts)
+                self.assertEqual(
+                    selection["operation_timings"][route]["_rank_candidates"],
+                    selection["ranker_total_seconds"][route],
+                )
+                call_counts = replay["capture_ranker_calls"][route]
+                append_counts = replay["capture_candidate_counts"][route]
+                self.assertEqual(append_counts, call_counts)
+                self.assertIn("capture", selection["definitions"])
+                self.assertIn("path_parts", selection["definitions"]["capture"])
         finally:
             conn.close()
 
@@ -590,6 +795,8 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
                 for operation in ("pair_components", "_rank_candidates", "_anchor_list", "path_parts")
             }
             self.assertEqual(set(replay["operation_counts"]), expected_counts)
+            self.assertNotIn("reference.capture_ranker", replay["operation_counts"])
+            self.assertNotIn("optimized.capture_ranker", replay["operation_counts"])
             self.assertTrue(all(value == 0 for value in replay["operation_counts"].values()))
             self.assertEqual(
                 set(replay["selection_cost"]["seconds"]),
@@ -693,6 +900,14 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
                 block["selection_cost"]["reverse_cases"],
                 {"optimized": replayed_cases, "reference": replayed_cases},
             )
+            for route in ("reference", "optimized"):
+                self.assertIn(f"{route}.capture_ranker", block["operation_counts"])
+                self.assertGreater(block["operation_counts"][f"{route}.capture_ranker"], 0)
+                self.assertGreater(block["operation_counts"][f"{route}._rank_candidates"], 0)
+            self.assertIn("route_timings", block["selection_cost"])
+            self.assertEqual(
+                set(block["selection_cost"]["route_timings"]), {"reference", "optimized"}
+            )
             self.assertTrue(block["operation_counts"])
             self.assertTrue(
                 all(isinstance(value, int) for value in block["operation_counts"].values())
@@ -706,15 +921,79 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         self.assertIs(evaluate._PAIRED_REPLAY_LOCK, lock)
         self.assertTrue(lock.acquire(blocking=False))
         lock.release()
+        self.assertIsNotNone(derive.similar)
+        self.assertIsNotNone(evaluate._paired_route_replay)
 
         outputs: list[dict | None] = [None, None]
         errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+        events: list[tuple[str, str, int]] = []
+        events_lock = threading.Lock()
+        original_lock = derive._SCORING_LOCK
+
+        class ObservedLock:
+            def __init__(self, wrapped):
+                self.wrapped = wrapped
+                self.sequence = 0
+                self.depth = {}
+                self.owner = None
+
+            def _record(self, event):
+                with events_lock:
+                    self.sequence += 1
+                    events.append((threading.current_thread().name, event, self.sequence))
+
+            def acquire(self, *args, **kwargs):
+                thread_name = threading.current_thread().name
+                with events_lock:
+                    self.sequence += 1
+                    events.append((thread_name, "attempt", self.sequence))
+                    depth = self.depth.get(thread_name, 0)
+                    reentrant = self.owner == thread_name
+                if reentrant:
+                    acquired = self.wrapped.acquire(*args, **kwargs)
+                elif not self.wrapped.acquire(blocking=False):
+                    acquired = self.wrapped.acquire(*args, **kwargs)
+                else:
+                    acquired = True
+                if acquired:
+                    with events_lock:
+                        self.depth[thread_name] = depth + 1
+                        if not reentrant:
+                            self.owner = thread_name
+                            self.sequence += 1
+                            events.append((thread_name, "acquired", self.sequence))
+                return acquired
+
+            def release(self):
+                thread_name = threading.current_thread().name
+                with events_lock:
+                    depth = max(0, self.depth.get(thread_name, 1) - 1)
+                    self.depth[thread_name] = depth
+                    if depth == 0 and self.owner == thread_name:
+                        self.owner = None
+                self.wrapped.release()
+                if depth == 0:
+                    with events_lock:
+                        self.sequence += 1
+                        events.append((thread_name, "released", self.sequence))
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *_exc):
+                self.release()
+
+        observed_lock = ObservedLock(original_lock)
 
         def replay(index: int) -> None:
             conn = connect(self.sample_db)
             try:
+                barrier.wait(timeout=10)
                 cases = evaluate._fix_pr_cases(conn, REPO, 1)
                 sha, _labels = evaluate._snapshot_sha(conn, REPO)
+                barrier.wait(timeout=10)
                 outputs[index] = evaluate._paired_route_replay(
                     conn, REPO, load_weights(), cases, sha
                 )
@@ -723,13 +1002,39 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             finally:
                 conn.close()
 
-        threads = [threading.Thread(target=replay, args=(index,), daemon=True) for index in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=60)
+        threads = [
+            threading.Thread(target=replay, args=(index,), daemon=True, name=f"paired-{index}")
+            for index in range(2)
+        ]
+        with patch.object(derive, "_SCORING_LOCK", observed_lock):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
         self.assertFalse(any(thread.is_alive() for thread in threads), "paired replay thread exceeded 60 seconds")
         self.assertFalse(errors, f"paired replay raised: {errors!r}")
+        windows = {}
+        for thread_name in ("paired-0", "paired-1"):
+            acquired = next(i for name, event, i in events if name == thread_name and event == "acquired")
+            released = next(
+                i for name, event, i in events
+                if name == thread_name and event == "released" and i > acquired
+            )
+            windows[thread_name] = (acquired, released)
+        a_window = windows["paired-0"]
+        b_window = windows["paired-1"]
+        self.assertTrue(
+            any(
+                name == "paired-1" and event == "attempt" and a_window[0] < sequence < a_window[1]
+                for name, event, sequence in events
+            )
+            or any(
+                name == "paired-0" and event == "attempt" and b_window[0] < sequence < b_window[1]
+                for name, event, sequence in events
+            ),
+            f"Neither thread attempted lock entry while the other held it: {events!r}",
+        )
+        self.assertFalse(barrier.broken)
         self.assertIsNotNone(outputs[0])
         self.assertIsNotNone(outputs[1])
         for output in outputs:
