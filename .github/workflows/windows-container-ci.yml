@@ -1,0 +1,69 @@
+name: windows-container-ci
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  test:
+    name: Container test (Python ${{ matrix.python }})
+    runs-on: windows-2022
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.11'
+            image: 'python:3.11-windowsservercore-ltsc2022@sha256:41bf6a86f0d715874bf32fa4aa1bebac02f49c999d29f6d74741a90c041ebb4f'
+          - python: '3.12'
+            image: 'python:3.12-windowsservercore-ltsc2022@sha256:035418c04b5e8fcb13c6b23f6c801a52c510c43e8bf27e2379d26ad8c40c87a7'
+          - python: '3.13'
+            image: 'python:3.13-windowsservercore-ltsc2022@sha256:b3a7df8880937f234838b3042ccd920a350a2f53fe57c9e081d6c092122e88d5'
+          - python: '3.14'
+            image: 'python:3.14-windowsservercore-ltsc2022@sha256:eb44a08908bfe9d675eb762a21c87a96724e45dccd1aa238829b663aea471411'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Prove a cold local Windows container store
+        shell: powershell
+        run: scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage '${{ matrix.image }}'
+      - name: Build the test image
+        shell: powershell
+        run: |
+          docker build --isolation process --no-cache --build-arg PYTHON_IMAGE='${{ matrix.image }}' -t zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} -f scripts/ci/windows-container/Dockerfile .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Runtime identity and CLI help
+        shell: powershell
+        run: |
+          docker run --rm --isolation process zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} python scripts/ci/windows-container/check_runtime.py '${{ matrix.python }}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          docker run --rm --isolation process zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} zaxbygraph --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Complete unittest discovery
+        shell: powershell
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'zxg-suite.log'
+          $proc = Start-Process -FilePath 'docker' -ArgumentList @('run','--rm','--isolation','process','-e','PYTHONPATH=C:\src\src',"zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }}",'python','-m','unittest','discover','-s','tests','-v') -Wait -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+          if ($proc.ExitCode -ne 0) { Get-Content $log, "$log.err"; exit $proc.ExitCode }
+          Get-Content $log, "$log.err"
+          $m = Select-String -LiteralPath $log -Pattern '^Ran (\d+) tests'
+          if (-not $m) { $m = Select-String -LiteralPath "$log.err" -Pattern '^Ran (\d+) tests' }
+          if (-not $m) { throw 'unittest summary not found (empty discovery?)' }
+          $n = [int]$m.Matches[0].Groups[1].Value
+          Write-Host "unittest_count=$n floor=1900"
+          if ($n -lt 1900) { throw "test count floor violated: $n < 1900" }
+      - name: Documented pytest form
+        shell: powershell
+        run: |
+          docker run --rm --isolation process zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} python -m pytest tests/test_store.py -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Seam regression checks
+        shell: powershell
+        run: |
+          docker run --rm --isolation process zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} python -m pytest tests/test_seam_honesty.py tests/test_seams_extended.py tests/test_mcp_server.py tests/test_cursor_grammar.py tests/test_triage_bounds.py tests/test_hint_fallback.py tests/test_token_canonicalization.py tests/test_device_names_extended.py tests/test_db_uri_open.py::test_authorizer_denies_fts3_tokenizer tests/test_export_alias_guard.py::test_dos_device_names_refused -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
