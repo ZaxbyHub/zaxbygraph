@@ -626,9 +626,10 @@ def _resolve_children(
         rest_pull_read = True
 
     rest_files_bound = None
+    fetched_rest_inventory = False
 
     def fetch_files() -> list[dict]:
-        nonlocal rest_files_bound
+        nonlocal rest_files_bound, fetched_rest_inventory
         # A mandatory REST fetch still supplies file and patch data if the
         # independent GraphQL revision cannot be proven. Its file facts cannot
         # establish lineage or removals for the selected GraphQL revision.
@@ -652,6 +653,7 @@ def _resolve_children(
             if graph_pull and status in (404, 410):
                 raise SyncError(f"PR #{number} file continuation failed: {exc}") from exc
             raise
+        fetched_rest_inventory = True
         needs_binding = graph_pull or (rest_pull_read and any(
             isinstance(rec, dict) and observed_rename_origin(rec) is not None
             for rec in files
@@ -877,7 +879,7 @@ def _resolve_children(
         complete["files"] = False
         complete["files_inventory"] = False
     if (
-        (ordinary_rest_inventory or rest_files_bound is not None)
+        (ordinary_rest_inventory or fetched_rest_inventory or rest_files_bound is not None)
         and not complete["files_inventory"]
     ):
         # A short or otherwise unproven REST inventory cannot establish removal.
