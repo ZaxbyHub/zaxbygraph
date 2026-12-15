@@ -52,6 +52,45 @@ class TemporalFeedbackTest(unittest.TestCase):
             (REPO, str(LATE_PR), str(TARGET_ISSUE)),
         ).fetchone())
 
+    def test_retained_keyword_is_not_reported_as_held_out(self):
+        self.conn.execute(
+            "UPDATE items SET created_at = ?, updated_at = ?, merged_at = NULL,"
+            " state = 'open', body = ? WHERE repo = ? AND number = ?",
+            ("2027-01-05T00:00:00Z", "2027-01-05T00:00:00Z",
+             f"Fixes #{TARGET_ISSUE}", REPO, LATE_PR),
+        )
+        self.conn.execute(
+            "UPDATE edges SET rel = 'closes_keyword', source = 'keyword',"
+            " evidence = 'body@0' WHERE repo = ? AND src_id = ? AND rel = 'closes'",
+            (REPO, str(LATE_PR)),
+        )
+        self.conn.commit()
+        prepared = evaluate.prepare_snapshot(
+            self.conn, REPO, "2027-01-06T00:00:00Z", exclude_pr=FIX_PR, reopen=True,
+        )
+        try:
+            self.assertIsNotNone(prepared.execute(
+                "SELECT 1 FROM edges WHERE repo = ? AND src_id = ? AND dst_id = ?"
+                " AND rel = 'closes_keyword' AND source = 'keyword'",
+                (REPO, str(LATE_PR), str(TARGET_ISSUE)),
+            ).fetchone())
+        finally:
+            evaluate.drop_snapshot(prepared)
+            self.conn.commit()
+        try:
+            result = evaluate.run_eval(self.conn, REPO, "triage")
+        except evaluate.NoGroundTruthError as exc:
+            result = exc.payload
+        case = next(entry for entry in result["per_fix_pr"] if entry["pr"] == FIX_PR)
+        self.assertIn(
+            (str(LATE_PR), str(TARGET_ISSUE), "closes_keyword", "keyword"),
+            case["retained_closing_links"],
+        )
+        held = result["visibility"]["held_out_identities"]
+        self.assertNotIn(f"{LATE_PR}:{TARGET_ISSUE}:closes_keyword", {
+            str(row["id"]) for row in held if row["pr"] == FIX_PR and row["kind"] == "closing_link"
+        })
+
     def test_malformed_discussion_timestamps_never_enter_snapshot(self):
         self.conn.execute("UPDATE comments SET created_at = '!' WHERE repo = ? AND github_id = ?",
                           (REPO, MID_COMMENT_ID))

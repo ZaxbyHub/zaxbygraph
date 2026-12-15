@@ -746,13 +746,17 @@ def _text_chain_reaches_before(
 # ==== ground-truth enumeration (issue #68 AC2) =================================
 
 
+def _has_edge_provenance(conn: sqlite3.Connection) -> bool:
+    return any(column[1] == "source" for column in conn.execute("PRAGMA table_info(edges)"))
+
+
 def _fix_pr_cases(
     conn: sqlite3.Connection, repo: str, threshold: int
 ) -> list[dict]:
     """Merged fix PRs and their closed-issue sets under closes UNION
     admissible closes_keyword, with per-case provenance ('closes' when the
     GitHub-reported stream alone meets ``threshold``)."""
-    if not any(column[1] == "source" for column in conn.execute("PRAGMA table_info(edges)")):
+    if not _has_edge_provenance(conn):
         # Before v5, closes also represented keyword links. The old rows
         # cannot identify GitHub-reported fix cases without migration.
         return []
@@ -1024,6 +1028,13 @@ def _truth_control_counts(
             if partner_at is None or partner_at > cutoff:
                 partners_excluded.append(f"{target}:{partner}")
     return {
+        **({} if _has_edge_provenance(conn) else {
+            "fix_pr_provenance": {
+                "available": False,
+                "reason": "store_missing_edge_source",
+                "minimum_schema": 5,
+            },
+        }),
         "similar": {
             "targets_without_parseable_created_at": len(targets_without_created_at),
             "partners_after_target_cutoff_or_unparseable": len(partners_excluded),
@@ -1099,6 +1110,23 @@ def _closure_arrival(
     return None, "provenance_timestamp_unavailable"
 
 
+def _retained_closing_links(
+    prepared: sqlite3.Connection, repo: str, targets: set[int],
+) -> list[tuple[str, str, str, str]]:
+    """Read only relevant closure identities from the actual scored snapshot."""
+    target_ids = {str(number) for number in targets}
+    return sorted(
+        (row["src_id"], row["dst_id"], row["rel"], row["source"])
+        for row in prepared.execute(
+            "SELECT src_id, dst_id, rel, source FROM edges WHERE repo = ?"
+            " AND src_type = 'item' AND dst_type = 'item'"
+            " AND rel IN ('closes', 'closes_keyword')",
+            (repo,),
+        )
+        if row["dst_id"] in target_ids
+    )
+
+
 def _mode_visibility_cases(
     conn: sqlite3.Connection,
     repo: str,
@@ -1121,6 +1149,7 @@ def _mode_visibility_cases(
                 "targets": targets,
                 "exclude_pr": int(pr),
                 "visible_files_by_target": entry.get("visible_paths"),
+                "retained_closing_links": entry.get("retained_closing_links"),
                 "source": "executed_case",
             })
     elif mode == "similar":
@@ -1251,6 +1280,8 @@ def _visibility_diagnostics(
         }
 
         targets = sorted({int(n) for n in case.get("targets", ())})
+        captured_links = case.get("retained_closing_links")
+        retained_links = {tuple(link) for link in captured_links} if captured_links is not None else None
         closing_prs = {int(n) for n in case.get("closing_prs", ())}
         if case.get("exclude_pr") is not None:
             closing_prs.add(int(case["exclude_pr"]))
@@ -1335,7 +1366,9 @@ def _visibility_diagnostics(
                     arrival, time_basis = _closure_arrival(conn, repo, source_pr, source, evidence)
                     parsed = _parse_instant(arrival)
                     withheld = parsed is None or parsed > item_at
-                    if mode in ("triage", "bundle") and source == "closing_ref":
+                    if retained_links is not None:
+                        withheld = (row["src_id"], row["dst_id"], row["rel"], source) not in retained_links
+                    elif mode in ("triage", "bundle") and source == "closing_ref":
                         # The prepared snapshot retains declarations once their PR is visible.
                         # Keep the closure event timestamp as provenance if the link is withheld.
                         declaration_at = _parse_instant(_item_created(conn, repo, source_pr))
@@ -2559,6 +2592,7 @@ def _eval_bundle(
                         f" a relaxed row needs all open prerequisites earlier"
                         f" in its bundle to be emitted"
                     )
+            entry["retained_closing_links"] = _retained_closing_links(prepared, repo, case["closed"])
         finally:
             drop_snapshot(prepared)
         entry["visible_paths"] = visible_paths
@@ -2751,6 +2785,7 @@ def _eval_triage(
                 _visible_paths=visible_paths,
                 _analog_admissions=analog_admissions,
             )
+            retained_closing_links = _retained_closing_links(prepared, repo, case["closed"])
         finally:
             drop_snapshot(prepared)
         pool = [r["number"] for r in out["rows"] if r.get("ranked")]
@@ -2784,6 +2819,7 @@ def _eval_triage(
             "closed_issues": sorted(case["closed"]),
             "excluded_endpoints": info["excluded_endpoints"],
             "visible_paths": visible_paths,
+            "retained_closing_links": retained_closing_links,
             "analog_admissions": analog_admissions,
             "disclosures": disclosures,
             "ranked": pool,

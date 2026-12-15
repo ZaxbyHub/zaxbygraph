@@ -59,5 +59,11 @@ class EvalFeedbackCliTests(unittest.TestCase):
             finally:
                 conn.close()
             status, result = self._run("similar", "--db", str(db_path), "--repo", "acme/repo")
+            triage_status, triage = self._run("triage", "--db", str(db_path), "--repo", "acme/repo")
         self.assertEqual(status, 2)
         self.assertEqual(result["error"]["code"], "no_ground_truth")
+        self.assertEqual(triage_status, 2)
+        self.assertEqual(triage["error"]["code"], "no_ground_truth")
+        provenance = triage["error"]["details"]["attribution"]["truth_controls"]["fix_pr_provenance"]
+        self.assertFalse(provenance["available"])
+        self.assertEqual(provenance["reason"], "store_missing_edge_source")
