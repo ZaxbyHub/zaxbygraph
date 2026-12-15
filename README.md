@@ -1063,8 +1063,8 @@ productized so nobody has to guess the join (issue #7).
 zaxbygraph file-history PATH [--limit N]
 ```
 
-The PRs whose `pr_files` include `path` (exact match — a directory or a
-typo'd path is a normal empty answer), newest first (`data.entries`, with
+The PRs that touched the exact path or its verified rename history, newest
+first (`data.entries`, with
 `title`, `state`, `updated_at`, `html_url`), each entry carrying
 `closed_issues`: the deduplicated numbers of the issues that PR closed
 (`closes` edges, any `source` provenance), and `keyword_closes`: the
@@ -1075,6 +1075,32 @@ On a pre-v5 database the entries omit `source` and the payload carries
 `index_stale: true`. The
 riskiest-file question from `churn`, per path, with the "what did it fix"
 answers attached.
+
+The path lookup is exact-case. An unknown spelling returns `unknown_path`.
+With schema 15 evidence, `file-history`, `churn`, and `coupling` can follow
+GitHub-reported renames in merged PR order within one repository and base
+branch. They stop at known path reuse or ambiguous ordering. `rename_lineage`
+shows available rename PR witnesses and reports unknown origins,
+ambiguous transitions, retained earlier origins, or query limits where applicable.
+`churn` can show multiple rows for one spelling when distinct generations or
+base branches have separate evidence. Unmerged file touches stay literal.
+When GraphQL omits a former path, sync checks the PR's base and head revisions
+before and after the REST file lookup. Changed or missing revision information
+leaves optional origins unresolved. When a truncated GraphQL response lacks
+revision fields, sync uses a complete REST inventory with matching before-and-after
+REST pull revisions. An unverified required continuation stops for retry.
+With matching GraphQL and REST revisions, a partial inventory retains unseen
+file rows and is reported as incomplete. A later complete refresh can remove
+files that it no longer reports.
+Mandatory REST file responses with unverifiable revisions remain available as
+retained observations, including requested patches. The item and corpus
+outputs and literal file-history rows mark retained file observations.
+REST-only sync also checks that the pull revision still matches before
+accepting a new former path. Rename boundaries, churn, coupling and graph
+touches use current file observations.
+GitHub serves the REST file pages without pinning them to one immutable revision.
+Existing rows keep unknown former
+names until those PRs are synced again. Use `sync --numbers N` for known PRs.
 
 ### `what-closed` — what closed issue N
 

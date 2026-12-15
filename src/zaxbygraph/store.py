@@ -1002,6 +1002,61 @@ def insert_reviews(conn: sqlite3.Connection, repo: str, number: int, reviews: It
         )
 
 
+def observed_rename_origin(rec: dict) -> str | None:
+    origin = rec.get("previous_filename")
+    if (
+        rec.get("status") == "renamed"
+        and isinstance(origin, str)
+        and origin.strip()
+        and "\x00" not in origin
+        and origin != rec.get("filename")
+    ):
+        return origin
+    return None
+
+
+def reconcile_file_duplicates(files: list[dict]) -> list[dict]:
+    """Keep a uniquely supported origin across repeated records for one path."""
+    by_path = {}
+    for rec in files:
+        path = rec.get("filename")
+        if isinstance(path, str):
+            by_path.setdefault(path, []).append(rec)
+
+    resolved = {}
+    for path, records in by_path.items():
+        if len(records) == 1:
+            continue
+        last = dict(records[-1])
+        if last.get("status") == "renamed":
+            origins = {
+                origin for rec in records
+                if (origin := observed_rename_origin(rec)) is not None
+            }
+            if len(origins) == 1 and all(rec.get("status") == "renamed" for rec in records):
+                (origin,) = origins
+                last["previous_filename"] = origin
+                last["_rename_origin_retained"] = all(
+                    rec.get("_rename_origin_retained") is True
+                    for rec in records if observed_rename_origin(rec) == origin
+                )
+            else:
+                last.pop("previous_filename", None)
+                last.pop("_rename_origin_retained", None)
+        resolved[path] = last
+    if not resolved:
+        return files
+
+    result = []
+    for rec in files:
+        path = rec.get("filename")
+        if not isinstance(path, str) or len(by_path[path]) == 1:
+            result.append(rec)
+        elif path in resolved:
+            result.append(resolved.pop(path))
+    return result
+
+
 def insert_pr_files(
     conn: sqlite3.Connection,
     repo: str,
@@ -1013,14 +1068,18 @@ def insert_pr_files(
         path = rec.get("filename")
         if not path:
             continue
+        previous_path = observed_rename_origin(rec)
         conn.execute(
             """
-            INSERT INTO pr_files(repo, number, path, status, additions, deletions, changes, sha, patch)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO pr_files(repo, number, path, status, additions, deletions, changes, sha, patch, previous_path, previous_path_retained, file_observation_retained)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(repo, number, path) DO UPDATE SET
                 status=excluded.status, additions=excluded.additions,
                 deletions=excluded.deletions, changes=excluded.changes,
-                sha=excluded.sha, patch=excluded.patch
+                sha=excluded.sha, patch=excluded.patch,
+                previous_path=excluded.previous_path,
+                previous_path_retained=excluded.previous_path_retained,
+                file_observation_retained=excluded.file_observation_retained
             """,
             (
                 repo,
@@ -1032,6 +1091,9 @@ def insert_pr_files(
                 rec.get("changes"),
                 rec.get("sha"),
                 rec.get("patch") if include_patches else None,
+                previous_path,
+                int(previous_path is not None and rec.get("_rename_origin_retained") is True),
+                int(rec.get("_file_observation_retained") is True),
             ),
         )
 
@@ -1739,6 +1801,65 @@ def ingest_item(
         conn, repo, number
     )
     rev_snap = snapshot_revision_state(conn, repo, number, int(merged["id"]))
+    inventory_complete = (
+        children_complete.get("files_inventory", children_complete.get("files", True)) is True
+        if isinstance(children_complete, dict)
+        else True
+    )
+    union_only = (
+        not inventory_complete and isinstance(children_complete, dict)
+        and children_complete.get("files_union_only") is True
+    )
+    # Reconcile before replacement so storage, file edges and replay see
+    # the same rows. Incomplete revision-checked inventory cannot retract
+    # unseen file records, including ones with no rename evidence.
+    prior_files = {
+        row["path"]: dict(row)
+        for row in conn.execute(
+            "SELECT path, status, additions, deletions, changes, sha, patch, previous_path "
+            "FROM pr_files WHERE repo = ? AND number = ? "
+            "AND (? OR (status = 'renamed' AND previous_path IS NOT NULL))",
+            (repo, number, union_only),
+        )
+    }
+    reconciled_files = []
+    observed_paths = set()
+    for file_rec in reconcile_file_duplicates(files):
+        rec = dict(file_rec)
+        path = rec.get("filename")
+        if isinstance(path, str):
+            observed_paths.add(path)
+        prior_file = prior_files.get(path) if isinstance(path, str) else None
+        if prior_file and (prior_file["status"] != "renamed" or prior_file["previous_path"] is None):
+            prior_file = None
+        if prior_file is not None and rec.get("_change_type_unknown"):
+            rec["status"] = prior_file["status"]
+            rec["previous_filename"] = prior_file["previous_path"]
+            rec["_rename_origin_retained"] = True
+        if (
+            prior_file is not None
+            and rec.get("status") == "renamed"
+            and observed_rename_origin(rec) is None
+        ):
+            rec["previous_filename"] = prior_file["previous_path"]
+            rec["_rename_origin_retained"] = True
+        reconciled_files.append(rec)
+    if not inventory_complete:
+        for path, row in prior_files.items():
+            if path not in observed_paths:
+                reconciled_files.append({
+                    "filename": path,
+                    "status": row["status"],
+                    "additions": row["additions"],
+                    "deletions": row["deletions"],
+                    "changes": row["changes"],
+                    "sha": row["sha"],
+                    "patch": row["patch"] if include_patches else None,
+                    "previous_filename": row["previous_path"],
+                    "_rename_origin_retained": row["previous_path"] is not None,
+                    "_file_observation_retained": True,
+                })
+    files[:] = reconciled_files
     replace_item_children(conn, repo, number)
     upsert_item_row(conn, repo, merged, kind, list_raw=list_raw, pull_raw=pull_raw)
     # Pre-images of the text this ingest displaced (issue #25): same

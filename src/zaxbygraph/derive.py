@@ -37,7 +37,9 @@ import math
 import re
 import sqlite3
 import tomllib
+from collections import Counter
 from collections.abc import Iterable
+from itertools import groupby
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
@@ -45,6 +47,7 @@ from zaxbygraph import claims as _claims
 from zaxbygraph.extract import _MAX_REF_DIGITS
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
 from zaxbygraph.query import _clamp_limit
+from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, snapshot_read
 
 #: Default per-signal weights. Overrides live in ``[derive]`` tables of
 #: ``<store>/config.toml``, ``.zaxbygraph.toml`` (cwd), or an explicit
@@ -1121,7 +1124,8 @@ def _merged_pr_paths(
         "SELECT pf.path FROM pr_files pf"
         " JOIN items i ON i.repo = pf.repo AND i.number = pf.number"
         " WHERE pf.repo = ? AND i.merged_at IS NOT NULL"
-        " AND (pf.status IS NULL OR pf.status != 'removed')",
+        " AND (pf.status IS NULL OR pf.status != 'removed')"
+        + (" AND pf.file_observation_retained=0" if has_file_observation_retained(conn) else ""),
         (repo,),
     ):
         path = _norm_path(row["path"])
@@ -1159,6 +1163,8 @@ def _coupling_index(
         " AND (pf.status IS NULL OR pf.status != 'removed')"
     )
     coupling_params: list[object] = [repo]
+    if has_file_observation_retained(conn):
+        coupling_sql += " AND pf.file_observation_retained=0"
     if item_cutoff is not None:
         coupling_sql += " AND i.merged_at <= ?"
         coupling_params.append(item_cutoff)
@@ -1187,6 +1193,68 @@ def _coupling_index(
     return index, file_support, len(population)
 
 
+def _coupling_with_renames(
+    conn: sqlite3.Connection, repo: str, path: str, limit: int, renames: Renames,
+    targets: dict[str, Identity],
+) -> dict:
+    """Follow the requested file across observed renames in the same population."""
+    cur = conn.execute(
+        "SELECT f.number, f.path, i.base_ref, i.merged_at"
+        + (", f.file_observation_retained" if has_file_observation_retained(conn) else ", 0") +
+        " FROM pr_files f JOIN items i ON i.repo=f.repo AND i.number=f.number"
+        " WHERE f.repo=? AND i.merged_at IS NOT NULL"
+        " AND (f.status IS NULL OR f.status!='removed') ORDER BY f.number",
+        (repo,),
+    )
+    population = target_support = 0
+    support: Counter[str] = Counter()
+    paired: Counter[str] = Counter()
+    for number, records in groupby(cur, key=lambda row: row[0]):
+        raw = set()
+        aliases = set()
+        for _, name, branch, stamp, retained in records:
+            if retained:
+                continue
+            normalized = _norm_path(name)
+            if not normalized:
+                continue
+            raw.add(normalized)
+            if branch in targets:
+                matches = renames.identity(name, branch, stamp, number) == targets[branch]
+            else:
+                matches = normalized == path
+            if matches:
+                aliases.add(normalized)
+        if not 2 <= len(raw) <= 50:
+            continue
+        population += 1
+        support.update(raw)
+        if aliases:
+            target_support += 1
+            paired.update(raw - aliases - {path})
+    results = [
+        {
+            "path": peer,
+            "support": count,
+            "confidence": round(count / target_support, 6),
+            "lift": round(population * count / (target_support * support[peer]), 6),
+        }
+        for peer, count in sorted(paired.items(), key=lambda pair: (-pair[1], pair[0]))[:limit]
+    ]
+    return {
+        "path": path,
+        "repo": repo,
+        "population_prs": population,
+        "results": results,
+        "reason": None if results else (
+            "excluded_from_population" if population else "no_merged_prs"
+        ),
+        "derived": True,
+        "rename_lineage": renames.evidence(path, set(targets.values())),
+    }
+
+
+@snapshot_read
 def coupling(
     conn: sqlite3.Connection,
     repo: str,
@@ -1203,6 +1271,10 @@ def coupling(
     limit = _clamp_limit(limit)
     caps = _Capabilities(conn)
     normalized = _norm_path(path)
+    renames = Renames(conn, repo)
+    targets = renames.targets(conn, repo, normalized)
+    if targets:
+        return _coupling_with_renames(conn, repo, normalized, limit, renames, targets)
     index, file_support, population_n = _coupling_index(conn, repo, caps)
     merged_paths = _merged_pr_paths(conn, repo, caps)
     entries = index.get(normalized, [])
@@ -1242,6 +1314,8 @@ def coupling(
         "results": results,
         "reason": reason,
         "derived": True,
+        **({"rename_lineage": renames.evidence(normalized, set())}
+           if normalized in renames.unresolved or renames.limited else {}),
     }
 
 

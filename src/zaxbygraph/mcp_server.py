@@ -2503,6 +2503,24 @@ _SEARCH_MATCH = {
 }
 
 
+_RENAME_LINEAGE_FIELDS = {
+    "witnesses": {
+        "type": "array",
+        "items": _props({"from": _STR, "to": _STR, "pr": _INT, "base": _STR},
+                        ("from", "to", "pr", "base")),
+    },
+    "unresolved": _BOOL,
+    "ambiguous": _BOOL,
+    "retained": _BOOL,
+    "limited": _BOOL,
+}
+_RENAME_LINEAGE = _props(_RENAME_LINEAGE_FIELDS, tuple(_RENAME_LINEAGE_FIELDS))
+_FILE_OBSERVATION_RETAINED = {
+    "type": "boolean",
+    "description": "Present when the file observation is retained or unbound to the PR revision.",
+}
+
+
 _TOOL_SHAPES: dict[str, dict] = {
     "changes": {
         "cli": "changes",
@@ -2671,10 +2689,11 @@ _TOOL_SHAPES: dict[str, dict] = {
                     "review rows {id, author, state, submitted_at, body,"
                     " html_url}"
                 ),
-                "files": _open_objects(
-                    "pr file rows {path, status, additions, deletions,"
-                    " changes}"
-                ),
+                "files": {
+                    "type": "array",
+                    "items": _props({"file_observation_retained": _FILE_OBSERVATION_RETAINED}),
+                    "description": "PR file rows {path, status, additions, deletions, changes}",
+                },
                 "edges": _open_objects(
                     "edge rows {src_type, src_id, rel, dst_type, dst_id,"
                     " confidence, evidence, source}"
@@ -2817,11 +2836,13 @@ _TOOL_SHAPES: dict[str, dict] = {
         },
         "data": _props(
             {
-                "entries": _open_objects(
-                    "{number, title, state, updated_at, html_url,"
-                    " closed_issues, keyword_closes}"
-                ),
+                "entries": {
+                    "type": "array",
+                    "items": _props({"file_observation_retained": _FILE_OBSERVATION_RETAINED}),
+                    "description": "{number, title, state, updated_at, html_url, closed_issues, keyword_closes}",
+                },
                 "index_stale": _BOOL,
+                "rename_lineage": _RENAME_LINEAGE,
                 "next_cursor": {
                     "type": "string",
                     "description": "opaque continuation for the same path and store revision",
@@ -3298,6 +3319,7 @@ _TOOL_SHAPES: dict[str, dict] = {
                     "prs": _INT,
                     "additions": _INT_NULL,
                     "deletions": _INT_NULL,
+                    "rename_lineage": _RENAME_LINEAGE,
                 },
                 ("additions", "deletions", "path", "prs"),
             ),

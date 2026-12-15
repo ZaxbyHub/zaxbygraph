@@ -7,6 +7,14 @@
   omitted and the compact minimum. MCP 2026-07-28 clients can send a budget for
   brief, bundle, search or related. CLI projections can opt into diagnostics.
 
+## [0.10.0]
+
+PR file rename evidence on schema v15. The 22-tool registry digest remains
+`eaea70c3f7908cb56ae4b527fdf5f41b26bb10fd2c5d902b2701a46e245c787b`.
+
+- **#162** File history, churn, and coupling follow verified PR file renames.
+  Older rows keep unknown previous paths until refreshed.
+
 ## [0.9.0]
 
 Revision-safe MCP inventories on schema v14. The 22-tool registry digest

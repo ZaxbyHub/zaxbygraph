@@ -67,9 +67,13 @@ def _reject_nonstandard_constant(name: str) -> float:
 
 
 class GitHubError(RuntimeError):
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, status: int | None = None, *,
+        response_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.response_status = response_status
 
 
 class GitHubTransportError(GitHubError):
@@ -114,13 +118,8 @@ def _status_from_stderr(stderr: str) -> int | None:
         or "too many requests" in text
     ):
         return 429
-    authoritative = re.search(
-        r"\b(?:http(?:/\d+(?:\.\d+)?)?|status(?:\s+code)?)\s*[:=]?\s*"
-        r"(\d{3})\b",
-        text,
-    )
-    if authoritative:
-        code = int(authoritative.group(1))
+    code = _response_status(text)
+    if code is not None:
         return code if code in (401, 403, 404, 410, 429) else None
     if re.search(r"\b403\b", text) or "forbidden" in text:
         return 403
@@ -131,6 +130,17 @@ def _status_from_stderr(stderr: str) -> int | None:
     if re.search(r"\b401\b", text) or "unauthorized" in text:
         return 401
     return None
+
+
+def _response_status(text: str) -> int | None:
+    """Parse an explicit HTTP status independently of the sync verdict."""
+    match = re.search(
+        r"\b(?:http(?:/\d+(?:\.\d+)?)?|status(?:\s+code)?)\s*[:=]?\s*"
+        r"(\d{3})\b",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return int(match.group(1)) if match else None
 
 
 class GitHubSource(Protocol):
@@ -202,7 +212,9 @@ class GhApiSource:
             if isinstance(err, bytes):
                 err = err.decode("utf-8", errors="replace")
             err = err.strip()
-            exc = GitHubError(err, status=_status_from_stderr(err))
+            exc = GitHubError(
+                err, status=_status_from_stderr(err), response_status=_response_status(err)
+            )
             if _enrich_rate:
                 exc = self._with_rate_budget(exc)
             raise exc

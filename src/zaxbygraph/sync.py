@@ -32,7 +32,9 @@ from zaxbygraph.store import (
     ingest_item,
     log_fetch,
     mark_sync_finished,
+    observed_rename_origin,
     pending_numbers,
+    reconcile_file_duplicates,
     recount,
     record_unavailable_connections,
     replace_releases,
@@ -548,6 +550,35 @@ def _connection_complete(
     return True
 
 
+def _valid_file_inventory(files: list[dict]) -> bool:
+    """Whether the carried records can establish an exact path inventory."""
+    paths = set()
+    for rec in files:
+        if not isinstance(rec, dict):
+            return False
+        path = rec.get("filename")
+        if not isinstance(path, str) or not path.strip() or "\x00" in path or path in paths:
+            return False
+        if rec.get("status") is not None and not isinstance(rec["status"], str):
+            return False
+        if rec.get("_change_type_unknown"):
+            return False
+        paths.add(path)
+    return True
+
+
+def _file_revision(pull: object) -> tuple | None:
+    if not isinstance(pull, dict):
+        return None
+    base, head = pull.get("base"), pull.get("head")
+    if not isinstance(base, dict) or not isinstance(head, dict):
+        return None
+    identity = (base.get("ref"), base.get("sha"), head.get("sha"))
+    if not all(isinstance(part, str) and part for part in identity):
+        return None
+    return (*identity, pull.get("merged_at"))
+
+
 def _resolve_children(
     source: GitHubSource,
     list_raw: dict,
@@ -585,12 +616,63 @@ def _resolve_children(
     """
     number = int(list_raw["number"])
     pull_raw = list_raw.get("pull")
+    rest_pull_read = False
     if pull_raw is None and provided is not None:
         pull_raw = provided.get("pull")
     if pull_raw is None and kind == "pr" and "pull" not in list_raw and not (
         provided is not None and "pull" in provided
     ):
         pull_raw = source.get_pull(number)
+        rest_pull_read = True
+
+    rest_files_bound = None
+
+    def fetch_files() -> list[dict]:
+        nonlocal rest_files_bound
+        # A mandatory REST fetch still supplies file and patch data if the
+        # independent GraphQL revision cannot be proven. Its file facts cannot
+        # establish lineage or removals for the selected GraphQL revision.
+        graph_pull = (
+            provided is not None and "pull" in provided
+            and list_raw.get("pull") is None and provided.get("pull") is not None
+        )
+        revision = _file_revision(pull_raw)
+        before = None
+        if graph_pull and revision is not None:
+            try:
+                before = _file_revision(source.get_pull(number))
+            except GitHubError:
+                pass
+        elif rest_pull_read:
+            before = revision
+        try:
+            files = list(source.list_pr_files(number))
+        except GitHubError as exc:
+            status = exc.status if exc.status is not None else exc.response_status
+            if graph_pull and status in (404, 410):
+                raise SyncError(f"PR #{number} file continuation failed: {exc}") from exc
+            raise
+        needs_binding = graph_pull or (rest_pull_read and any(
+            isinstance(rec, dict) and observed_rename_origin(rec) is not None
+            for rec in files
+        ))
+        if not needs_binding:
+            return files
+        after = None
+        if revision is not None and before == revision:
+            try:
+                after = _file_revision(source.get_pull(number))
+            except GitHubError:
+                pass
+        rest_files_bound = revision is not None and before == revision == after
+        if not rest_files_bound:
+            files = [
+                {**{key: value for key, value in rec.items() if key != "previous_filename"},
+                 "_file_observation_retained": True}
+                if isinstance(rec, dict) else rec
+                for rec in files
+            ]
+        return files
 
     sections: dict[str, list[dict]] = {}
     complete: dict[str, bool] = {}
@@ -606,22 +688,147 @@ def _resolve_children(
     for name, fallback_name in _CHILD_FALLBACK.items():
         provided_section = provided.get(name) if provided is not None else None
         provided_flagged = bool(provided.get(f"{name}_incomplete")) if provided is not None else False
-        if name in list_raw:
+        if name == "files" and has_recording:
+            # Replay reproduces the recorded file inventory without fetching.
+            recorded_files = list_raw[name] if name in list_raw else provided_section
+            sections[name] = list(recorded_files or [])
+            complete[name] = bool(recorded_complete.get(name, False))
+            complete["files_inventory"] = bool(
+                recorded_complete.get("files_inventory", complete[name])
+            )
+            if recorded_complete.get("files_union_only") is True:
+                complete["files_union_only"] = True
+        elif (
+            name == "files"
+            and name not in list_raw
+            and not include_patches
+            and isinstance(provided_section, list)
+            and any(
+                isinstance(rec, dict)
+                and rec.get("status") == "renamed"
+                and observed_rename_origin(rec) is None
+                for rec in provided_section
+            )
+        ):
+            # GraphQL identifies the destination and status but does not
+            # supply the source path. Bracket the paginated REST lookup with
+            # exact revision reads before combining the independent responses.
+            carried = list(provided_section)
+            carried_valid = _valid_file_inventory(carried)
+            revision = _file_revision(pull_raw)
+            rest_only = provided_flagged and revision is None
+            rest_files = []
+            rest_pull = None
+            try:
+                revision_matches = False
+                if revision is not None or rest_only:
+                    rest_pull = source.get_pull(number)
+                    rest_revision = _file_revision(rest_pull)
+                    if rest_revision is not None and (rest_only or rest_revision == revision):
+                        rest_files = list(source.list_pr_files(number))
+                        revision_matches = _file_revision(source.get_pull(number)) == rest_revision
+                if not revision_matches:
+                    if provided_flagged:
+                        raise SyncError(f"PR #{number} file continuation: revision could not be verified")
+                    rest_files = []
+            except GitHubError as exc:
+                if provided_flagged:
+                    if exc.status in (404, 410):
+                        # The listing carried this PR. A files endpoint
+                        # failure does not establish that the PR disappeared.
+                        raise SyncError(
+                            f"PR #{number} file continuation failed: {exc}"
+                        ) from exc
+                    raise
+                status = exc.status if exc.status is not None else exc.response_status
+                if not isinstance(exc, GitHubTransportError) and status not in (
+                    404, 410, 500, 502, 503, 504
+                ):
+                    raise
+                rest_files = []
+            rest_valid = _valid_file_inventory(rest_files)
+            if rest_only:
+                # A capability-masked GraphQL prefix cannot be joined to
+                # REST. Use one verified REST pull and its complete inventory.
+                changed = rest_pull.get("changed_files")
+                if (
+                    not rest_valid or len(rest_files) >= 3000
+                    or type(changed) is not int or changed != len(rest_files)
+                ):
+                    raise SyncError(f"PR #{number} REST file continuation is incomplete")
+                # Closing references are observed separately from the diff.
+                # Keep that observation in both ingest and replay.
+                if isinstance(pull_raw, dict) and "closing_issues_references" in pull_raw:
+                    rest_pull = {
+                        **rest_pull,
+                        "closing_issues_references": pull_raw["closing_issues_references"],
+                    }
+                pull_raw = rest_pull
+                carried = []
+                carried_valid = True
+            rest_by_path = {
+                rec["filename"]: {key: value for key, value in rec.items() if key != "patch"}
+                for rec in reconcile_file_duplicates([
+                    rec for rec in rest_files
+                    if isinstance(rec, dict) and isinstance(rec.get("filename"), str)
+                    and rec["filename"].strip() and "\x00" not in rec["filename"]
+                ])
+            }
+            files = []
+            for rec in carried:
+                if not isinstance(rec, dict) or not isinstance(rec.get("filename"), str):
+                    continue
+                merged_file = dict(rec)
+                match = rest_by_path.get(rec.get("filename"))
+                if match is not None and match.get("status") == rec.get("status"):
+                    merged_file.update(match)
+                files.append(merged_file)
+            if provided_flagged:
+                known = {
+                    rec.get("filename") for rec in carried
+                    if isinstance(rec, dict) and isinstance(rec.get("filename"), str)
+                }
+                files.extend(rec for path, rec in rest_by_path.items() if path not in known)
+            changed = pull_raw.get("changed_files") if isinstance(pull_raw, dict) else None
+            complete_rest = (
+                carried_valid and rest_valid and len(rest_files) < 3000
+                and isinstance(changed, int) and not isinstance(changed, bool)
+                and changed >= 0 and len(rest_files) == changed
+                and all(
+                    isinstance(rec, dict) and rec.get("filename") in rest_by_path
+                    for rec in carried
+                )
+            )
+            sections[name] = files
+            complete["files_inventory"] = (
+                (carried_valid and not provided_flagged) or complete_rest
+            )
+            if provided_flagged and not rest_only and not complete_rest:
+                # Same-revision evidence is useful but cannot prove removal.
+                complete["files_union_only"] = True
+            complete[name] = complete["files_inventory"] and all(
+                rec.get("status") != "renamed" or (
+                    observed_rename_origin(rec) is not None
+                    and rec.get("_rename_origin_retained") is not True
+                )
+                for rec in files
+            )
+        elif name in list_raw:
             if include_patches and name == "files":
-                sections[name] = list(source.list_pr_files(number))
+                sections[name] = fetch_files()
                 complete[name] = False
             elif list_raw.get(f"{name}_incomplete"):
-                sections[name] = list(getattr(source, fallback_name)(number))
+                sections[name] = fetch_files() if name == "files" else list(getattr(source, fallback_name)(number))
                 complete[name] = False
             else:
                 sections[name] = list(list_raw[name] or [])
                 complete[name] = True
         elif provided_section is not None or provided_flagged:
             if include_patches and name == "files":
-                sections[name] = list(source.list_pr_files(number))
+                sections[name] = fetch_files()
                 complete[name] = False
             elif provided_flagged:
-                sections[name] = list(getattr(source, fallback_name)(number))
+                sections[name] = fetch_files() if name == "files" else list(getattr(source, fallback_name)(number))
                 complete[name] = False
             else:
                 sections[name] = list(provided_section or [])
@@ -641,9 +848,9 @@ def _resolve_children(
             elif name == "files":
                 changed = (pull_raw or {}).get("changed_files")
                 if include_patches and name == "files":
-                    sections[name] = list(source.list_pr_files(number))
+                    sections[name] = fetch_files()
                 elif changed or changed is None:
-                    sections[name] = list(source.list_pr_files(number))
+                    sections[name] = fetch_files()
                 else:
                     sections[name] = []
             else:
@@ -657,6 +864,20 @@ def _resolve_children(
             # structurally-N/A sections and drowned the real degradation
             # signals (PR #37 review).
             complete[name] = True
+    if "files_inventory" not in complete:
+        files = sections["files"]
+        changed = pull_raw.get("changed_files") if isinstance(pull_raw, dict) else None
+        complete["files_inventory"] = _valid_file_inventory(files) and (
+            complete["files"] or (
+                isinstance(changed, int) and not isinstance(changed, bool)
+                and changed >= 0 and changed == len(files) and len(files) < 3000
+            )
+        )
+    if rest_files_bound is False:
+        complete["files"] = False
+        complete["files_inventory"] = False
+    if rest_files_bound is not None and not complete["files_inventory"]:
+        complete["files_union_only"] = True
     # Timeline events ride only the GraphQL bulk payload (issue #6): there is
     # deliberately NO per-item REST fallback, so a plain REST source yields
     # none and previously stored timeline edges survive via the delete-owned
@@ -750,6 +971,7 @@ def _resolve_children(
         # overridden here.
         for name in (
             *_CHILD_FALLBACK,
+            "files_inventory",
             "pull",
             "timeline",
             "links_blocked_by",
@@ -760,6 +982,11 @@ def _resolve_children(
         ):
             if name in recorded_complete:
                 complete[name] = bool(recorded_complete[name])
+    # A malformed recorded payload cannot prove a complete inventory, even
+    # when its accompanying replay metadata claims completeness.
+    complete["files_inventory"] = (
+        complete["files_inventory"] and _valid_file_inventory(sections["files"])
+    )
     return (
         pull_raw,
         sections["issue_comments"],
@@ -1542,13 +1769,14 @@ def _write_item_bundle(
     pr_commits: object,
     children_complete: object,
 ) -> None:
-    """One replayable item_bundle for an ingested item — the exact payloads
-    ingest saw, written by BOTH the listing loop and the torn-pending retry
-    so replay reproduces every stored row (issue #23/#25; PR #76 review
+    """One replayable item_bundle from the listing loop or torn-pending retry.
+
+    Replay reproduces every stored row (issue #23/#25; PR #76 review
     PRR-011: a resolved torn item missing from events.jsonl would make the
     replay corpus disagree with the store). A pull payload without its own
     number (GraphQL-shaped) is stamped on the bundle copy only — the raw
-    dicts stay untouched so raw_json reproduces byte-identically.
+    dicts stay untouched so raw_json reproduces byte-identically. File rows
+    include reconciled rename evidence and the retained markers used by storage.
     """
     pull_for_bundle = pull_raw
     if isinstance(pull_for_bundle, dict) and "number" not in pull_for_bundle:

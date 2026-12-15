@@ -166,6 +166,9 @@ CREATE TABLE IF NOT EXISTS pr_files (
     changes   INTEGER,
     sha       TEXT,
     patch     TEXT,
+    previous_path TEXT,
+    previous_path_retained INTEGER NOT NULL DEFAULT 0,
+    file_observation_retained INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (repo, number, path)
 );
 
@@ -222,6 +225,7 @@ CREATE TABLE IF NOT EXISTS fetch_log (
     http_status  INTEGER,
     note         TEXT
 );
+
 
 CREATE TABLE IF NOT EXISTS sync_state (
     repo                 TEXT PRIMARY KEY,

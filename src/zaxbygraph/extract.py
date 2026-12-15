@@ -501,6 +501,9 @@ def edges_from_review(repo: str, number: int, raw: dict) -> list[tuple]:
 def edges_from_files(number: int, files: Iterable[dict]) -> list[tuple]:
     edges: list[tuple] = []
     for rec in files:
+        if rec.get("_file_observation_retained") is True:
+            # The file row preserves this evidence separately from current touches.
+            continue
         path = rec.get("filename") or rec.get("path")
         if path:
             edges.append(("item", str(number), "touches", "file", str(path), "pulls.files", "payload"))

@@ -1,4 +1,4 @@
-# Schema reference (schema version 14, `PRAGMA user_version` = 14)
+# Schema reference (schema version 15, `PRAGMA user_version` = 15)
 
 Canonical column reference for `zaxbygraph sql`. Everything here was read from a
 live database with `PRAGMA table_info`; if you change `src/zaxbygraph/schema.sql`,
@@ -192,6 +192,9 @@ Files touched by a pull request. Source of `touches` edges and of `churn`.
 | `changes` | INTEGER | `additions + deletions` as GitHub reports it. |
 | `sha` | TEXT | Blob sha. |
 | `patch` | TEXT | Unified diff — **only** when synced with `--include-patches`, else `NULL`. |
+| `previous_path` | TEXT | v15. The GitHub REST former path for a witnessed rename. NULL when unknown. |
+| `previous_path_retained` | INTEGER | v15. 1 when the former path comes from retained evidence. Defaults to 0. |
+| `file_observation_retained` | INTEGER | v15. 1 when this file observation is retained or cannot be bound to the current revision. Defaults to 0. |
 
 ## labels
 
@@ -811,6 +814,17 @@ and `edges` replace the token in the same transaction as each write. Rollback
 restores the previous token. FTS indexes derive from these source rows; sync
 freshness metadata is outside the inventory identity. A re-ingest can change
 the token even if the resulting inventory is unchanged.
+
+Migration 14→15 adds `pr_files.previous_path`. Existing rows start with
+`NULL`. A subsequent sync can populate a path from GitHub REST. GraphQL
+reports rename destinations and uses a targeted PR-file lookup for missing
+origins. A degraded refresh retains prior rename evidence; a complete file
+inventory can prove that a row disappeared. `previous_path_retained`
+distinguishes retained from newly confirmed origins on each file. A retained
+value remains available as evidence and cannot extend a current rename chain.
+Both columns participate in the change feed’s `files` facet. `path` and the primary key stay
+unchanged. `previous_path` records a fact from a particular PR and does not
+create inferred `edges` rows.
 
 The v13 feed tables are deliberately omitted from snapshots and exports: an
 adopted copy reinitializes its feed identity rather than presenting imported

@@ -3,7 +3,7 @@
 import sqlite3
 import unittest
 
-from zaxbygraph.db import init_schema
+from zaxbygraph.db import CURRENT_USER_VERSION, init_schema
 
 
 class InventoryEpochSchemaTests(unittest.TestCase):
@@ -62,7 +62,7 @@ class InventoryEpochSchemaTests(unittest.TestCase):
         self.conn.execute("PRAGMA user_version=13")
         self.conn.commit()
         init_schema(self.conn)
-        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 14)
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], CURRENT_USER_VERSION)
         restored = {r[0] for r in self.conn.execute(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'inventory_epoch_%'"
         )}

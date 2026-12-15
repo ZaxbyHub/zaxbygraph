@@ -268,7 +268,9 @@ _PULL_SCALAR_FRAGMENTS = (
     ("updatedAt", "updatedAt"),
     ("mergeCommit", "mergeCommit { oid }"),
     ("baseRefName", "baseRefName"),
+    ("baseRefOid", "baseRefOid"),
     ("headRefName", "headRefName"),
+    ("headRefOid", "headRefOid"),
     ("isDraft", "isDraft"),
     ("mergedBy", "mergedBy { login }"),
 )
@@ -1435,6 +1437,7 @@ class GraphQLSource(GhApiSource):
                 {
                     "filename": f.get("path"),
                     "status": _CHANGE_TYPE_TO_STATUS.get(f.get("changeType"), "changed"),
+                    **({"_change_type_unknown": True} if f.get("changeType") not in _CHANGE_TYPE_TO_STATUS else {}),
                     "additions": _int_or_none(f.get("additions")),
                     "deletions": _int_or_none(f.get("deletions")),
                     "changes": (
@@ -1496,6 +1499,10 @@ class GraphQLSource(GhApiSource):
                     for ref in closing_refs
                 ],
             }
+            for side in ("base", "head"):
+                oid_field = f"{side}RefOid"
+                if oid_field in node:
+                    pull_payload[side]["sha"] = node[oid_field]
             # Presence-preserving emission (issue #24): the pull-owned
             # ABSENT-merge columns must only see a key the node actually
             # carried. A capability-masked selection leaves the field out of
