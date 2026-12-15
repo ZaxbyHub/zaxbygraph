@@ -411,22 +411,17 @@ def prepare_snapshot(
         disclosures["unparseable_timestamps"] = sorted(unparseable)
 
     # ---- comments / reviews -------------------------------------------------
-    conn.execute(
-        "CREATE TEMP TABLE comments AS SELECT * FROM main.comments WHERE 0"
-    )
-    conn.execute(
-        "INSERT INTO comments SELECT * FROM main.comments WHERE repo = ?"
-        " AND created_at IS NOT NULL AND created_at <= ?",
-        (repo, stamp),
-    )
-    conn.execute(
-        "CREATE TEMP TABLE reviews AS SELECT * FROM main.reviews WHERE 0"
-    )
-    conn.execute(
-        "INSERT INTO reviews SELECT * FROM main.reviews WHERE repo = ?"
-        " AND submitted_at IS NOT NULL AND submitted_at <= ?",
-        (repo, stamp),
-    )
+    for table, timestamp in (("comments", "created_at"), ("reviews", "submitted_at")):
+        conn.execute(f"CREATE TEMP TABLE {table} AS SELECT * FROM main.{table} WHERE 0")
+        rows = conn.execute(
+            f"SELECT * FROM main.{table} WHERE repo = ? AND {timestamp} IS NOT NULL",
+            (repo,),
+        )
+        placeholders = ", ".join("?" for _ in rows.description)
+        conn.executemany(
+            f"INSERT INTO {table} VALUES ({placeholders})",
+            (row for row in rows if (seen := _parse_instant(row[timestamp])) is not None and seen <= at),
+        )
     comment_ids = {
         (row["number"], row["kind"], row["github_id"])
         for row in conn.execute(
@@ -981,10 +976,19 @@ def _snapshot_sha(conn: sqlite3.Connection, repo: str) -> tuple[str | None, list
 _ATTRIBUTION_STAGES = ("hit", "missing", "gated", "anchorless", "ranked_out", "unassigned")
 
 
-def _truth_adapters(conn: sqlite3.Connection, repo: str) -> dict[str, list[tuple]]:
-    """Enumerate each eval mode's native store-truth identities."""
-    triage = [(case["pr"], issue) for case in _fix_pr_cases(conn, repo, 1) for issue in sorted(case["closed"])]
-    bundle = [(case["pr"], first, second) for case in _fix_pr_cases(conn, repo, 2) for first, second in sorted(_pairs_of(case["closed"]))]
+def _truth_adapters(
+    conn: sqlite3.Connection, repo: str, *,
+    fix_cases: list[dict] | None = None, include_bundle: bool = True,
+) -> dict[str, list[tuple]]:
+    """Enumerate native store-truth identities for reconciliation."""
+    if fix_cases is None:
+        fix_cases = _fix_pr_cases(conn, repo, 1)
+    triage = [(case["pr"], issue) for case in fix_cases for issue in sorted(case["closed"])]
+    bundle = [
+        (case["pr"], first, second)
+        for case in fix_cases
+        for first, second in sorted(_pairs_of(case["closed"]))
+    ] if include_bundle else []
     similar = []
     for target, partners in sorted(_duplicate_pairs(conn, repo).items()):
         cutoff = _parse_instant(_item_created(conn, repo, target))
@@ -995,13 +999,15 @@ def _truth_adapters(conn: sqlite3.Connection, repo: str) -> dict[str, list[tuple
             if partner_at is not None and partner_at <= cutoff:
                 similar.append((target, partner))
     localize = []
-    for case in _fix_pr_cases(conn, repo, 1):
+    for case in fix_cases:
         for path in sorted(_merged_pr_files(conn, repo, case["pr"])):
             localize.append((case["pr"], path))
     return {"triage": triage, "similar": similar, "localize": localize, "bundle": bundle}
 
 
-def _truth_control_counts(conn: sqlite3.Connection, repo: str) -> dict[str, dict]:
+def _truth_control_counts(
+    conn: sqlite3.Connection, repo: str, fix_cases: list[dict], localize_prs: set[int],
+) -> dict[str, dict]:
     """Count and identify native truth instances excluded by timestamps."""
     duplicate_pairs = _duplicate_pairs(conn, repo)
     targets_without_created_at: list[str] = []
@@ -1017,9 +1023,6 @@ def _truth_control_counts(conn: sqlite3.Connection, repo: str) -> dict[str, dict
             partner_at = _parse_instant(_item_created(conn, repo, partner))
             if partner_at is None or partner_at > cutoff:
                 partners_excluded.append(f"{target}:{partner}")
-    triage_cases = _fix_pr_cases(conn, repo, 1)
-    localize_prs = {pr for pr, _path in _truth_adapters(conn, repo)["localize"]}
-    bundle_cases = _fix_pr_cases(conn, repo, 2)
     return {
         "similar": {
             "targets_without_parseable_created_at": len(targets_without_created_at),
@@ -1031,19 +1034,20 @@ def _truth_control_counts(conn: sqlite3.Connection, repo: str) -> dict[str, dict
         },
         "triage": {
             "cases_without_parseable_created_at": sum(
-                1 for case in triage_cases if _parse_instant(case.get("created_at")) is None
+                1 for case in fix_cases if _parse_instant(case.get("created_at")) is None
             )
         },
         "localize": {
             "cases_without_parseable_created_at": sum(
-                1 for case in triage_cases
+                1 for case in fix_cases
                 if case["pr"] in localize_prs
                 and _parse_instant(case.get("created_at")) is None
             )
         },
         "bundle": {
             "cases_without_parseable_created_at": sum(
-                1 for case in bundle_cases if _parse_instant(case.get("created_at")) is None
+                1 for case in fix_cases
+                if len(case["closed"]) >= 2 and _parse_instant(case.get("created_at")) is None
             )
         },
     }
@@ -1166,6 +1170,7 @@ def _visibility_diagnostics(
     mode: str,
     result: dict,
     adapters: dict[str, list[tuple]],
+    fix_cases: list[dict],
 ) -> dict:
     """Report mode-specific historical paths, evidence, and denominators."""
     visible_files: dict[str, list[str]] = {}
@@ -1329,7 +1334,13 @@ def _visibility_diagnostics(
                     evidence = row["evidence"] if "evidence" in row.keys() else None
                     arrival, time_basis = _closure_arrival(conn, repo, source_pr, source, evidence)
                     parsed = _parse_instant(arrival)
-                    if source_pr in closing_prs or parsed is None or parsed > item_at:
+                    withheld = parsed is None or parsed > item_at
+                    if mode in ("triage", "bundle") and source == "closing_ref":
+                        # The prepared snapshot retains declarations once their PR is visible.
+                        # Keep the closure event timestamp as provenance if the link is withheld.
+                        declaration_at = _parse_instant(_item_created(conn, repo, source_pr))
+                        withheld = declaration_at is None or declaration_at > item_at
+                    if source_pr in closing_prs or withheld:
                         hold(
                             case, issue, "closing_link",
                             f"{source_pr}:{row['dst_id']}:{row['rel']}", arrival,
@@ -1359,17 +1370,19 @@ def _visibility_diagnostics(
                          reason="after_item_cutoff", path=row["path"])
 
     store_truth_counts = {name: len(instances) for name, instances in adapters.items()}
+    bundle_counts = {
+        case["pr"]: len(case["closed"]) * (len(case["closed"]) - 1) // 2
+        for case in fix_cases
+    }
+    store_truth_counts["bundle"] = sum(bundle_counts.values())
     per_mode_denominators = dict(store_truth_counts)
-    controlled_modes = {"triage": 1, "localize": 1, "bundle": 2}
-    for controlled_mode, threshold in controlled_modes.items():
-        invalid_prs = {
-            case["pr"]
-            for case in _fix_pr_cases(conn, repo, threshold)
-            if _parse_instant(case.get("created_at")) is None
-        }
-        per_mode_denominators[controlled_mode] -= sum(
-            1 for instance in adapters[controlled_mode] if instance[0] in invalid_prs
-        )
+    invalid_prs = {
+        case["pr"] for case in fix_cases if _parse_instant(case.get("created_at")) is None
+    }
+    per_mode_denominators["triage"] -= sum(
+        1 for pr, _issue in adapters["triage"] if pr in invalid_prs
+    )
+    per_mode_denominators["bundle"] -= sum(bundle_counts[pr] for pr in invalid_prs)
     metric_name = {
         "triage": "eligible_targets",
         "similar": "eligible_targets",
@@ -1411,10 +1424,11 @@ def replay_reconciliation(
     """Reconcile native truth against evidence recorded by the executed mode."""
     result = result or {}
     sample = sample or result.get("sample") or result.get("_sample") or {}
-    adapters = _truth_adapters(conn, repo)
+    fix_cases = _fix_pr_cases(conn, repo, 1)
+    adapters = _truth_adapters(conn, repo, fix_cases=fix_cases, include_bundle=mode == "bundle")
     stages: list[dict] = []
     not_replayed: list[dict] = []
-    cases_by_pr = {case["pr"]: case for case in _fix_pr_cases(conn, repo, 1)}
+    cases_by_pr = {case["pr"]: case for case in fix_cases}
     per_pr_entries: dict[int, list[dict]] = {}
     for entry in result.get("per_fix_pr", []):
         try:
@@ -1569,7 +1583,7 @@ def replay_reconciliation(
     }
     visibility = _visibility_diagnostics(
         conn, repo, _mode_visibility_cases(conn, repo, mode, result),
-        mode=mode, result=result, adapters=adapters,
+        mode=mode, result=result, adapters=adapters, fix_cases=fix_cases,
     )
     store_truth_counts = visibility["store_truth_counts"]
     denominators = {
@@ -1620,7 +1634,9 @@ def replay_reconciliation(
         "stages": stages,
         "counts": counts,
         "exactly_once": len(all_instances) == len(set(all_instances)) == len(adapters[mode]),
-        "truth_controls": _truth_control_counts(conn, repo),
+        "truth_controls": _truth_control_counts(
+            conn, repo, fix_cases, {pr for pr, _path in adapters["localize"]},
+        ),
         "not_replayed": not_replayed,
         "sampling": {
             "sampled": replayed_prs is not None,
@@ -1774,7 +1790,7 @@ def _paired_route_replay_locked(
                 setattr(derive, name, wrap(op, originals[name]))
             started = time.perf_counter()
             out = derive.triage(
-                prepared, repo, limit=1000, include_gated=True,
+                prepared, repo, limit=_POOL_CAP, include_gated=False,
                 weights=weights, route=route,
             )
             triage_timings[route] += time.perf_counter() - started
@@ -1791,11 +1807,9 @@ def _paired_route_replay_locked(
             )
             ranker = getattr(derive, names[1])
             captured_targets = []
+            affinity = out["weights"]["affinity"]
             for target in context["items"]:
-                try:
-                    ranker(context, weights, target, None, frozenset(), False)
-                except LookupError:
-                    continue
+                ranker(context, affinity, target, None, frozenset(), False)
                 captured_targets.append(target)
             capture_case_targets[route].append({
                 "pr": case["pr"], "eligible_targets": sorted(captured_targets),
@@ -1846,7 +1860,7 @@ def _paired_route_replay_locked(
             try:
                 reverse_started = time.perf_counter()
                 replayed = derive.triage(
-                    prepared, repo, limit=1000, include_gated=True,
+                    prepared, repo, limit=_POOL_CAP, include_gated=False,
                     weights=weights, route=route,
                 )
                 reverse_timings[route] += time.perf_counter() - reverse_started
@@ -1929,6 +1943,7 @@ def _paired_route_replay_locked(
         "order_scope": "per_case",
         "cache_state": "fresh",
         "config_digest": config_digest,
+        "config_scope": "paired comparisons only. Headline metrics use a separate scoring pass.",
         "corpus_sha256": corpus_sha256,
         "capture_ranker_calls": capture_ranker_calls,
         "capture_candidate_counts": capture_candidate_counts,
@@ -2665,13 +2680,6 @@ def _eval_triage(
     fixed (the PR's closed issues, reopened at T) sit at the top of the
     ranking. ``lowest_number_first`` is the baseline over the same pool."""
     cases = _fix_pr_cases(conn, repo, 1)
-    if not cases:
-        diagnostics = replay_reconciliation(conn, repo, mode="triage")
-        raise NoGroundTruthError(
-            "no_ground_truth: no merged PR closes >= 1 issue (closes or"
-            " admissible closes_keyword evidence) in this store",
-            diagnostics,
-        )
     population = len(cases)
     sample_exclusions = [
         {"pr": case["pr"], "reason": "missing_created_at" if case.get("created_at") is None else "created_at_unparseable"}
@@ -2695,6 +2703,12 @@ def _eval_triage(
         cases = selected_cases
     else:
         sample_block = None
+    if population == 0:
+        raise NoGroundTruthError(
+            "no_ground_truth: no merged PR closes >= 1 issue (closes or"
+            " admissible closes_keyword evidence) in this store",
+            {"sample": sample_block} if sample_block is not None else None,
+        )
     top1: list[float] = []
     top3: list[float] = []
     base_top1: list[float] = []

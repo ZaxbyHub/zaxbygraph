@@ -8,7 +8,7 @@ import math
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -494,6 +494,48 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
         self.assertFalse(worker.is_alive(), "brief_many worker exceeded 30 seconds")
         self.assertTrue(completed.is_set())
         self.assertFalse(errors, f"brief_many worker raised: {errors!r}")
+
+    def test_feedback_other_modes_do_not_materialize_bundle_pairs(self) -> None:
+        db = Path(self._td.name) / "no-bundle-materialization.db"
+        with closing(connect(db)) as conn:
+            init_schema(conn)
+            _build_triage_store(conn, invalid_bundle_case=True)
+            with patch.object(evaluate, "_pairs_of", wraps=evaluate._pairs_of) as pairs:
+                payload = evaluate.run_eval(conn, REPO, "triage")
+            self.assertGreater(payload["visibility"]["store_truth_counts"]["bundle"], 0)
+            pairs.assert_not_called()
+
+    def test_feedback_localize_estimate_keeps_undated_fix_paths(self) -> None:
+        db = Path(self._td.name) / "localize-undated-fix-denominator.db"
+        with closing(connect(db)) as conn:
+            init_schema(conn)
+            _build_triage_store(conn, invalid_bundle_case=True)
+            payload = evaluate.run_eval(conn, REPO, "localize")
+            visibility = payload["visibility"]
+            self.assertGreater(payload["metrics"]["eligible_targets"], 0)
+            self.assertEqual(
+                visibility["per_mode_denominators"]["localize"],
+                visibility["store_truth_counts"]["localize"],
+            )
+
+    def test_feedback_empty_sample_retains_shortfall_diagnostics(self) -> None:
+        db = Path(self._td.name) / "no-merged-fixes.db"
+        with closing(connect(db)) as conn:
+            init_schema(conn)
+            source = FakeGitHubSource()
+            source.add_issue(issue(1, title="An unfixed issue", created_at=STAMP))
+            sync_repo(conn, source, REPO)
+            with self.assertRaises(evaluate.NoGroundTruthError) as raised:
+                evaluate.run_eval(conn, REPO, "triage", sample=2)
+            details = raised.exception.payload
+            self.assertEqual(details["sample"]["ids"], [])
+            self.assertEqual(details["sample"]["population"], 0)
+            self.assertEqual(details["sample"]["sample_size"], 0)
+            self.assertEqual(
+                details["sample"]["exclusions"],
+                [{"pr": None, "reason": "shortfall: requested 2, eligible population 0"}],
+            )
+            self.assertTrue(details["attribution"]["sampling"]["sampled"])
 
     def test_visibility_reports_measured_and_post_control_denominators(self) -> None:
         path = Path(self._td.name) / "measured-denominator.db"

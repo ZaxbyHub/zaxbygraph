@@ -1819,8 +1819,12 @@ def localize_files(
                     leakage_notes.append(f"origin_unresolved:{row['origin']}")
                     continue
                 ts_dt = _parse_instant(ts)
-                if row["origin"] != "body" and ts_dt is not None and ts_dt > comment_cutoff_dt:
-                    continue
+                if row["origin"] != "body":
+                    if ts_dt is None:
+                        leakage_notes.append(f"origin_unresolved:{row['origin']}")
+                        continue
+                    if ts_dt > comment_cutoff_dt:
+                        continue
                 resolved_path = _resolve_ref(ref, pool_vocab, by_suffix)
                 if resolved_path is not None:
                     target_paths.add(resolved_path)
