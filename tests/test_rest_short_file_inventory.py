@@ -2,6 +2,8 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
 from fixtures import REPO, FakeGitHubSource, issue, pr_file, pull, ts
 from replay import JsonlReplaySource
 from zaxbygraph.db import connect, init_schema
@@ -66,6 +68,48 @@ class RestFileInventoryTests(unittest.TestCase):
                     _files(Path(tmp), count),
                     [("kept.py", observed), ("missing.py", 1)],
                 )
+
+    def test_file_inventory_at_rest_cap_cannot_retract_prior_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "history.db")
+            try:
+                init_schema(conn)
+                _sync(conn, 10, 1, ["missing.py"])
+                _sync(conn, 20, 3000, [f"observed_{n:04}.py" for n in range(3000)])
+                rows = _observations(conn)
+                self.assertEqual(len(rows), 3001)
+                self.assertEqual(rows[0], ("missing.py", 1))
+                self.assertEqual(rows[-1], ("observed_2999.py", 0))
+            finally:
+                conn.close()
+
+    def test_ordinary_targeted_refresh_uses_one_pull_and_one_file_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "history.db")
+            try:
+                init_schema(conn)
+                pulls = []
+                files = []
+
+                def get_pull(source, number):
+                    pulls.append(number)
+                    return original_pull(source, number)
+
+                def get_files(source, number):
+                    files.append(number)
+                    return original_files(source, number)
+
+                original_pull = FakeGitHubSource.get_pull
+                original_files = FakeGitHubSource.list_pr_files
+                with (
+                    patch.object(FakeGitHubSource, "get_pull", get_pull),
+                    patch.object(FakeGitHubSource, "list_pr_files", get_files),
+                ):
+                    _sync(conn, 10, 2, ["observed.py"], numbers=[740])
+                self.assertEqual(pulls, [740])
+                self.assertEqual(files, [740])
+            finally:
+                conn.close()
 
     def test_short_inventory_and_retention_replay(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -34,14 +34,10 @@ def _record(tmp_path, include_patches):
 class JsonlRestPatchPolicyTests(unittest.TestCase):
     def test_sidecar_omits_unrequested_patch(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertIsNone(
-                _record(Path(tmp), False).get("patch"),
+            self.assertNotIn(
+                "patch", _record(Path(tmp), False),
                 "unrequested patch body in REST recording",
             )
-
-    def test_sidecar_omits_patch_key_on_default_recording(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self.assertNotIn("patch", _record(Path(tmp), False))
 
     def test_sidecar_keeps_requested_patch(self):
         with tempfile.TemporaryDirectory() as tmp:
