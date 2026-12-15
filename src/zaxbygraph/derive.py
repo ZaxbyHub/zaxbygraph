@@ -36,9 +36,13 @@ import json
 import math
 import re
 import sqlite3
+import threading
 import tomllib
 from collections import Counter
 from collections.abc import Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 from itertools import groupby
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -69,8 +73,47 @@ ANCHOR_SIGNALS = frozenset({"signature", "files_direct", "structural", "cochange
 
 RAISE_SIGNALS = frozenset({"lexical", "title", "files_analog", "context"})
 
+#: Serialize public scoring calls with paired-replay instrumentation. A
+#: reentrant lock is required because the replay holds it while calling the
+#: public triage entry point; ordinary callers acquire it only at public
+#: entries, while internal helpers do not acquire it.
+_SCORING_LOCK = threading.RLock()
+
+
+def _serialized_scoring(function):
+    """Hold the scoring lock around a public derivation entry point."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        with _SCORING_LOCK:
+            return function(*args, **kwargs)
+
+    return wrapped
+
+
+_PAIRED_SCORING_REPLAY_ACTIVE: ContextVar[bool] = ContextVar(
+    "zaxbygraph_paired_scoring_replay_active", default=False
+)
+
+
+def paired_scoring_replay_active() -> bool:
+    """Whether this caller is inside the paired replay invocation."""
+    return _PAIRED_SCORING_REPLAY_ACTIVE.get()
+
+
+@contextmanager
+def paired_scoring_replay():
+    """Serialize replay instrumentation and mark this caller's context."""
+    with _SCORING_LOCK:
+        token = _PAIRED_SCORING_REPLAY_ACTIVE.set(True)
+        try:
+            yield
+        finally:
+            _PAIRED_SCORING_REPLAY_ACTIVE.reset(token)
+
+
 DEFAULT_HUB_SHARE = 0.5
 DEFAULT_HUB_FLOOR = 0.25
+_MISSING_HUB_FLOOR = object()
 
 #: Hotspot decay time constant (issues #68/#69 AC7): one merged file's
 #: recency contribution is ``exp(-age_days / 45)`` (half-life ~31.2 days),
@@ -648,20 +691,57 @@ def _overlap_score(a: set, b: set) -> float:
     return len(a & b) / min(len(a), len(b))
 
 
-def pair_components(a: _ItemData, b: _ItemData, ctx: dict, weights: dict) -> dict:
-    """Compute every signal component for one unordered pair.
+def _cached_path_meta(path: str, ctx: dict | None = None) -> tuple[str, str]:
+    """Return the base scorer's exact PurePosixPath parent/name pair."""
+    if ctx is not None:
+        cache = ctx.setdefault("path_parts", {})
+        if path in cache:
+            return cache[path]
+    parts = PurePosixPath(path)
+    parent = str(parts.parent) if str(parts.parent) not in (".", "") else ""
+    result = (parent, parts.name)
+    if ctx is not None:
+        cache[path] = result
+    return result
 
-    Symmetric by construction: ``pair_components(a, b) ==
-    pair_components(b, a)`` — all set operations, and the lexical score is
-    the average of the two directed coverages.
-    """
+
+def _cached_file_weight(path: str, ctx: dict, weights: dict) -> float:
+    key = (
+        path,
+        weights["hub_share"],
+        weights.get("hub_floor", _MISSING_HUB_FLOOR),
+    )
+    cache = ctx.setdefault("_file_weight_cache", {})
+    if key not in cache:
+        cache[key] = _file_weight(path, ctx, weights)
+    return cache[key]
+
+
+def _item_file_mass(item: _ItemData, ctx: dict, weights: dict) -> float:
+    key = (
+        item.number,
+        weights["hub_share"],
+        weights.get("hub_floor", _MISSING_HUB_FLOOR),
+    )
+    cache = ctx.setdefault("_item_file_mass", {})
+    if key not in cache:
+        # Preserve the exact per-item set iteration and sum order used by
+        # pair_components before this cache existed.
+        cache[key] = sum(_cached_file_weight(p, ctx, weights) for p in item.paths)
+    return cache[key]
+
+
+def _cached_instant(value: str | None, ctx: dict):
+    cache = ctx.setdefault("instant_cache", {})
+    if value not in cache:
+        cache[value] = _parse_instant(value)
+    return cache[value]
+
+
+def _pair_components_reference(a: _ItemData, b: _ItemData, ctx: dict, weights: dict) -> dict:
+    """Frozen exhaustive pair scorer from before the cost optimization."""
     components: dict[str, dict] = {}
 
-    # Lexical term choice (issue #69 AC7): symmetric IDF-weighted coverage
-    # — sum of idf(t) over the shared terms divided by the sum over the
-    # union's terms, idf = log(1 + N/df). Symmetric by construction (both
-    # directions see the same sets); empty term sets score 0; the displayed
-    # shared_terms run idf-descending so rare discriminating terms lead.
     shared_terms_set = a.tokens & b.tokens
     union_terms_set = a.tokens | b.tokens
     if shared_terms_set and union_terms_set:
@@ -760,6 +840,117 @@ def pair_components(a: _ItemData, b: _ItemData, ctx: dict, weights: dict) -> dic
     return components
 
 
+def pair_components(a: _ItemData, b: _ItemData, ctx: dict, weights: dict) -> dict:
+    """Compute every signal component for one unordered pair.
+
+    Symmetric by construction: ``pair_components(a, b) ==
+    pair_components(b, a)`` — all set operations, and the lexical score is
+    the average of the two directed coverages.
+    """
+    components: dict[str, dict] = {}
+
+    # Lexical term choice (issue #69 AC7): symmetric IDF-weighted coverage
+    # — sum of idf(t) over the shared terms divided by the sum over the
+    # union's terms, idf = log(1 + N/df). Symmetric by construction (both
+    # directions see the same sets); empty term sets score 0; the displayed
+    # shared_terms run idf-descending so rare discriminating terms lead.
+    shared_terms_set = a.tokens & b.tokens
+    union_terms_set = a.tokens | b.tokens
+    if shared_terms_set and union_terms_set:
+        shared_idf = sum(_term_idf(t, ctx) for t in shared_terms_set)
+        union_idf = sum(_term_idf(t, ctx) for t in union_terms_set)
+        lexical_score = shared_idf / union_idf if union_idf else 0.0
+    else:
+        lexical_score = 0.0
+    shared_terms = sorted(
+        shared_terms_set, key=lambda t: (-_term_idf(t, ctx), t)
+    )[:12]
+    components["lexical"] = {
+        "score": lexical_score,
+        "evidence": {"shared_terms": shared_terms},
+    }
+
+    title_overlap = a.title_tokens & b.title_tokens
+    components["title"] = {
+        "score": _overlap_score(a.title_tokens, b.title_tokens),
+        "evidence": {"shared_terms": sorted(title_overlap)[:12]},
+    }
+
+    shared_sigs = a.signatures & b.signatures
+    components["signature"] = {
+        "score": _overlap_score(a.signatures, b.signatures) if shared_sigs else 0.0,
+        "evidence": {
+            "shared": [
+                {"exception": e, "error_line": line} for e, line in sorted(shared_sigs)[:5]
+            ]
+        },
+    }
+
+    direct_a, direct_b = a.paths, b.paths
+    shared_paths = direct_a & direct_b
+    if shared_paths:
+        wa = _item_file_mass(a, ctx, weights)
+        wb = _item_file_mass(b, ctx, weights)
+        wi = sum(_cached_file_weight(p, ctx, weights) for p in shared_paths)
+        score = wi / (wa + wb - wi) if (wa + wb - wi) else 0.0
+    else:
+        score = 0.0
+    components["files_direct"] = {
+        "score": score,
+        "evidence": {"shared_paths": sorted(shared_paths)[:12]},
+    }
+
+    analog_pairs = []
+    by_dir: dict[str, set[str]] = {}
+    by_base: dict[str, set[str]] = {}
+    for p in direct_a | direct_b:
+        parent, name = _cached_path_meta(p, ctx)
+        by_dir.setdefault(parent, set()).add(p)
+        by_base.setdefault(name, set()).add(p)
+    for group in list(by_dir.values()) + list(by_base.values()):
+        in_a = sorted(group & direct_a)
+        in_b = sorted(group & direct_b)
+        if in_a and in_b and not (set(in_a) & set(in_b)):
+            analog_pairs.append((in_a[0], in_b[0]))
+    analog_pairs = sorted(set(analog_pairs))
+    denom = min(len(direct_a), len(direct_b)) or 1
+    components["files_analog"] = {
+        "score": min(1.0, len(analog_pairs) / denom) if analog_pairs else 0.0,
+        "evidence": {"pairs": [list(p) for p in analog_pairs[:8]]},
+    }
+
+    shared_neighbors = a.neighbors & b.neighbors
+    union = a.neighbors | b.neighbors
+    components["structural"] = {
+        "score": (len(shared_neighbors) / len(union)) if union else 0.0,
+        "evidence": {"shared_adjacent_items": sorted(shared_neighbors)[:12]},
+    }
+
+    shared_labels = a.labels & b.labels
+    same_author = bool(a.author) and a.author == b.author
+    same_milestone = (
+        ctx["caps"].has_milestone
+        and bool(a.milestone)
+        and a.milestone == b.milestone
+    )
+    da, db_ = _cached_instant(a.created_at, ctx), _cached_instant(b.created_at, ctx)
+    close_days = False
+    if da and db_:
+        close_days = abs((da - db_).total_seconds()) <= _DAYS_PROXIMITY * 86400
+    facets = sum(1 for f in (shared_labels, same_author, same_milestone, close_days) if f)
+    components["context"] = {
+        "score": facets / 4,
+        "evidence": {
+            "shared_labels": sorted(shared_labels)[:8],
+            "same_author": same_author,
+            "same_milestone": bool(same_milestone),
+            "created_within_30d": close_days,
+        },
+    }
+
+    return components
+
+
 def _cochange_between(
     a_paths: set[str], b_paths: set[str], ctx: dict
 ) -> tuple[float, list[dict]]:
@@ -791,6 +982,38 @@ def _cochange_between(
                 # ONE row per unordered pair (issue #70 AC5): the
                 # coupling support is symmetric, so the (a,b) and
                 # (b,a) rows are the SAME fact listed twice.
+                key = frozenset((fa, fb))
+                if key in seen:
+                    continue
+                seen.add(key)
+                pairs.append(
+                    {"a": fa, "b": fb, "support": sup, "confidence": sym_conf}
+                )
+                best = max(best, sym_conf)
+    pairs.sort(key=lambda p: (-p["support"], p["a"], p["b"]))
+    return best, pairs[:6]
+
+
+def _cochange_between_reference(
+    a_paths: set[str], b_paths: set[str], ctx: dict
+) -> tuple[float, list[dict]]:
+    """Frozen co-change implementation used by the reference route."""
+    support = ctx.get("coupling_support")
+    if support is None:
+        return 0.0, []
+    file_support = ctx.get("coupling_filesupport") or {}
+    best = 0.0
+    pairs = []
+    seen: set[frozenset[str]] = set()
+    for fa in sorted(a_paths):
+        row = support.get(fa)
+        if not row:
+            continue
+        for fb, _conf, sup in row:
+            if fb in b_paths:
+                sym_conf = sup / max(
+                    file_support.get(fa, sup), file_support.get(fb, sup)
+                )
                 key = frozenset((fa, fb))
                 if key in seen:
                     continue
@@ -897,6 +1120,133 @@ def _anchor_list(
     return fired
 
 
+def _anchor_list_reference(a: _ItemData, b: _ItemData, components: dict, ctx: dict, weights: dict) -> list[str]:
+    """Frozen anchor admission logic for exhaustive paired replay."""
+    fired: list[str] = []
+    for name in ("signature", "structural"):
+        if components.get(name, {}).get("score", 0) > 0:
+            fired.append(name)
+    shared = a.paths & b.paths
+    if shared:
+        denom = min(len(a.paths), len(b.paths))
+        if denom and len(shared) / denom >= _FILES_DIRECT_SHARE:
+            fired.append("files_direct")
+    support = ctx.get("coupling_support") or {}
+    file_support = ctx.get("coupling_filesupport") or {}
+    population = ctx.get("coupling_population") or 0
+    if population and components.get("cochange", {}).get("score", 0) > 0:
+        cochange_ok = False
+        for fa in a.paths:
+            row = support.get(fa)
+            if not row:
+                continue
+            for fb, _conf, sup in row:
+                if fb not in b.paths:
+                    continue
+                sup_a = file_support.get(fa, 0)
+                sup_b = file_support.get(fb, 0)
+                if not sup_a or not sup_b:
+                    continue
+                if population * sup / (sup_a * sup_b) <= 1.0:
+                    continue
+                if (_is_hub(fa, ctx, weights) or _is_hub(fb, ctx, weights)) and sup < _COCHANGE_MIN_SUPPORT:
+                    continue
+                cochange_ok = True
+                break
+            if cochange_ok:
+                break
+        if cochange_ok:
+            fired.append("cochange")
+    fired.sort(key=lambda name: (-(weights.get(name, 0.0) * components.get(name, {}).get("score", 0.0)), name))
+    return fired
+
+
+def _anchor_index(ctx: dict) -> dict:
+    """Build the sound inverted index used to prune impossible pairs."""
+    existing = ctx.get("_anchor_index")
+    if existing is not None:
+        return existing
+    signatures: dict = {}
+    neighbors: dict = {}
+    paths: dict = {}
+    for number, item in ctx["items"].items():
+        for signature in item.signatures:
+            signatures.setdefault(signature, set()).add(number)
+        for neighbor in item.neighbors:
+            neighbors.setdefault(neighbor, set()).add(number)
+        for path in item.paths:
+            paths.setdefault(path, set()).add(number)
+    support_adjacency: dict[str, set[str]] = {}
+    for path, partners in (ctx.get("coupling_support") or {}).items():
+        for partner, _confidence, _support in partners:
+            support_adjacency.setdefault(path, set()).add(partner)
+            support_adjacency.setdefault(partner, set()).add(path)
+    existing = {
+        "signatures": signatures,
+        "neighbors": neighbors,
+        "paths": paths,
+        "support_adjacency": support_adjacency,
+    }
+    ctx["_anchor_index"] = existing
+    return existing
+
+
+def _rank_candidates_reference(
+    ctx: dict,
+    weights: dict,
+    number: int,
+    limit: int | None,
+    suppressed: frozenset[str],
+    scoped: bool,
+    merged_prs_only: bool = False,
+) -> list[dict]:
+    """Frozen exhaustive implementation from before candidate pruning."""
+    items = ctx["items"]
+    target = items.get(number)
+    if target is None:
+        raise LookupError(f"item not found: #{number}")
+    candidates = []
+    for other in items.values():
+        if other.number == number:
+            continue
+        if merged_prs_only and not (other.kind == "pr" and other.merged_at):
+            continue
+        components = _pair_components_reference(target, other, ctx, weights)
+        score, pairs = _cochange_between_reference(target.paths, other.paths, ctx)
+        components["cochange"] = {"score": score, "evidence": {"pairs": pairs}}
+        for name in suppressed:
+            if name in components:
+                components[name] = {"score": 0.0, "evidence": {"suppressed": True}}
+        anchors = _anchor_list_reference(target, other, components, ctx, weights)
+        if scoped and anchors == ["cochange"]:
+            anchors = []
+        if not anchors:
+            continue
+        total = _total_score(components, weights)
+        candidates.append(
+            {
+                "number": other.number,
+                "kind": other.kind,
+                "state": other.state,
+                "title": other.title,
+                "created_at": other.created_at,
+                "anchor": anchors[0],
+                "total_score": round(total, 6),
+                "components": {
+                    name: {
+                        "score": round(comp["score"], 6),
+                        "evidence": comp["evidence"],
+                    }
+                    for name, comp in components.items()
+                },
+            }
+        )
+    candidates.sort(key=lambda c: (-c["total_score"], c["number"]))
+    if limit is not None:
+        candidates = candidates[: _clamp_limit(limit)]
+    return candidates
+
+
 def _rank_candidates(
     ctx: dict,
     weights: dict,
@@ -922,8 +1272,27 @@ def _rank_candidates(
         raise LookupError(f"item not found: #{number}")
 
     candidates = []
+    route = ctx.get("route", "optimized")
+    if route == "reference":
+        return _rank_candidates_reference(
+            ctx, weights, number, limit, suppressed, scoped, merged_prs_only
+        )
+    if route != "optimized":
+        raise ValueError(f"unknown scoring route: {route!r}")
+    anchor_index = _anchor_index(ctx)
+    admitted: set[int] = set()
+    for signature in target.signatures:
+        admitted.update(anchor_index["signatures"].get(signature, ()))
+    for neighbor in target.neighbors:
+        admitted.update(anchor_index["neighbors"].get(neighbor, ()))
+    for path in target.paths:
+        admitted.update(anchor_index["paths"].get(path, ()))
+        for partner in anchor_index["support_adjacency"].get(path, ()):
+            admitted.update(anchor_index["paths"].get(partner, ()))
     for other in items.values():
         if other.number == number:
+            continue
+        if other.number not in admitted:
             continue
         if merged_prs_only and not (
             other.kind == "pr" and other.merged_at
@@ -967,6 +1336,7 @@ def _rank_candidates(
     return candidates
 
 
+@_serialized_scoring
 def similar(
     conn: sqlite3.Connection,
     repo: str,
@@ -979,6 +1349,10 @@ def similar(
     suppress_signals: set[str] | None = None,
     item_cutoff: str | None = None,
     comment_cutoff: str | None = None,
+    route: str = "optimized",
+    *,
+    _target_paths: set[str] | None = None,
+    _present_numbers: set[int] | None = None,
 ) -> dict:
     """Rank items related to ``number`` with per-signal evidence.
 
@@ -1006,6 +1380,8 @@ def similar(
     be reconstructed — the same conservative anchor suppression the eval
     applies to origin-less ``item_signatures`` rows.
     """
+    if route not in ("optimized", "reference"):
+        raise ValueError(f"unknown scoring route: {route!r}")
     weights = weights or load_weights()
     caps = _Capabilities(conn)
     ctx = build_context(
@@ -1018,6 +1394,7 @@ def similar(
         item_cutoff=item_cutoff,
         comment_cutoff=comment_cutoff,
     )
+    ctx["route"] = route
     index, file_support, population = _coupling_index(
         conn, repo, caps, item_cutoff=item_cutoff
     )
@@ -1025,7 +1402,8 @@ def similar(
     ctx["coupling_filesupport"] = file_support
     ctx["coupling_population"] = population
     scoped = item_cutoff is not None or comment_cutoff is not None
-    candidates = _rank_candidates(
+    ranker = globals()["_rank_candidates_reference"] if route == "reference" else globals()["_rank_candidates"]
+    candidates = ranker(
         ctx,
         weights,
         number,
@@ -1033,6 +1411,10 @@ def similar(
         frozenset(suppress_signals or ()),
         scoped,
     )
+    if _target_paths is not None:
+        _target_paths.update(ctx["items"][number].paths)
+    if _present_numbers is not None:
+        _present_numbers.intersection_update(ctx["items"])
     return {
         "target": number,
         "repo": repo,
@@ -1044,6 +1426,7 @@ def similar(
     }
 
 
+@_serialized_scoring
 def explain(
     conn: sqlite3.Connection,
     repo: str,
@@ -1359,6 +1742,7 @@ def origin_timestamp(
     return None, False
 
 
+@_serialized_scoring
 def localize_files(
     conn: sqlite3.Connection,
     repo: str,
@@ -1368,11 +1752,17 @@ def localize_files(
     top: int = 5,
     excluded_prs: set[int] | None = None,
     comment_cutoff: str | None = None,
+    route: str = "optimized",
+    *,
+    _target_paths: set[str] | None = None,
 ) -> dict:
     """Rank candidate files for an issue (the ranked input eval scores).
 
-    Candidate pool: the path vocabulary from PRs merged at or before the
-    item-visibility cutoff (``cutoff``), minus ``excluded_prs`` (eval removes
+    ``route="optimized"`` uses the inverted-index candidate prefilter;
+    ``route="reference"`` scans every eligible item as the pre-optimization
+    control. Unknown routes are rejected. The candidate pool is the path
+    vocabulary from PRs merged at or before the item-visibility cutoff
+    (``cutoff``), minus ``excluded_prs`` (eval removes
     the target's closing PRs so their files cannot leak into the pool).
     Co-visibility (defined): item X is co-visible with the target when it
     shares at least one resolved path with it, or a coupling edge with
@@ -1389,8 +1779,11 @@ def localize_files(
     ``[derive]`` configuration is loaded here (an invalid weights file must
     not abort a weight-free command — pr43 review PRR-025).
     """
+    if route not in {"optimized", "reference"}:
+        raise ValueError(f"unknown scoring route: {route!r}")
     caps = _Capabilities(conn)
     ctx = build_context(conn, repo, caps)
+    ctx["route"] = route
     items = ctx["items"]
     target = items.get(number)
     if target is None:
@@ -1426,8 +1819,12 @@ def localize_files(
                     leakage_notes.append(f"origin_unresolved:{row['origin']}")
                     continue
                 ts_dt = _parse_instant(ts)
-                if row["origin"] != "body" and ts_dt is not None and ts_dt > comment_cutoff_dt:
-                    continue
+                if row["origin"] != "body":
+                    if ts_dt is None:
+                        leakage_notes.append(f"origin_unresolved:{row['origin']}")
+                        continue
+                    if ts_dt > comment_cutoff_dt:
+                        continue
                 resolved_path = _resolve_ref(ref, pool_vocab, by_suffix)
                 if resolved_path is not None:
                     target_paths.add(resolved_path)
@@ -1469,6 +1866,9 @@ def localize_files(
                     pool.add(path)
     target_paths = {p for p in target_paths if p in pool}
 
+    if _target_paths is not None:
+        _target_paths.update(target_paths)
+
     # Co-change within the cutoff window only.
     pr_paths: dict[int, set[str]] = {}
     for n, paths in eligible.items():
@@ -1509,8 +1909,11 @@ def localize_files(
 
     for path in target_paths:
         _offer(path, 1.0, file_support.get(path, 0))
-    if target_paths:
-        for other_num, other_paths in eligible.items():
+
+    def _scan_candidate_items(candidate_items) -> int:
+        items_scanned = 0
+        for other_num, other_paths in candidate_items:
+            items_scanned += 1
             if other_num == number or not other_paths:
                 continue
             shares = target_paths & other_paths
@@ -1543,6 +1946,38 @@ def localize_files(
                     _offer(path, 1.0, max(file_support.get(path, 0), other_support))
                 else:
                     _offer(path, other_score, other_support)
+        return items_scanned
+
+    possible_others: set[int] = set()
+    if target_paths and route == "optimized":
+        path_to_items: dict[str, set[int]] = {}
+        for item_number, paths in eligible.items():
+            for path in paths:
+                path_to_items.setdefault(path, set()).add(item_number)
+        linked_partners: dict[str, set[str]] = {}
+        for (first, second), support_count in pair_support.items():
+            if support_count >= 2:
+                linked_partners.setdefault(first, set()).add(second)
+                linked_partners.setdefault(second, set()).add(first)
+        for path in target_paths:
+            possible_others.update(path_to_items.get(path, ()))
+            for partner in linked_partners.get(path, ()):
+                possible_others.update(path_to_items.get(partner, ()))
+
+    if target_paths and route == "reference":
+        # The exhaustive loop below is the pre-optimization control scan.
+        localize_items_scanned = _scan_candidate_items(eligible.items())
+    elif target_paths and route == "optimized":
+        localize_items_scanned = _scan_candidate_items(
+            (other_num, eligible.get(other_num, set()))
+            for other_num in sorted(possible_others)
+        )
+    else:
+        localize_items_scanned = 0
+    ctx["localize_scan_visits"] = {
+        "route": route,
+        "items_scanned": localize_items_scanned,
+    }
     ranked = sorted(
         (
             (p, sc, sup)
@@ -1561,6 +1996,7 @@ def localize_files(
         ],
         "pool_size": len(pool),
         "leakage_notes": sorted(set(leakage_notes)),
+        "scan_visits": ctx["localize_scan_visits"],
         "derived": True,
     }
 
@@ -2482,6 +2918,7 @@ def _analog_for(
     reverted_prs: set[int],
     ctx: dict | None = None,
     weights: dict | None = None,
+    route: str = "optimized",
 ) -> tuple[dict | None, int]:
     """The issue's best PR analog: the top ``similar`` MERGED-PR candidate
     under the effective [derive] weights (capped scan, the candidate filter
@@ -2500,8 +2937,10 @@ def _analog_for(
         ctx["coupling_support"] = index
         ctx["coupling_filesupport"] = file_support
         ctx["coupling_population"] = population
-    for cand in _rank_candidates(
-        ctx, weights, number, 20, frozenset(), False, merged_prs_only=True
+    ctx["route"] = route
+    ranker = globals()["_rank_candidates_reference"] if route == "reference" else globals()["_rank_candidates"]
+    for cand in ranker(
+        ctx, weights, number, None, frozenset(), False, merged_prs_only=True
     ):
         analog = {"number": cand["number"], "anchor": cand["anchor"]}
         return analog, 1 if cand["number"] in reverted_prs else 0
@@ -2517,6 +2956,7 @@ def _triage_compute(
     claims_explicit: str | None = None,
     only: int | None = None,
     _prepared: dict | None = None,
+    route: str = "optimized",
 ) -> dict:
     """The full two-stage triage computation shared by triage/bundle/brief:
     stage-1 features + gates for every open issue, stage-2 (hotspot,
@@ -2551,6 +2991,7 @@ def _triage_compute(
         ctx["coupling_population"] = population
         if _prepared is not None:
             _prepared.update(caps=caps, ctx=ctx)
+    ctx["route"] = route
     if _prepared is not None and "analog_weights" in _prepared:
         analog_weights = _prepared["analog_weights"]
     else:
@@ -2707,6 +3148,7 @@ def _triage_compute(
             features[number]["reverted_prs"],
             ctx=ctx,
             weights=analog_weights,
+            route=route,
         )
         bonus = cfg["stage2_weight"] * (hotspot + regression) / 2.0
         row["hotspot"] = hotspot
@@ -2895,6 +3337,16 @@ def _cursor_key(total: float, number: int) -> str:
     return f"{round(total, 9):.9f}:{number}"
 
 
+def _capture_visible_paths(
+    items: dict[int, _ItemData], paths: dict[int, list[str] | None],
+) -> None:
+    """Copy only requested item paths from the context used by the scorer."""
+    for number in paths:
+        if number in items:
+            paths[number] = sorted(items[number].paths)
+
+
+@_serialized_scoring
 def triage(
     conn: sqlite3.Connection,
     repo: str,
@@ -2906,6 +3358,10 @@ def triage(
     weights: dict | None = None,
     as_of: str | None = None,
     explain: bool = False,
+    route: str = "optimized",
+    *,
+    _visible_paths: dict[int, list[str] | None] | None = None,
+    _analog_admissions: dict[int, bool | None] | None = None,
 ) -> dict:
     """Two-stage triage of every open issue (issue #30, 04-root-cause.md
     section 2). Read-only; ``config`` is an explicit ``[triage]`` TOML path
@@ -2933,6 +3389,8 @@ def triage(
     view built and torn down around the computation (evaluate's
     prepare_snapshot owns the view; an unparseable stamp is a
     ``bad_request`` ValueError)."""
+    if route not in ("optimized", "reference"):
+        raise ValueError(f"unknown scoring route: {route!r}")
     cfg = load_triage_config(*_triage_config_chain(conn, config))
     effective_top_k = top_k if top_k is not None else cfg["top_k"]
     if not isinstance(effective_top_k, int) or effective_top_k < 1:
@@ -2946,12 +3404,14 @@ def triage(
         try:
             return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
                            include_gated, weights, claims_explicit=config,
-                           explain=explain)
+                           explain=explain, route=route, _visible_paths=_visible_paths,
+                           _analog_admissions=_analog_admissions)
         finally:
             drop_snapshot(conn)
     return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
                    include_gated, weights, claims_explicit=config,
-                   explain=explain)
+                   explain=explain, route=route, _visible_paths=_visible_paths,
+                   _analog_admissions=_analog_admissions)
 
 
 def _triage(
@@ -2965,11 +3425,21 @@ def _triage(
     weights: dict | None,
     claims_explicit: str | None = None,
     explain: bool = False,
+    route: str = "optimized",
+    _visible_paths: dict[int, list[str] | None] | None = None,
+    _analog_admissions: dict[int, bool | None] | None = None,
 ) -> dict:
     compute = _triage_compute(
         conn, repo, cfg, effective_top_k, weights=weights,
-        claims_explicit=claims_explicit,
+        claims_explicit=claims_explicit, route=route,
     )
+    if _visible_paths is not None:
+        _capture_visible_paths(compute["ctx"]["items"], _visible_paths)
+    if _analog_admissions is not None:
+        for row in compute["ungated"]:
+            number = row["number"]
+            if number in _analog_admissions and row["stage2"] is not None:
+                _analog_admissions[number] = row["analog"] is not None
 
     def _sort_key(row: dict) -> tuple[float, int]:
         return (-row["total_score"], row["number"])
@@ -3123,6 +3593,7 @@ def _has_dup_edge(conn: sqlite3.Connection, repo: str, a: int, b: int, rel: str)
     return row is not None
 
 
+@_serialized_scoring
 def bundle(
     conn: sqlite3.Connection,
     repo: str,
@@ -3137,6 +3608,9 @@ def bundle(
     weights: dict | None = None,
     as_of: str | None = None,
     with_briefs: bool = False,
+    *,
+    _visible_paths: dict[int, list[str] | None] | None = None,
+    _initial_pool_stats: dict | None = None,
 ) -> dict:
     """Greedy work bundles over the triage pool (issue #30, 04-root-cause.md
     section 3). Pool = the top-K UNGATED triage rows (or the named
@@ -3191,13 +3665,15 @@ def bundle(
             return _bundle(conn, repo, size, count, pool, exclude,
                            allow_shared_files, max_files, config,
                            budget_tokens, weights, cfg=cfg,
-                           with_briefs=with_briefs)
+                           with_briefs=with_briefs, _visible_paths=_visible_paths,
+                           _initial_pool_stats=_initial_pool_stats)
         finally:
             drop_snapshot(conn)
     return _bundle(conn, repo, size, count, pool, exclude,
                    allow_shared_files, max_files, config,
                    budget_tokens, weights, cfg=cfg,
-                   with_briefs=with_briefs)
+                   with_briefs=with_briefs, _visible_paths=_visible_paths,
+                   _initial_pool_stats=_initial_pool_stats)
 
 
 def _bundle(
@@ -3214,10 +3690,14 @@ def _bundle(
     weights: dict | None,
     cfg: dict,
     with_briefs: bool = False,
+    _visible_paths: dict[int, list[str] | None] | None = None,
+    _initial_pool_stats: dict | None = None,
 ) -> dict:
     compute = _triage_compute(
         conn, repo, cfg, cfg["top_k"], weights=weights, claims_explicit=config
     )
+    if _visible_paths is not None:
+        _capture_visible_paths(compute["ctx"]["items"], _visible_paths)
     size_min, size_max = _parse_size(size)
     file_cap = max_files if max_files is not None else cfg["max_files"]
     excluded_set = {int(n) for n in (exclude or [])}
@@ -3229,6 +3709,14 @@ def _bundle(
         members = requested & ranked_map.keys()
     else:
         members = {r["number"] for r in compute["ungated"][: cfg["top_k"]]}
+        if _initial_pool_stats is not None:
+            ranked_out = sorted(
+                number for number in _initial_pool_stats["endpoints"]
+                if number in ranked_map and number not in members
+            )
+            _initial_pool_stats.update(
+                ungated=len(ranked_map), limit=cfg["top_k"], ranked_out_endpoints=ranked_out
+            )
     members -= excluded_set
 
     # In-pool blocker relaxation (fixpoint: a relaxed member can unblock the
@@ -4558,6 +5046,8 @@ def _brief(
     view: str = "full",
     *,
     _prepared: dict | None = None,
+    _live_prs_out: list[int] | None = None,
+    _defer_budget: bool = False,
 ) -> dict:
     """The work packet for one issue (issue #30, 04-root-cause.md section
     4): the triage feature row, the body truncated at paragraph boundaries,
@@ -4879,18 +5369,21 @@ def _brief(
         # filter removed (comments, linked PRs, a dropped analog).
         packet["bots_omitted"] = bots_omitted
 
-    # The live block attaches BEFORE the budget enforcement so the envelope
-    # covers the complete packet, --live content included.
+    # Public brief defers only gh enrichment until after the scoring lock;
+    # packet budgeting still happens after the live block attaches.
     if live:
-        live_block, live_error = _brief_live(repo, sorted(live_prs), gh_path)
-        packet["live"] = live_block
-        if live_block is not None and live_block.get("omitted_prs"):
-            # The live fan is aggregate-capped (pr49 review PRR-010); the
-            # packet must not look complete when linked PRs were trimmed
-            # (cubic r2, comment 4434043108).
-            packet["truncated"] = True
-        if live_error is not None:
-            packet["live_error"] = live_error
+        if _live_prs_out is not None:
+            _live_prs_out.extend(sorted(live_prs))
+        else:
+            live_block, live_error = _brief_live(repo, sorted(live_prs), gh_path)
+            packet["live"] = live_block
+            if live_block is not None and live_block.get("omitted_prs"):
+                # The live fan is aggregate-capped (pr49 review PRR-010); the
+                # packet must not look complete when linked PRs were trimmed
+                # (cubic r2, comment 4434043108).
+                packet["truncated"] = True
+            if live_error is not None:
+                packet["live_error"] = live_error
 
     if comments_capped:
         packet["truncated"] = True
@@ -4978,10 +5471,10 @@ def _brief(
             "truncated": bool(packet.get("truncated") or packet.get("live_error")),
             "derived": True,
         }
-        return _budget_decision(decision, budget_tokens)
+        return decision if _defer_budget else _budget_decision(decision, budget_tokens)
 
     packet["derived"] = True
-    return _budget_full_brief(packet, budget_tokens)
+    return packet if _defer_budget else _budget_full_brief(packet, budget_tokens)
 
 
 def brief(
@@ -4996,11 +5489,35 @@ def brief(
     exclude_bots: bool = False,
     view: str = "full",
 ) -> dict:
-    """Build the work packet for one open issue."""
-    return _brief(
-        conn, repo, number, budget_tokens, config, live, gh_path, weights,
-        exclude_bots, view,
-    )
+    """Build the work packet, then do optional live enrichment outside the lock."""
+    if not live:
+        with _SCORING_LOCK:
+            return _brief(
+                conn, repo, number, budget_tokens, config, False, gh_path,
+                weights, exclude_bots, view,
+            )
+
+    live_prs: list[int] = []
+    with _SCORING_LOCK:
+        packet = _brief(
+            conn, repo, number, budget_tokens, config, True, gh_path,
+            weights, exclude_bots, view, _live_prs_out=live_prs,
+            _defer_budget=True,
+        )
+
+    live_block, live_error = _brief_live(repo, live_prs, gh_path)
+    packet["live"] = live_block
+    if live_block is not None and live_block.get("omitted_prs"):
+        packet["truncated"] = True
+    if live_error is not None:
+        packet["live_error"] = live_error
+
+    if view == "decision":
+        packet["truncated"] = bool(
+            packet.get("truncated") or packet.get("live_error")
+        )
+        return _budget_decision(packet, budget_tokens)
+    return _budget_full_brief(packet, budget_tokens)
 
 
 brief.__doc__ = _brief.__doc__
@@ -5009,6 +5526,7 @@ brief.__doc__ = _brief.__doc__
 BRIEF_BATCH_MAX = 10
 
 
+@_serialized_scoring
 def brief_many(
     conn: sqlite3.Connection,
     repo: str,

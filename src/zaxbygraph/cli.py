@@ -878,6 +878,14 @@ def _parse_wait_timeout(value: str) -> float:
     return timeout
 
 
+def _parse_sample(value: str) -> int:
+    """Parse a positive ASCII --sample size."""
+    text = str(value).strip()
+    if re.fullmatch(r"[0-9]+", text) is None or int(text) < 1:
+        raise argparse.ArgumentTypeError("--sample must be a positive integer")
+    return int(text)
+
+
 def _parse_comment_cap(value: str) -> int:
     """--max-comments K: ASCII non-negative integer, rejected at the parser
     so the answer does not depend on the item existing (PR review)."""
@@ -2031,9 +2039,11 @@ def _coded_value_error() -> tuple[type[ValueError], ...]:
     handler below emits ``error.code`` verbatim for any of these instead
     of letting the generic ValueError arm relabel them ``bad_request``
     (cubic 4576304784: StoreTooOldError was surfacing as bad_request)."""
-    from zaxbygraph.evaluate import NoGroundTruthError, StoreTooOldError
+    from zaxbygraph.evaluate import (
+        NoGroundTruthError, PairReplayDivergenceError, StoreTooOldError,
+    )
 
-    return (NoGroundTruthError, StoreTooOldError)
+    return (NoGroundTruthError, PairReplayDivergenceError, StoreTooOldError)
 
 
 def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
@@ -2088,14 +2098,15 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
         # Dedicated handler BEFORE the generic ValueError branch: these
         # errors carry their own code (issue #68 AC6; cubic 4576304784)
         # and the generic arm would relabel them bad_request and mask it.
-        return emit_failure(
-            args,
-            2,
-            str(exc),
-            slug=repo,
-            db_path=db_path,
-            code_key=getattr(exc, "code", "bad_request"),
+        error = _error_for(getattr(exc, "code", "bad_request"), str(exc))
+        details = getattr(exc, "payload", None)
+        if details:
+            error["details"] = details
+        emit_result(
+            args, None, slug=repo, db_path=db_path, error=error,
+            identity=False,
         )
+        return 2
     except ValueError as exc:
         return emit_failure(args, 2, str(exc), slug=repo, db_path=db_path)
     except sqlite3.Error as exc:
@@ -2271,6 +2282,8 @@ def _eval_query(
     conn: sqlite3.Connection,
     mode: str,
     config: str | None,
+    sample: int | None,
+    pair_replay: bool,
     repo: str,
     db_path: Path | None = None,
 ) -> dict:
@@ -2281,7 +2294,9 @@ def _eval_query(
     # envelope carries the EFFECTIVE weights, the same contract similar and
     # explain honour (pr43 review PRR-021).
     weights = _derive.load_weights(store_cfg, cwd_cfg, explicit)
-    return _evaluate.run_eval(conn, repo, mode, weights=weights)
+    return _evaluate.run_eval(
+        conn, repo, mode, weights=weights, sample=sample, pair_replay=pair_replay
+    )
 
 
 def cmd_similar(args: argparse.Namespace) -> int:
@@ -2301,7 +2316,14 @@ def cmd_coupling(args: argparse.Namespace) -> int:
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
-    return _run_derived_read(args, _eval_query, args.mode, args.config)
+    if args.mode != "triage":
+        if args.sample is not None:
+            return emit_failure(args, 2, "bad_request: --sample is triage-only")
+        if args.pair_replay:
+            return emit_failure(args, 2, "bad_request: --pair-replay is triage-only")
+    return _run_derived_read(
+        args, _eval_query, args.mode, args.config, args.sample, args.pair_replay
+    )
 
 
 def _triage_query(
@@ -4612,6 +4634,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp, max_age=True)
     sp.add_argument("mode", choices=["similar", "localize", "bundle", "triage"])
     sp.add_argument("--config", help="Explicit [derive] weights TOML (highest precedence)")
+    sp.add_argument("--sample", type=_parse_sample, default=None, metavar="N", help="Hash-rank and replay N triage cases (triage only)")
+    sp.add_argument("--pair-replay", action="store_true", help="Compare reference and optimized triage scoring routes")
     sp.set_defaults(func=cmd_eval)
 
     sp = sub.add_parser(
