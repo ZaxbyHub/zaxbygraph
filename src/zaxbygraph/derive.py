@@ -47,7 +47,7 @@ from zaxbygraph import claims as _claims
 from zaxbygraph.extract import _MAX_REF_DIGITS
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
 from zaxbygraph.query import _clamp_limit
-from zaxbygraph.renames import Identity, Renames, snapshot_read
+from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, snapshot_read
 
 #: Default per-signal weights. Overrides live in ``[derive]`` tables of
 #: ``<store>/config.toml``, ``.zaxbygraph.toml`` (cwd), or an explicit
@@ -1124,7 +1124,8 @@ def _merged_pr_paths(
         "SELECT pf.path FROM pr_files pf"
         " JOIN items i ON i.repo = pf.repo AND i.number = pf.number"
         " WHERE pf.repo = ? AND i.merged_at IS NOT NULL"
-        " AND (pf.status IS NULL OR pf.status != 'removed')",
+        " AND (pf.status IS NULL OR pf.status != 'removed')"
+        + (" AND pf.file_observation_retained=0" if has_file_observation_retained(conn) else ""),
         (repo,),
     ):
         path = _norm_path(row["path"])
@@ -1162,6 +1163,8 @@ def _coupling_index(
         " AND (pf.status IS NULL OR pf.status != 'removed')"
     )
     coupling_params: list[object] = [repo]
+    if has_file_observation_retained(conn):
+        coupling_sql += " AND pf.file_observation_retained=0"
     if item_cutoff is not None:
         coupling_sql += " AND i.merged_at <= ?"
         coupling_params.append(item_cutoff)
@@ -1197,6 +1200,7 @@ def _coupling_with_renames(
     """Follow the requested file across observed renames in the same population."""
     cur = conn.execute(
         "SELECT f.number, f.path, i.base_ref, i.merged_at"
+        + (", f.file_observation_retained" if has_file_observation_retained(conn) else ", 0") +
         " FROM pr_files f JOIN items i ON i.repo=f.repo AND i.number=f.number"
         " WHERE f.repo=? AND i.merged_at IS NOT NULL"
         " AND (f.status IS NULL OR f.status!='removed') ORDER BY f.number",
@@ -1208,7 +1212,9 @@ def _coupling_with_renames(
     for number, records in groupby(cur, key=lambda row: row[0]):
         raw = set()
         aliases = set()
-        for _, name, branch, stamp in records:
+        for _, name, branch, stamp, retained in records:
+            if retained:
+                continue
             normalized = _norm_path(name)
             if not normalized:
                 continue

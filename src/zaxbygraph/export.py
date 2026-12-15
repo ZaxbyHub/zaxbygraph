@@ -45,7 +45,7 @@ from contextlib import contextmanager
 from typing import IO, Iterator
 
 from zaxbygraph.db import CURRENT_USER_VERSION
-from zaxbygraph.renames import has_previous_path
+from zaxbygraph.renames import has_file_observation_retained, has_previous_path
 
 SCHEMA_NAME = "zaxbygraph.corpus.v1"
 
@@ -409,6 +409,7 @@ def _item_content(
     Column set mirrors the items table (schema v10) minus raw_json, which
     rides the include flag."""
     previous_paths = row["kind"] == "pr" and has_previous_path(conn)
+    retained_files = has_file_observation_retained(conn)
     content = {
         "type": "item",
         "repo": row["repo"],
@@ -510,10 +511,13 @@ def _item_content(
                    if previous_paths and r["status"] == "renamed" else {}),
                 **({"previous_path_retained": True}
                    if previous_paths and r["previous_path_retained"] else {}),
+                **({"file_observation_retained": True}
+                   if retained_files and r["file_observation_retained"] else {}),
             }
             for r in conn.execute(
                 "SELECT path, status, additions, deletions, changes, sha,"
                 " patch" + (", previous_path, previous_path_retained" if previous_paths else "") +
+                (", file_observation_retained" if retained_files else "") +
                 " FROM pr_files WHERE repo = ? AND number = ?"
                 " ORDER BY path",
                 (repo, row["number"]),

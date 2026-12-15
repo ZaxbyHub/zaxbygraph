@@ -1092,7 +1092,11 @@ REST pull revisions. An unverified required continuation stops for retry.
 With matching GraphQL and REST revisions, a partial inventory retains unseen
 file rows and is reported as incomplete. A later complete refresh can remove
 files that it no longer reports.
-GitHub does not provide an immutable snapshot of that paginated file response.
+Mandatory REST file responses with unverifiable revisions remain available as
+retained observations, including requested patches. The item and corpus
+outputs and literal file-history rows mark retained file observations.
+Rename boundaries, churn and coupling use current file observations.
+GitHub serves the REST file pages without pinning them to one immutable revision.
 Existing rows keep unknown former
 names until those PRs are synced again. Use `sync --numbers N` for known PRs.
 

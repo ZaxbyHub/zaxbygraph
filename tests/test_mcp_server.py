@@ -100,6 +100,10 @@ def test_tools_list_describes_optional_rename_lineage() -> None:
         assert set(lineage["required"]) == {
             "witnesses", "unresolved", "ambiguous", "retained", "limited",
         }
+    for name, collection in (("get_item", "files"), ("file_history", "entries")):
+        row = schemas[name]["properties"][collection]["items"]
+        assert row["properties"]["file_observation_retained"]["type"] == "boolean"
+        assert "file_observation_retained" not in row.get("required", ())
 
 
 if __name__ == "__main__":

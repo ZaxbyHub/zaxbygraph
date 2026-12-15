@@ -2172,6 +2172,10 @@ def migrate_v14_to_v15(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE pr_files ADD COLUMN previous_path_retained INTEGER NOT NULL DEFAULT 0"
         )
+    if "file_observation_retained" not in columns:
+        conn.execute(
+            "ALTER TABLE pr_files ADD COLUMN file_observation_retained INTEGER NOT NULL DEFAULT 0"
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_pr_files_renames"
         " ON pr_files(repo, previous_path) WHERE status = 'renamed'"

@@ -623,6 +623,49 @@ def _resolve_children(
     ):
         pull_raw = source.get_pull(number)
 
+    rest_matches_graphql = None
+
+    def fetch_files() -> list[dict]:
+        nonlocal rest_matches_graphql
+        # A mandatory REST fetch still supplies file and patch data if the
+        # independent GraphQL revision cannot be proven. Its file facts cannot
+        # establish lineage or removals for the selected GraphQL revision.
+        graph_pull = (
+            provided is not None and "pull" in provided
+            and list_raw.get("pull") is None and provided.get("pull") is not None
+        )
+        if not graph_pull:
+            return list(source.list_pr_files(number))
+        revision = _file_revision(pull_raw)
+        before = None
+        if revision is not None:
+            try:
+                before = _file_revision(source.get_pull(number))
+            except GitHubError:
+                pass
+        try:
+            files = list(source.list_pr_files(number))
+        except GitHubError as exc:
+            status = exc.status if exc.status is not None else exc.response_status
+            if status in (404, 410):
+                raise SyncError(f"PR #{number} file continuation failed: {exc}") from exc
+            raise
+        after = None
+        if revision is not None and before == revision:
+            try:
+                after = _file_revision(source.get_pull(number))
+            except GitHubError:
+                pass
+        rest_matches_graphql = revision is not None and before == revision == after
+        if not rest_matches_graphql:
+            files = [
+                {**{key: value for key, value in rec.items() if key != "previous_filename"},
+                 "_file_observation_retained": True}
+                if isinstance(rec, dict) else rec
+                for rec in files
+            ]
+        return files
+
     sections: dict[str, list[dict]] = {}
     complete: dict[str, bool] = {}
     # Issue #25: a recorded `children_complete` map rides replay bundles (the
@@ -764,20 +807,20 @@ def _resolve_children(
             )
         elif name in list_raw:
             if include_patches and name == "files":
-                sections[name] = list(source.list_pr_files(number))
+                sections[name] = fetch_files()
                 complete[name] = False
             elif list_raw.get(f"{name}_incomplete"):
-                sections[name] = list(getattr(source, fallback_name)(number))
+                sections[name] = fetch_files() if name == "files" else list(getattr(source, fallback_name)(number))
                 complete[name] = False
             else:
                 sections[name] = list(list_raw[name] or [])
                 complete[name] = True
         elif provided_section is not None or provided_flagged:
             if include_patches and name == "files":
-                sections[name] = list(source.list_pr_files(number))
+                sections[name] = fetch_files()
                 complete[name] = False
             elif provided_flagged:
-                sections[name] = list(getattr(source, fallback_name)(number))
+                sections[name] = fetch_files() if name == "files" else list(getattr(source, fallback_name)(number))
                 complete[name] = False
             else:
                 sections[name] = list(provided_section or [])
@@ -797,9 +840,9 @@ def _resolve_children(
             elif name == "files":
                 changed = (pull_raw or {}).get("changed_files")
                 if include_patches and name == "files":
-                    sections[name] = list(source.list_pr_files(number))
+                    sections[name] = fetch_files()
                 elif changed or changed is None:
-                    sections[name] = list(source.list_pr_files(number))
+                    sections[name] = fetch_files()
                 else:
                     sections[name] = []
             else:
@@ -822,6 +865,11 @@ def _resolve_children(
                 and changed >= 0 and changed == len(files) and len(files) < 3000
             )
         )
+    if rest_matches_graphql is False:
+        complete["files"] = False
+        complete["files_inventory"] = False
+    if rest_matches_graphql is not None and not complete["files_inventory"]:
+        complete["files_union_only"] = True
     # Timeline events ride only the GraphQL bulk payload (issue #6): there is
     # deliberately NO per-item REST fallback, so a plain REST source yields
     # none and previously stored timeline edges survive via the delete-owned

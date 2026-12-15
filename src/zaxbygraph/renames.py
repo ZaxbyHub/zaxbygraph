@@ -54,6 +54,10 @@ def has_previous_path(conn: sqlite3.Connection) -> bool:
     return _column_exists(conn, "pr_files", "previous_path")
 
 
+def has_file_observation_retained(conn: sqlite3.Connection) -> bool:
+    return _column_exists(conn, "pr_files", "file_observation_retained")
+
+
 class Renames:
     def __init__(self, conn: sqlite3.Connection, repo: str | None) -> None:
         self.paths: set[str] = set()
@@ -66,9 +70,12 @@ class Renames:
         if not repo or not has_previous_path(conn):
             return
 
+        current = " AND f.file_observation_retained=0" if _column_exists(conn, "pr_files", "file_observation_retained") else ""
+
         rows = conn.execute(
             "SELECT f.path, f.previous_path, i.base_ref, i.merged_at, i.number,"
-            " f.previous_path_retained"
+            " f.previous_path_retained,"
+            + (" f.file_observation_retained" if has_file_observation_retained(conn) else " 0") +
             " FROM pr_files f JOIN items i ON i.repo=f.repo AND i.number=f.number"
             " WHERE f.repo=? AND f.status='renamed' AND i.kind='pr'"
             " LIMIT ?",
@@ -77,7 +84,14 @@ class Renames:
         if len(rows) > _MAX_RENAMES:
             self.limited = True
             return
-        for path, previous, branch, time, number, retained in rows:
+        for path, previous, branch, time, number, retained, observation_retained in rows:
+            if observation_retained:
+                self.retained.add(path)
+                self.unresolved.add(path)
+                if previous:
+                    self.retained.add(previous)
+                    self.unresolved.add(previous)
+                continue
             if retained:
                 self.retained.add(path)
                 if previous:
@@ -107,6 +121,7 @@ class Renames:
             " FROM pr_files f JOIN items i ON i.repo=f.repo AND i.number=f.number"
             " WHERE f.repo=? AND i.kind='pr' AND i.merged_at IS NOT NULL"
             " AND i.base_ref IS NOT NULL AND f.status IN ('added','removed')"
+            + current +
             f" AND f.path IN ({placeholders}) LIMIT ?",
             (repo, *names, _MAX_BOUNDARIES + 1),
         ).fetchall()
@@ -156,6 +171,7 @@ class Renames:
                 " ON f.path=b.path AND f.repo=?"
                 " CROSS JOIN items i ON i.repo=f.repo AND i.number=f.number"
                 " WHERE i.kind='pr' AND i.base_ref=b.branch AND i.merged_at=b.stamp"
+                + current +
                 " AND i.number<>b.number LIMIT ?",
                 (*[value for key in batch for value in key], repo, remaining + 1),
             ).fetchall()
@@ -233,6 +249,7 @@ class Renames:
             " ORDER BY i.merged_at DESC, i.number DESC) AS rank"
             " FROM pr_files f JOIN items i ON i.repo=f.repo AND i.number=f.number"
             " WHERE f.repo=? AND f.path=? AND i.kind='pr'"
+            + (" AND f.file_observation_retained=0" if _column_exists(conn, "pr_files", "file_observation_retained") else "") +
             " AND i.base_ref IS NOT NULL AND i.merged_at IS NOT NULL)"
             " WHERE rank=1",
             (repo, path),

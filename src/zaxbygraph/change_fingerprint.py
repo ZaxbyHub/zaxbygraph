@@ -37,7 +37,7 @@ _TABLES = (
         "author_association", "created_at", "updated_at", "body", "html_url", "in_reply_to", "raw_json"), ("raw_json",)),
     ("reviews", "reviews", ("id",), ("id", "author", "state", "submitted_at", "body", "html_url", "raw_json"), ("raw_json",)),
     ("files", "pr_files", ("path",), ("path", "status", "additions", "deletions", "changes", "sha", "patch",
-        "previous_path", "previous_path_retained"), ()),
+        "previous_path", "previous_path_retained", "file_observation_retained"), ()),
     ("paths", "item_path_refs", ("origin", "path"), ("origin", "path", "backticked"), ()),
     ("signatures", "item_signatures", ("exception", "error_line"), ("exception", "error_line", "frame_function"), ()),
     ("events", "item_events", ("type", "created_at"), ("type", "created_at"), ()),

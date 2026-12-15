@@ -13,6 +13,7 @@ from replay import JsonlReplaySource
 from zaxbygraph.db import connect, init_schema
 from zaxbygraph.github import GhApiSource, GitHubError
 from zaxbygraph.graphql import GraphQLSource
+from zaxbygraph.query import item
 from zaxbygraph.sync import SyncError, sync_repo
 
 
@@ -85,6 +86,110 @@ class GraphQLRenameSource(FakeGitHubSource):
 
 
 class GraphQLRenameEnrichmentTests(TempDBTest):
+    def test_unbound_count_match_keeps_prior_file_inventory(self) -> None:
+        first = FakeGitHubSource()
+        self._add_pr(first, 718, 10, [pr_file("prior.py")])
+        sync_repo(self.conn, first, REPO)
+        source = GraphQLRenameSource()
+        self._add_pr(source, 718, 100, [pr_file("other.py")])
+        source.graph_files[718] = [
+            {"path": "prior.py", "changeType": "MODIFIED", "additions": 1, "deletions": 1}
+        ]
+        source.after_files[718] = {"head": dict(source.pulls[718]["head"], sha="c" * 40)}
+        sync_repo(self.conn, source, REPO, include_patches=True)
+        self.assertEqual(
+            [row[0] for row in self.conn.execute("SELECT path FROM pr_files ORDER BY path")],
+            ["other.py", "prior.py"],
+        )
+
+    def test_missing_required_file_endpoint_does_not_tombstone_listed_pr(self) -> None:
+        first = FakeGitHubSource()
+        self._add_pr(first, 719, 10, [pr_file("prior.py")])
+        sync_repo(self.conn, first, REPO)
+        source = GraphQLRenameSource()
+        self._add_pr(source, 719, 100, [pr_file("prior.py")])
+        with patch.object(source, "list_pr_files", side_effect=GitHubError("missing", status=404)):
+            with self.assertRaises(SyncError):
+                sync_repo(self.conn, source, REPO, include_patches=True)
+        self.assertEqual(self.conn.execute("SELECT path FROM pr_files").fetchone()[0], "prior.py")
+
+    def test_absent_graphql_files_does_not_admit_unbound_origin(self) -> None:
+        class NoGraphFiles(GraphQLRenameSource):
+            def fetch_children(self, items: list[dict]) -> dict[int, dict]:
+                result = super().fetch_children(items)
+                for children in result.values():
+                    children.pop("files", None)
+                    children.pop("files_incomplete", None)
+                return result
+
+        source = NoGraphFiles()
+        self._add_pr(source, 716, 10, [
+            dict(pr_file("absent-new.py"), status="renamed", previous_filename="old.py")
+        ])
+        source.after_files[716] = {"head": dict(source.pulls[716]["head"], sha="c" * 40)}
+        sync_repo(self.conn, source, REPO)
+        self.assertEqual(source.file_fetches, [716])
+        self.assertIsNone(self.conn.execute(
+            "SELECT previous_path FROM pr_files WHERE path = ?", ("absent-new.py",)
+        ).fetchone()[0])
+        self.assertTrue(item(self.conn, 716, REPO)["files"][0]["file_observation_retained"])
+
+    def test_metadata_failure_does_not_skip_required_patch_fetch(self) -> None:
+        source = GraphQLRenameSource()
+        self._add_pr(source, 717, 10, [
+            dict(pr_file("failure-new.py"), status="renamed", previous_filename="old.py", patch="patch text")
+        ])
+        source.graph_files[717] = [
+            {"path": "failure-new.py", "changeType": "RENAMED", "additions": 1, "deletions": 1}
+        ]
+        with patch.object(source, "get_pull", side_effect=GitHubError("unavailable", status=503)):
+            sync_repo(self.conn, source, REPO, include_patches=True)
+        self.assertEqual(source.file_fetches, [717])
+        row = self.conn.execute(
+            "SELECT previous_path, patch FROM pr_files WHERE path = ?", ("failure-new.py",)
+        ).fetchone()
+        self.assertEqual(tuple(row), (None, "patch text"))
+
+    def test_truncated_nonrename_prefix_requires_revision_for_rest_origins(self) -> None:
+        for number, changed in ((711, True), (712, False)):
+            with self.subTest(changed=changed):
+                source = GraphQLRenameSource()
+                path = f"new-{number}.py"
+                self._add_pr(source, number, number, [
+                    dict(pr_file(path), status="renamed", previous_filename="old.py"),
+                    pr_file("prefix.py"),
+                ])
+                source.graph_files[number] = [
+                    {"path": "prefix.py", "changeType": "MODIFIED", "additions": 1, "deletions": 1}
+                ]
+                source.incomplete_graph_files.add(number)
+                if changed:
+                    source.after_files[number] = {"head": dict(source.pulls[number]["head"], sha="c" * 40)}
+                sync_repo(self.conn, source, REPO, force=True)
+                row = self.conn.execute("SELECT previous_path FROM pr_files WHERE path = ?", (path,)).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row[0], None if changed else "old.py")
+
+    def test_patch_fetch_requires_revision_for_rest_origins(self) -> None:
+        for number, changed in ((713, True), (714, False), (715, None)):
+            with self.subTest(changed=changed):
+                source = GraphQLRenameSource()
+                path = f"new-{number}.py"
+                self._add_pr(source, number, number, [
+                    dict(pr_file(path), status="renamed", previous_filename="old.py", patch="patch text")
+                ])
+                source.graph_files[number] = [
+                    {"path": path, "changeType": "RENAMED", "additions": 1, "deletions": 1}
+                ]
+                if changed is True:
+                    source.after_files[number] = {"head": dict(source.pulls[number]["head"], sha="c" * 40)}
+                elif changed is None:
+                    source.missing_graph_revision.add(number)
+                sync_repo(self.conn, source, REPO, force=True, include_patches=True)
+                row = self.conn.execute("SELECT previous_path FROM pr_files WHERE path = ?", (path,)).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row[0], "old.py" if changed is False else None)
+
     def _add_pr(
         self,
         source: GraphQLRenameSource | FakeGitHubSource,
@@ -97,6 +202,37 @@ class GraphQLRenameEnrichmentTests(TempDBTest):
             dict(pull(number, merged=True), updated_at=ts(updated)),
             files,
         )
+
+    def test_short_mandatory_rest_lookup_retains_unseen_files_with_matching_revision(self) -> None:
+        for number, include_patches, offset in ((621, False, 10), (622, True, 1000)):
+            with self.subTest(include_patches=include_patches):
+                first = FakeGitHubSource()
+                self._add_pr(first, number, offset, [
+                    dict(pr_file("prior.py"), patch="prior patch"),
+                    dict(pr_file("visible.py"), patch="old visible patch"),
+                ])
+                sync_repo(self.conn, first, REPO, include_patches=include_patches)
+                update = GraphQLRenameSource()
+                self._add_pr(update, number, offset + 10, [
+                    dict(pr_file("visible.py"), patch="new visible patch"),
+                    dict(pr_file("new.py"), status="renamed", previous_filename="old.py",
+                         patch="fixture"),
+                ])
+                update.graph_files[number] = [
+                    {"path": "visible.py", "changeType": "MODIFIED", "additions": 1, "deletions": 1}
+                ]
+                update.incomplete_graph_files.add(number)
+                update.pulls[number]["changed_files"] = 3
+                sync_repo(self.conn, update, REPO, include_patches=include_patches)
+                rows = self.conn.execute(
+                    "SELECT path, previous_path, file_observation_retained, patch FROM pr_files "
+                    "WHERE repo=? AND number=? ORDER BY path", (REPO, number)
+                )
+                self.assertEqual([tuple(row) for row in rows], [
+                    ("new.py", "old.py", 0, "fixture" if include_patches else None),
+                    ("prior.py", None, 1, "prior patch" if include_patches else None),
+                    ("visible.py", None, 0, "new visible patch" if include_patches else None),
+                ])
 
     def test_renamed_files_request_only_the_affected_pr_rest_details(self) -> None:
         source = GraphQLRenameSource()

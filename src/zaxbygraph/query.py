@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from zaxbygraph import __version__, observations
 from zaxbygraph.db import CURRENT_USER_VERSION, _V7_USER_VERSION, _V8_USER_VERSION
 from zaxbygraph.repo import validate_slug
-from zaxbygraph.renames import Identity, Renames, has_previous_path, snapshot_read
+from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, has_previous_path, snapshot_read
 
 _FIRST_KW = re.compile(r"\s*([A-Za-z]+)", re.I)
 
@@ -1105,6 +1105,8 @@ def item(
         ).fetchone()[0]
         rec["bots_omitted"] = int(omitted)
     previous_path = ", previous_path, previous_path_retained" if has_previous_path(conn) else ""
+    if has_file_observation_retained(conn):
+        previous_path += ", file_observation_retained"
     rec["files"] = [
         _row_to_dict(x)
         for x in conn.execute(
@@ -1114,6 +1116,8 @@ def item(
         ).fetchall()
     ]
     for file in rec["files"]:
+        if file.pop("file_observation_retained", False):
+            file["file_observation_retained"] = True
         retained = file.pop("previous_path_retained", False)
         if file["status"] != "renamed":
             file.pop("previous_path", None)
@@ -1661,6 +1665,8 @@ def churn(
         sql += " JOIN items i ON i.repo = pf.repo AND i.number = pf.number"
     clauses: list[str] = []
     params: list[object] = []
+    if has_file_observation_retained(conn):
+        clauses.append("pf.file_observation_retained=0")
     if repo:
         clauses.append("pf.repo = ?")
         params.append(repo)
@@ -1706,6 +1712,7 @@ def _rename_churn(
         " CAST(f.deletions AS NUMERIC), i.base_ref, i.merged_at"
         " FROM pr_files f LEFT JOIN items i ON i.repo=f.repo AND i.number=f.number"
         f" WHERE f.repo=? AND f.path IN ({placeholders})"
+        + (" AND f.file_observation_retained=0" if has_file_observation_retained(conn) else "")
     )
     if merged_only:
         sql += " AND i.merged_at IS NOT NULL"
@@ -2895,6 +2902,7 @@ def file_history(
     cur = conn.execute(
         "SELECT i.number, i.title, i.state, i.updated_at, i.html_url,"
         " i.merged_at, i.base_ref, f.path"
+        + (", f.file_observation_retained" if has_file_observation_retained(conn) else ", 0 AS file_observation_retained") +
         " FROM pr_files f JOIN items i ON i.repo=f.repo AND i.number=f.number"
         f" WHERE f.repo=? AND i.kind='pr' AND f.path IN ({placeholders})"
         " ORDER BY i.updated_at DESC, i.number DESC",
@@ -2910,7 +2918,7 @@ def file_history(
             if number in seen:
                 continue
             branch, stamp, actual = row["base_ref"], row["merged_at"], row["path"]
-            if not stamp or branch not in targets:
+            if row["file_observation_retained"] or not stamp or branch not in targets:
                 eligible = actual == path
             else:
                 eligible = renames.identity(actual, branch, stamp, number) == targets[branch]
@@ -2959,6 +2967,7 @@ def file_history(
                 "html_url": row["html_url"],
                 "closed_issues": sorted({int(c["dst_id"]) for c in closes}),
                 "keyword_closes": sorted({int(c["dst_id"]) for c in kw_closes}),
+                **({"file_observation_retained": True} if row["file_observation_retained"] else {}),
             }
         )
     result = {

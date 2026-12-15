@@ -194,6 +194,7 @@ Files touched by a pull request. Source of `touches` edges and of `churn`.
 | `patch` | TEXT | Unified diff — **only** when synced with `--include-patches`, else `NULL`. |
 | `previous_path` | TEXT | v15. The GitHub REST former path for a witnessed rename. NULL when unknown. |
 | `previous_path_retained` | INTEGER | v15. 1 when the former path comes from retained evidence. Defaults to 0. |
+| `file_observation_retained` | INTEGER | v15. 1 when this file observation is retained or cannot be bound to the current revision. Defaults to 0. |
 
 ## labels
 

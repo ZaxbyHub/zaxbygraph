@@ -168,6 +168,7 @@ CREATE TABLE IF NOT EXISTS pr_files (
     patch     TEXT,
     previous_path TEXT,
     previous_path_retained INTEGER NOT NULL DEFAULT 0,
+    file_observation_retained INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (repo, number, path)
 );
 

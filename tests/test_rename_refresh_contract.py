@@ -4,13 +4,79 @@ from fixtures import REPO, FakeGitHubSource, TempDBTest, issue, pr_file, pull, t
 from replay import JsonlReplaySource
 from tests.test_graphql_rename_enrichment import GraphQLRenameSource
 from tests.test_rename_chain_queries import _file, _record_pr
-from zaxbygraph import query
+from zaxbygraph import query, store
 from zaxbygraph.change_fingerprint import capture_item, compare_items
 from zaxbygraph.db import connect, init_schema
 from zaxbygraph.sync import SyncError, sync_repo
 
 
 class RenameRefreshContractTests(TempDBTest):
+    def test_unobserved_removal_does_not_cut_current_rename_history(self) -> None:
+        _record_pr(self.conn, REPO, 601, 10, [_file("old.py")])
+        listing = issue(602, kind="pr", updated_at=ts(1100))
+        files = [_file("old.py", status="removed")]
+        def ingest(conn, merged, rows, complete):
+            store.ingest_item(
+                conn, REPO, listing, pull_raw=dict(pull(602, merged=merged),
+                updated_at=ts(1200), merged_at=ts(20) if merged else None),
+                issue_comments=[], review_comments=[], reviews=[], files=rows,
+                include_patches=False, children_complete=complete,
+            )
+            conn.commit()
+
+        ingest(self.conn, False, files, {"files": True})
+        before = capture_item(self.conn, REPO, 602)
+        partial = [_file("other.py")]
+        ingest(self.conn, True, partial, {"files_inventory": False, "files_union_only": True})
+        self.assertIn("files", compare_items(before, capture_item(self.conn, REPO, 602)).changed_facets)
+        _record_pr(self.conn, REPO, 603, 30, [_file("new.py", previous="old.py")])
+        history = query.file_history(self.conn, "new.py", repo=REPO)
+        self.assertIn(601, [entry["number"] for entry in history["entries"]])
+        retained = next(f for f in query.item(self.conn, 602, repo=REPO)["files"] if f["path"] == "old.py")
+        self.assertEqual(retained["status"], "removed")
+        self.assertTrue(retained["file_observation_retained"])
+
+        replay = connect(self.db_path.with_name("retained-file-replay.db"))
+        try:
+            init_schema(replay)
+            ingest(replay, True, partial, {"files_inventory": False, "files_union_only": True})
+            replayed = next(f for f in query.item(replay, 602, repo=REPO)["files"] if f["path"] == "old.py")
+            self.assertTrue(replayed["file_observation_retained"])
+        finally:
+            replay.close()
+
+        ingest(self.conn, True, [_file("old.py", status="removed")], {"files": True})
+        fresh = query.item(self.conn, 602, repo=REPO)["files"][0]
+        self.assertFalse(fresh.get("file_observation_retained", False))
+        history = query.file_history(self.conn, "new.py", repo=REPO)
+        self.assertNotIn(601, [entry["number"] for entry in history["entries"]])
+
+    def test_retained_rename_is_literal_evidence_not_a_current_witness(self) -> None:
+        _record_pr(self.conn, REPO, 604, 10, [_file("source.py")])
+        stale = dict(_file("destination.py", previous="source.py"),
+                     _file_observation_retained=True)
+        _record_pr(self.conn, REPO, 605, 20, [stale])
+        destination = query.file_history(self.conn, "destination.py", repo=REPO)
+        self.assertEqual([entry["number"] for entry in destination["entries"]], [605])
+        source = query.file_history(self.conn, "source.py", repo=REPO)
+        self.assertEqual([entry["number"] for entry in source["entries"]], [604])
+        for history in (source, destination):
+            lineage = history["rename_lineage"]
+            self.assertTrue(lineage["retained"])
+            self.assertTrue(lineage["unresolved"])
+            self.assertEqual(lineage["witnesses"], [])
+        file = query.item(self.conn, 605, repo=REPO)["files"][0]
+        self.assertEqual(file["previous_path"], "source.py")
+        self.assertTrue(file["file_observation_retained"])
+
+        unknown = dict(_file("unknown.py", status="renamed"),
+                       _file_observation_retained=True)
+        _record_pr(self.conn, REPO, 606, 30, [unknown])
+        lineage = query.file_history(self.conn, "unknown.py", repo=REPO)["rename_lineage"]
+        self.assertTrue(lineage["retained"])
+        self.assertTrue(lineage["unresolved"])
+        self.assertEqual(lineage["witnesses"], [])
+
     def _add_rename(self, source, updated, previous, *, patches=False) -> None:
         files = [dict(pr_file("new.py"), status="renamed", previous_filename=previous)]
         if patches:

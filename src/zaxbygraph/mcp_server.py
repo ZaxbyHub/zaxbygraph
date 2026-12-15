@@ -2515,6 +2515,10 @@ _RENAME_LINEAGE_FIELDS = {
     "limited": _BOOL,
 }
 _RENAME_LINEAGE = _props(_RENAME_LINEAGE_FIELDS, tuple(_RENAME_LINEAGE_FIELDS))
+_FILE_OBSERVATION_RETAINED = {
+    "type": "boolean",
+    "description": "Present when the file observation is retained or unbound to the PR revision.",
+}
 
 
 _TOOL_SHAPES: dict[str, dict] = {
@@ -2685,10 +2689,11 @@ _TOOL_SHAPES: dict[str, dict] = {
                     "review rows {id, author, state, submitted_at, body,"
                     " html_url}"
                 ),
-                "files": _open_objects(
-                    "pr file rows {path, status, additions, deletions,"
-                    " changes}"
-                ),
+                "files": {
+                    "type": "array",
+                    "items": _props({"file_observation_retained": _FILE_OBSERVATION_RETAINED}),
+                    "description": "PR file rows {path, status, additions, deletions, changes}",
+                },
                 "edges": _open_objects(
                     "edge rows {src_type, src_id, rel, dst_type, dst_id,"
                     " confidence, evidence, source}"
@@ -2831,10 +2836,11 @@ _TOOL_SHAPES: dict[str, dict] = {
         },
         "data": _props(
             {
-                "entries": _open_objects(
-                    "{number, title, state, updated_at, html_url,"
-                    " closed_issues, keyword_closes}"
-                ),
+                "entries": {
+                    "type": "array",
+                    "items": _props({"file_observation_retained": _FILE_OBSERVATION_RETAINED}),
+                    "description": "{number, title, state, updated_at, html_url, closed_issues, keyword_closes}",
+                },
                 "index_stale": _BOOL,
                 "rename_lineage": _RENAME_LINEAGE,
                 "next_cursor": {

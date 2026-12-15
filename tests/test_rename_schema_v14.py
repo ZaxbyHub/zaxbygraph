@@ -33,6 +33,8 @@ class RenameSchemaV14Tests(unittest.TestCase):
                 conn.execute("ALTER TABLE pr_files DROP COLUMN previous_path")
             if "previous_path_retained" in columns:
                 conn.execute("ALTER TABLE pr_files DROP COLUMN previous_path_retained")
+            if "file_observation_retained" in columns:
+                conn.execute("ALTER TABLE pr_files DROP COLUMN file_observation_retained")
             if version == 13:
                 conn.execute("DROP TABLE inventory_epoch")
             else:

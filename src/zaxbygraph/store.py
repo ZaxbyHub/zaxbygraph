@@ -1071,14 +1071,15 @@ def insert_pr_files(
         previous_path = observed_rename_origin(rec)
         conn.execute(
             """
-            INSERT INTO pr_files(repo, number, path, status, additions, deletions, changes, sha, patch, previous_path, previous_path_retained)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO pr_files(repo, number, path, status, additions, deletions, changes, sha, patch, previous_path, previous_path_retained, file_observation_retained)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(repo, number, path) DO UPDATE SET
                 status=excluded.status, additions=excluded.additions,
                 deletions=excluded.deletions, changes=excluded.changes,
                 sha=excluded.sha, patch=excluded.patch,
                 previous_path=excluded.previous_path,
-                previous_path_retained=excluded.previous_path_retained
+                previous_path_retained=excluded.previous_path_retained,
+                file_observation_retained=excluded.file_observation_retained
             """,
             (
                 repo,
@@ -1092,6 +1093,7 @@ def insert_pr_files(
                 rec.get("patch") if include_patches else None,
                 previous_path,
                 int(previous_path is not None and rec.get("_rename_origin_retained") is True),
+                int(rec.get("_file_observation_retained") is True),
             ),
         )
 
@@ -1855,6 +1857,7 @@ def ingest_item(
                     "patch": row["patch"] if include_patches else None,
                     "previous_filename": row["previous_path"],
                     "_rename_origin_retained": row["previous_path"] is not None,
+                    "_file_observation_retained": True,
                 })
     files[:] = reconciled_files
     replace_item_children(conn, repo, number)
