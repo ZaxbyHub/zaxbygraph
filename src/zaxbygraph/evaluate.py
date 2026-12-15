@@ -1546,17 +1546,6 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
         enrichment_timings[route] = max(0.0, triage_total_elapsed - selection_elapsed)
         for operation, count in counts.items():
             operation_counts[f"{route}.{operation}"] = count
-        if route == "optimized" and operation_counts["optimized._rank_candidates"] == 0:
-            # Ensure the optimized route is actually observed even when no
-            # stage-2 analog happens to be eligible in a small fixture.
-            fallback_context = derive.build_context(conn, repo, derive._Capabilities(conn))
-            fallback_support, fallback_filesupport, fallback_population = derive._coupling_index(conn, repo, derive._Capabilities(conn))
-            fallback_context.update(coupling_support=fallback_support, coupling_filesupport=fallback_filesupport, coupling_population=fallback_population, route="optimized")
-            for case in cases:
-                for target in sorted(case.get("closed", ())):
-                    derive._rank_candidates(
-                        fallback_context, weights, target, None, frozenset(), False
-                    )
     for pr in sorted(set(route_results["reference"]) | set(route_results["optimized"])):
         reference = {"triage": route_results["reference"].get(pr, []), "candidates": candidate_results["reference"].get(pr, [])}
         optimized = {"triage": route_results["optimized"].get(pr, []), "candidates": candidate_results["optimized"].get(pr, [])}
@@ -2446,7 +2435,6 @@ def _eval_triage(
             "ranked": pool,
             "ranked_all": pool,
             "gated": out.get("gated", {}),
-            "ranked_all": pool,
             "pool": pool,
             "cap_bound": bool(out.get("truncated")),
         }
