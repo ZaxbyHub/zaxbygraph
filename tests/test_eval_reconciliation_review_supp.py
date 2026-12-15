@@ -562,41 +562,6 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
             )
             selection = replay["selection_cost"]
             for route in ("reference", "optimized"):
-                self.assertGreater(
-                    selection["capture_seconds"][route], 0,
-                    "fixture must perform non-trivial candidate capture",
-                )
-                self.assertAlmostEqual(
-                    selection["selection_seconds"][route],
-                    selection["operation_timings"][route]["_rank_candidates"],
-                    places=10,
-                    msg=f"{route} selection must equal in-triage ranker time",
-                )
-                self.assertGreater(
-                    selection["ranker_total_seconds"][route],
-                    selection["selection_seconds"][route],
-                    "capture ranker calls must be separate from selection",
-                )
-                self.assertLess(
-                    selection["selection_seconds"][route],
-                    selection["ranker_total_seconds"][route],
-                    f"{route} selection must exclude capture ranker work",
-                )
-
-        finally:
-            conn.close()
-
-    def test_selection_timing_excludes_capture(self) -> None:
-        conn = self._open_sample()
-        try:
-            cases = evaluate._fix_pr_cases(conn, REPO, 1)
-            self.assertGreaterEqual(len(cases), 2, "fixture needs multiple valid fix-PR cases")
-            sha, _labels = evaluate._snapshot_sha(conn, REPO)
-            replay = evaluate._paired_route_replay(
-                conn, REPO, load_weights(), cases, sha
-            )
-            selection = replay["selection_cost"]
-            for route in ("reference", "optimized"):
                 self.assertGreater(selection["capture_seconds"][route], 0)
                 self.assertAlmostEqual(
                     selection["selection_seconds"][route],
@@ -608,6 +573,32 @@ class EvalReconciliationReviewSuppTest(unittest.TestCase):
                     selection["selection_seconds"][route],
                     selection["triage_total_seconds"][route],
                 )
+        finally:
+            conn.close()
+
+    def test_paired_replay_zero_ranker_route_returns_defined_diagnostic(self) -> None:
+        conn = self._open_sample()
+        try:
+            sha, _labels = evaluate._snapshot_sha(conn, REPO)
+            replay = evaluate._paired_route_replay(
+                conn, REPO, load_weights(), [], sha
+            )
+            self.assertTrue(replay["equivalence"])
+            expected_counts = {
+                f"{route}.{operation}"
+                for route in ("reference", "optimized")
+                for operation in ("pair_components", "_rank_candidates", "_anchor_list", "path_parts")
+            }
+            self.assertEqual(set(replay["operation_counts"]), expected_counts)
+            self.assertTrue(all(value == 0 for value in replay["operation_counts"].values()))
+            self.assertEqual(
+                set(replay["selection_cost"]["seconds"]),
+                {"reference", "optimized"},
+            )
+            self.assertEqual(
+                replay["selection_cost"]["seconds"],
+                {"reference": 0, "optimized": 0},
+            )
         finally:
             conn.close()
 

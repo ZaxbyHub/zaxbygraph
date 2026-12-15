@@ -1406,13 +1406,29 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
     route_results: dict[str, dict[int, list[dict]]] = {"reference": {}, "optimized": {}}
     candidate_results: dict[str, dict[int, list[list[dict]]]] = {"reference": {}, "optimized": {}}
     route_order = ["reference", "optimized"]
+    for route in route_order:
+        operation_counts.update({
+            f"{route}.{operation}": 0
+            for operation in ("pair_components", "_rank_candidates", "_anchor_list", "path_parts")
+        })
+        operation_timings[route] = {
+            operation: 0.0
+            for operation in ("pair_components", "_rank_candidates", "_anchor_list", "path_parts")
+        }
+        measured_selection_timings[route] = 0.0
+        route_timings[route] = 0.0
+        triage_total_timings[route] = 0.0
+        capture_timings[route] = 0.0
+        reverse_timings[route] = 0.0
+        enrichment_timings[route] = 0.0
+        instrumentation_overhead[route] = 0.0
+        row_counts[route] = 0
     derive_digest = hashlib.sha256(json.dumps(weights, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
     triage_digest = hashlib.sha256(json.dumps(derive.TRIAGE_DEFAULTS, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
     config_digest = {"derive": derive_digest, "triage": triage_digest}
     for route in route_order:
         capture_elapsed = 0.0
         capture_ranker_elapsed = 0.0
-        selection_ranker_elapsed = 0.0
         row_elapsed = 0.0
         selection_elapsed = 0.0
         triage_total_elapsed = 0.0
@@ -1426,7 +1442,7 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
         capture_mode = {"active": False}
         def wrap(name, function):
             def counted(*args, **kwargs):
-                nonlocal capture_ranker_elapsed, selection_elapsed, selection_ranker_elapsed
+                nonlocal capture_ranker_elapsed, selection_elapsed
                 started = time.perf_counter()
                 try:
                     value = function(*args, **kwargs)
@@ -1439,7 +1455,6 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
                         operation_timings[route][name] += elapsed
                         if name == "_rank_candidates" and selection_active:
                             selection_elapsed += elapsed
-                            selection_ranker_elapsed += elapsed
                     counts[name] += 1
                 if name == "_rank_candidates" and current_pr is not None and isinstance(value, list):
                     candidate_results[route].setdefault(current_pr, []).append(value)
@@ -1447,7 +1462,7 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
             return counted
         def wrap_reference(name, function):
             def counted(*args, **kwargs):
-                nonlocal capture_ranker_elapsed, selection_elapsed, selection_ranker_elapsed
+                nonlocal capture_ranker_elapsed, selection_elapsed
                 started = time.perf_counter()
                 try:
                     value = function(*args, **kwargs)
@@ -1460,7 +1475,6 @@ def _paired_route_replay_locked(conn: sqlite3.Connection, repo: str, weights: di
                         operation_timings[route][name] += elapsed
                         if name == "_rank_candidates" and selection_active:
                             selection_elapsed += elapsed
-                            selection_ranker_elapsed += elapsed
                     counts[name] += 1
                 if name == "_rank_candidates" and current_pr is not None and isinstance(value, list):
                     candidate_results[route].setdefault(current_pr, []).append(value)
