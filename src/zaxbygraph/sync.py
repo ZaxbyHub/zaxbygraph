@@ -676,6 +676,7 @@ def _resolve_children(
 
     sections: dict[str, list[dict]] = {}
     complete: dict[str, bool] = {}
+    ordinary_rest_inventory = False
     # Issue #25: a recorded `children_complete` map rides replay bundles (the
     # reader injects all-False for legacy recordings). Its presence — not its
     # values — disables the REST fallbacks below: a recording reproduces what
@@ -846,10 +847,9 @@ def _resolve_children(
                 else:
                     sections[name] = []
             elif name == "files":
+                ordinary_rest_inventory = True
                 changed = (pull_raw or {}).get("changed_files")
-                if include_patches and name == "files":
-                    sections[name] = fetch_files()
-                elif changed or changed is None:
+                if include_patches or changed or changed is None:
                     sections[name] = fetch_files()
                 else:
                     sections[name] = []
@@ -876,7 +876,11 @@ def _resolve_children(
     if rest_files_bound is False:
         complete["files"] = False
         complete["files_inventory"] = False
-    if rest_files_bound is not None and not complete["files_inventory"]:
+    if (
+        (ordinary_rest_inventory or rest_files_bound is not None)
+        and not complete["files_inventory"]
+    ):
+        # A short or otherwise unproven REST inventory cannot establish removal.
         complete["files_union_only"] = True
     # Timeline events ride only the GraphQL bulk payload (issue #6): there is
     # deliberately NO per-item REST fallback, so a plain REST source yields
@@ -1610,6 +1614,7 @@ def _retry_torn_pending(
             jsonl_handle, n, row, pull_raw,
             issue_comments, review_comments, reviews, files, timeline,
             links, links_incomplete, pr_commits, children_complete,
+            include_patches=include_patches,
         )
         clear_pending(conn, repo, [n], "torn")
         seen_numbers.add(n)
@@ -1762,12 +1767,14 @@ def _write_item_bundle(
     issue_comments: object,
     review_comments: object,
     reviews: object,
-    files: object,
+    files: list[dict],
     timeline: object,
     links: object,
     links_incomplete: object,
     pr_commits: object,
     children_complete: object,
+    *,
+    include_patches: bool,
 ) -> None:
     """One replayable item_bundle from the listing loop or torn-pending retry.
 
@@ -1777,7 +1784,12 @@ def _write_item_bundle(
     number (GraphQL-shaped) is stamped on the bundle copy only — the raw
     dicts stay untouched so raw_json reproduces byte-identically. File rows
     include reconciled rename evidence and the retained markers used by storage.
+    The recording follows the same patch opt-in as the store.
     """
+    if handle is None:
+        return
+    if not include_patches:
+        files = [{key: value for key, value in rec.items() if key != "patch"} for rec in files]
     pull_for_bundle = pull_raw
     if isinstance(pull_for_bundle, dict) and "number" not in pull_for_bundle:
         pull_for_bundle = {**pull_for_bundle, "number": number}
@@ -2706,7 +2718,7 @@ def sync_repo(
                             jsonl_handle, number, list_raw, pull_raw,
                             issue_comments, review_comments, reviews, files,
                             timeline, links, links_incomplete, pr_commits,
-                            children_complete,
+                            children_complete, include_patches=include_patches,
                         )
                 # Pass-loop control (issue #65 AC1): this pass is done. A
                 # targeted refresh is one walk and never re-drains; otherwise

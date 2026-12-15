@@ -475,37 +475,45 @@ class TornSidecarBundleTests(TempDBTest):
     every other ingested item writes."""
 
     def test_resolved_torn_item_reaches_the_sidecar(self) -> None:
+        self._assert_torn_sidecar_patch(include_patches=False)
+
+    def test_resolved_torn_item_records_opted_in_patch(self) -> None:
+        self._assert_torn_sidecar_patch(include_patches=True)
+
+    def _assert_torn_sidecar_patch(self, *, include_patches: bool) -> None:
+        from fixtures import pr_file
         from test_sync_integrity import _TornPullSource, _dated_pull
 
+        patch = "@@ -0,0 +1 @@\n+fixture only"
         src = _TornPullSource()
         src.add_pr(
             issue(8, title="p8", kind="pr", state="open",
                   updated_at=ts(80), comments=0),
-            _dated_pull(8, ts(120), ts(45)), files=[],
+            dict(_dated_pull(8, ts(120), ts(45)), changed_files=1),
+            files=[dict(pr_file("module.py"), patch=patch)],
         )
         src.add_pr(
             issue(9, title="p9", kind="pr", state="closed",
                   updated_at=ts(130), comments=0),
             _dated_pull(9, ts(125), ts(125)), files=[],
         )
-        self.src = src
         with tempfile.TemporaryDirectory() as tmp:
             sidecar = Path(tmp) / "sidecar"
-            sync_repo(self.conn, self.src, REPO, jsonl_path=sidecar)
+            sync_repo(self.conn, src, REPO, jsonl_path=sidecar, include_patches=include_patches)
             # The listing catches up for #8: the next run's pending retry
             # resolves it — that success must emit an item_bundle too.
             src.refresh[8] = [
                 issue(8, title="p8", kind="pr", state="closed",
                       updated_at=ts(125), comments=0),
             ]
-            sync_repo(self.conn, self.src, REPO, jsonl_path=sidecar)
-            lines = (sidecar / "events.jsonl").read_text(
-                encoding="utf-8").splitlines()
+            sync_repo(self.conn, src, REPO, jsonl_path=sidecar, include_patches=include_patches)
+            records = (
+                json.loads(line)
+                for line in (sidecar / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            )
             bundled = [
-                json.loads(ln)["payload"]["number"]
-                for ln in lines
-                if json.loads(ln)["resource"] == "item_bundle"
-                and json.loads(ln)["payload"].get("number") == 8
+                record["payload"] for record in records
+                if record["resource"] == "item_bundle" and record["payload"]["number"] == 8
             ]
             self.assertEqual(
                 len(bundled), 1,
@@ -513,6 +521,12 @@ class TornSidecarBundleTests(TempDBTest):
                 "events.jsonl — the old success path committed the row and "
                 "cleared pending without writing a bundle (PR #76 review "
                 "PRR-011)")
+            file, = bundled[0]["files"]
+            self.assertEqual(file["filename"], "module.py")
+            if include_patches:
+                self.assertEqual(file["patch"], patch)
+            else:
+                self.assertNotIn("patch", file)
 
 
 class ResumedFullRunsDeletionOracleTests(TempDBTest):
