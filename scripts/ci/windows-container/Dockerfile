@@ -2,8 +2,8 @@ ARG PYTHON_IMAGE
 FROM ${PYTHON_IMAGE}
 SHELL ["powershell", "-NoLogo", "-NoProfile", "-Command", "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue';"]
 
-ARG MINGIT_URL=https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/MinGit-2.56.1-busybox-64-bit.zip
-ARG MINGIT_SHA256=baa40c1b8d5897826f47c2b819156553b89833bc52cb42cdfca7d1f0faeed34a
+ARG MINGIT_URL=https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/MinGit-2.56.1-64-bit.zip
+ARG MINGIT_SHA256=4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd
 RUN Invoke-WebRequest -Uri $env:MINGIT_URL -OutFile C:\Windows\Temp\mingit.zip; \
     if ((Get-FileHash -Algorithm SHA256 C:\Windows\Temp\mingit.zip).Hash.ToLowerInvariant() -ne $env:MINGIT_SHA256.ToLowerInvariant()) { throw 'MinGit digest mismatch' }; \
     New-Item -ItemType Directory -Force C:\Tools\MinGit | Out-Null; \
@@ -12,7 +12,8 @@ RUN Invoke-WebRequest -Uri $env:MINGIT_URL -OutFile C:\Windows\Temp\mingit.zip; 
 
 WORKDIR C:/src
 COPY . .
-RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' | Out-Null; \
+RUN if (Test-Path -LiteralPath C:\src\.git) { throw 'Git metadata entered the image build context' }; \
+    icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' | Out-Null; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     python -m venv C:\venv; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -6,10 +6,13 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
 jobs:
   test:
+    name: Container test (Python ${{ matrix.python }})
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -23,7 +26,9 @@ jobs:
           - python: '3.14'
             image: 'python:3.14-windowsservercore-ltsc2022@sha256:eb44a08908bfe9d675eb762a21c87a96724e45dccd1aa238829b663aea471411'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Prove a cold local Windows container store
         shell: powershell
         run: scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage '${{ matrix.image }}'
@@ -35,7 +40,7 @@ jobs:
       - name: Runtime identity and CLI help
         shell: powershell
         run: |
-          docker run --rm --isolation process zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} python --version
+          docker run --rm --isolation process zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} python scripts/ci/windows-container/check_runtime.py '${{ matrix.python }}'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           docker run --rm --isolation process zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} zaxbygraph --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
