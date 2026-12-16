@@ -1254,6 +1254,20 @@ envelope inside the tool result text, structured errors included.
 zaxbygraph mcp [--stale-seconds N]
 ```
 
+MCP readers can opt into SQLite memory-mapped I/O with
+`ZAXBYGRAPH_MCP_MMAP_SIZE` (bytes) and request a per-connection page-cache
+size with `ZAXBYGRAPH_MCP_CACHE_KIB` (KiB). Unset variables preserve SQLite's
+defaults. Both accept decimal integers starting at zero, up to 2^63−1 and
+2^31−1 respectively. Zero requests a zero setting. SQLite may cap or disable
+mapping, depending on the runtime. Each tuned connection closes after its
+read. The settings apply to MCP tools that use the ordinary graph reader.
+
+Snapshot pull ensures the current covering indexes on the staged database
+before replacing the local store. An existing store missing the indexes
+acquires them on its next successful writable initialization. Building them
+on a large store can take longer than the existing five-second wait available
+to a competing writer.
+
 - **Tools** (22, sorted): `brief`, `bundle`, `changes`, `churn`, `claim`, `claims`,
   `file_history`, `get_item`, `graph_status`, `open_items`, `path`,
   `pr_guard`, `pr_overlap`, `related`, `release`, `resolve_ref`, `search`,

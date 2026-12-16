@@ -50,6 +50,7 @@ from pathlib import Path
 
 from zaxbygraph import __version__
 from zaxbygraph import changes
+from zaxbygraph.db import _MAX_SQLITE_CACHE_KIB, _MAX_SQLITE_MMAP_BYTES
 from zaxbygraph.cli import (
     _brief_batch_query,
     _brief_query,
@@ -751,19 +752,47 @@ def _resolve_target(arguments: dict, ctx) -> tuple[str, Path]:
     return slug, db_path
 
 
+def _open_mcp_reader(slug: str, db_path: Path) -> sqlite3.Connection:
+    settings: dict[str, int] = {}
+    for variable, option, maximum in (
+        ("ZAXBYGRAPH_MCP_MMAP_SIZE", "mmap_size", _MAX_SQLITE_MMAP_BYTES),
+        ("ZAXBYGRAPH_MCP_CACHE_KIB", "cache_kib", _MAX_SQLITE_CACHE_KIB),
+    ):
+        raw = os.environ.get(variable)
+        if raw is None:
+            continue
+        try:
+            value = int(raw) if raw.isascii() and raw.isdecimal() else -1
+        except ValueError:
+            value = -1
+        if not 0 <= value <= maximum:
+            raise ToolError(
+                "config_error",
+                f"{variable} must be an integer from 0 through {maximum}",
+                slug=slug,
+                db_path=db_path,
+            )
+        settings[option] = value
+    return open_existing(db_path, **settings)
+
+
+def _unreadable_corpus_error(slug: str, db_path: Path, exc: sqlite3.DatabaseError) -> ToolError:
+    return ToolError(
+        "runtime",
+        f"{db_path} is not a zaxbygraph database: {exc}",
+        hint="run zaxbygraph sync to create or repair the graph",
+        slug=slug,
+        db_path=db_path,
+    )
+
+
 def _open_corpus(
     slug: str, db_path: Path, *, allow_uninitialized: bool = False
 ) -> sqlite3.Connection:
     """Read-only connection with the CLI's corpus guards, mapped to
     ToolError (never creates a file or directory)."""
     try:
-        conn = open_existing(db_path)
-        # Issues #92/#93 AC4: capture the store's freshness WHILE the
-        # connection is open, so a later failure in this call reports it
-        # without reopening (recorded only when this call resolved the
-        # identity itself; a concurrent session's state is its own).
-        if getattr(_CALL_STATE, "resolved", False) and _CALL_STATE.slug == slug:
-            _CALL_STATE.freshness = _freshness(conn, slug)
+        conn = _open_mcp_reader(slug, db_path)
     except FileNotFoundError:
         raise ToolError(
             "no_corpus",
@@ -783,19 +812,23 @@ def _open_corpus(
             slug=slug,
             db_path=db_path,
         ) from None
+    except sqlite3.DatabaseError as exc:
+        # SQLite puts the primary result code in the low byte of an extended code.
+        primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        if primary_code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            raise _unreadable_corpus_error(slug, db_path, exc) from exc
+        raise ToolError("runtime", str(exc), slug=slug, db_path=db_path) from exc
     try:
         try:
+            # Cache freshness for this call's resolved corpus while its
+            # read connection is open, including when a later check fails.
+            if getattr(_CALL_STATE, "resolved", False) and _CALL_STATE.slug == slug:
+                _CALL_STATE.freshness = _freshness(conn, slug)
             row = conn.execute(
                 "SELECT repo FROM sync_state WHERE lower(repo) = ?", (slug,)
             ).fetchone()
         except sqlite3.DatabaseError as exc:
-            raise ToolError(
-                "runtime",
-                f"{db_path} is not a zaxbygraph database: {exc}",
-                hint="run zaxbygraph sync to create or repair the graph",
-                slug=slug,
-                db_path=db_path,
-            ) from exc
+            raise _unreadable_corpus_error(slug, db_path, exc) from exc
         if row is not None:
             if row["repo"] != slug:
                 raise ToolError(
@@ -1421,7 +1454,7 @@ def _tool_resolve_ref(arguments: dict, ctx) -> dict:
             if canonical_path is not None and opened_path == canonical_path:
                 source_host = None
     try:
-        conn = open_existing(db_path)
+        conn = _open_mcp_reader(slug, db_path)
     except FileNotFoundError:
         raise ToolError(
             "no_corpus", f"no corpus for {slug}",

@@ -226,7 +226,13 @@ def connect_readonly_query(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def open_existing(db_path: Path) -> sqlite3.Connection:
+_MAX_SQLITE_MMAP_BYTES = (1 << 63) - 1
+_MAX_SQLITE_CACHE_KIB = (1 << 31) - 1
+
+
+def open_existing(
+    db_path: Path, *, mmap_size: int | None = None, cache_kib: int | None = None
+) -> sqlite3.Connection:
     """Open an existing graph read-only; NEVER create anything (issue #2).
 
     Read commands route through this. mode=ro cannot create the file, and
@@ -238,18 +244,30 @@ def open_existing(db_path: Path) -> sqlite3.Connection:
     SQLite-floor guard or the FTS5 probe (issue #31 AC2) when the runtime
     cannot serve the corpus, and a corrupt file surfaces as
     sqlite3.DatabaseError from the first statement.
+
+    Optional mmap bytes and cache kibibytes apply to this connection only.
     """
+    for name, value, maximum in (
+        ("mmap_size", mmap_size, _MAX_SQLITE_MMAP_BYTES),
+        ("cache_kib", cache_kib, _MAX_SQLITE_CACHE_KIB),
+    ):
+        if value is not None and (type(value) is not int or not 0 <= value <= maximum):
+            raise ValueError(f"{name} must be an integer from 0 through {maximum}")
     if not db_path.exists():
         raise FileNotFoundError(f"database not found: {db_path}")
     assert_sqlite_supported()
     conn = sqlite3.connect(_readonly_uri(db_path), uri=True)
-    conn.row_factory = sqlite3.Row
     try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        if mmap_size is not None:
+            conn.execute(f"PRAGMA main.mmap_size = {mmap_size}").close()
+        if cache_kib is not None:
+            conn.execute(f"PRAGMA main.cache_size = {-cache_kib}").close()
         assert_fts5_available(conn)
     except BaseException:
         conn.close()
         raise
-    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
@@ -2279,6 +2297,16 @@ def init_schema(conn: sqlite3.Connection) -> None:
     # freshly-created indexes.  This v13 convergence is intentionally
     # post-chain so unreleased intermediate v13 stores gain the same shape.
     _ensure_actor_discovery_indexes(conn)
+    # These plans are available on the first writable open, including when
+    # the migration chain has rebuilt the edges table.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_edges_item_relation_cover "
+        "ON edges(repo, rel, src_type, dst_type, src_id, dst_id) "
+        "WHERE src_type = 'item' AND dst_type = 'item'"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pr_files_repo_path_cover ON pr_files(repo, path)"
+    )
     conn.commit()
     # v12 shape convergence for a store stamped 12 by an INTERMEDIATE build
     # of this same unreleased slot: that build's CREATE TABLE IF NOT EXISTS

@@ -1269,6 +1269,7 @@ class MigrationTests(unittest.TestCase):
                 "idx_edges_actor_dst_lookup",
                 "idx_edges_actor_src_lookup",
                 "idx_edges_dst",
+                "idx_edges_item_relation_cover",
                 "idx_edges_rel",
                 "idx_edges_repo_rel_dst",
                 "idx_edges_src",
