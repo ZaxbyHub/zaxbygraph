@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from functools import wraps
 import sqlite3
 
-from zaxbygraph.db import _column_exists
+from zaxbygraph.db import _column_exists, _index_exists
 
 
 # Two names per rename leave room for the repository parameter even on a
@@ -74,20 +74,25 @@ class Renames:
         has_retained_observations = has_file_observation_retained(conn)
         current = " AND f.file_observation_retained=0" if has_retained_observations else ""
         rename_rows = (
-            " FROM pr_files f JOIN items i ON i.repo=f.repo AND i.number=f.number"
+            " JOIN items i ON i.repo=f.repo AND i.number=f.number"
             " WHERE f.repo=? AND f.status='renamed' AND i.kind='pr'"
         )
 
         rows = conn.execute(
             "SELECT f.path, f.previous_path, i.base_ref, i.merged_at, i.number,"
-            " f.previous_path_retained" + rename_rows + current + " LIMIT ?",
+            " f.previous_path_retained FROM pr_files f" + rename_rows + current + " LIMIT ?",
             (repo, _MAX_RENAMES + 1),
         ).fetchall()
         if has_retained_observations:
             # Historical observations can explain unresolved paths but never
             # create traversal events or consume current path placeholders.
+            # In migrated stores, keep ORDER BY from selecting the full file index.
+            rename_index = (
+                " INDEXED BY idx_pr_files_renames"
+                if _index_exists(conn, "idx_pr_files_renames") else ""
+            )
             historical = conn.execute(
-                "SELECT f.path, f.previous_path" + rename_rows +
+                "SELECT f.path, f.previous_path FROM pr_files f" + rename_index + rename_rows +
                 " AND f.file_observation_retained=1 ORDER BY f.number, f.path LIMIT ?",
                 (repo, _MAX_RETAINED_RENAMES + 1),
             ).fetchall()

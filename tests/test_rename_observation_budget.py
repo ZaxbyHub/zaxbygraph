@@ -3,9 +3,40 @@
 from fixtures import REPO, TempDBTest
 from test_rename_chain_queries import _file, _record_pr
 from zaxbygraph import derive, query
+from zaxbygraph.renames import Renames
 
 
 class RenameObservationBudgetTests(TempDBTest):
+    def test_retained_lookup_work_does_not_grow_with_ordinary_files(self) -> None:
+        _record_pr(self.conn, REPO, 901, 10, [_file("literal.py")])
+
+        def rename_lookup_work() -> int:
+            steps = 0
+
+            def progress() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            self.conn.set_progress_handler(progress, 100)
+            try:
+                renames = Renames(self.conn, REPO)
+            finally:
+                self.conn.set_progress_handler(None, 0)
+            self.assertFalse(renames.retained)
+            self.assertFalse(renames.limited)
+            return steps
+
+        initial_work = rename_lookup_work()
+        self.conn.executemany(
+            "INSERT INTO pr_files(repo, number, path, status) VALUES (?, ?, ?, 'modified')",
+            ((REPO, 901, f"ordinary-{n}.py") for n in range(10_000)),
+        )
+        self.conn.commit()
+
+        # Allow for differences in SQLite bytecode without relying on wall time.
+        self.assertLessEqual(rename_lookup_work(), initial_work + 10)
+
     def seed_histories(self, retained_count: int) -> None:
         _record_pr(self.conn, REPO, 901, 10, [_file("before.py"), _file("literal.py")])
         _record_pr(
@@ -38,6 +69,15 @@ class RenameObservationBudgetTests(TempDBTest):
         self.assertEqual(historical["rename_lineage"]["witnesses"], [])
         self.assertFalse(historical["rename_lineage"]["limited"])
 
+    def test_retained_diagnostics_remain_available_without_rename_index(self) -> None:
+        self.seed_histories(1)
+        self.conn.execute("DROP INDEX idx_pr_files_renames")
+
+        historical = query.file_history(self.conn, "historical-000.py", repo=REPO)
+        self.assertTrue(historical["rename_lineage"]["retained"])
+        self.assertTrue(historical["rename_lineage"]["unresolved"])
+        self.assertFalse(historical["rename_lineage"]["limited"])
+
     def test_diagnostic_overflow_reports_limits_without_disabling_lineage(self) -> None:
         self.seed_histories(401)
 
@@ -52,6 +92,9 @@ class RenameObservationBudgetTests(TempDBTest):
         historical = query.file_history(self.conn, "historical-400.py", repo=REPO)
         self.assertTrue(historical["entries"][0]["file_observation_retained"])
         self.assertTrue(historical["rename_lineage"]["limited"])
+        self.assertFalse(historical["rename_lineage"]["retained"])
+        self.assertFalse(historical["rename_lineage"]["unresolved"])
+        self.assertEqual(historical["rename_lineage"]["witnesses"], [])
 
         churn = {row["path"]: row for row in query.churn(self.conn, repo=REPO)}
         self.assertTrue(churn["after.py"]["rename_lineage"]["limited"])
