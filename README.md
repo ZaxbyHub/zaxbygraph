@@ -1262,9 +1262,11 @@ defaults. Both accept decimal integers starting at zero, up to 2^63−1 and
 mapping, depending on the runtime. Each tuned connection closes after its
 read. The settings apply to MCP tools that use the ordinary graph reader.
 
-A pulled snapshot acquires the current covering indexes on its next writable
-open. Building them on a large store can take longer than the existing
-five-second wait available to a competing writer.
+Snapshot pull ensures the current covering indexes on the staged database
+before replacing the local store. An existing store missing the indexes
+acquires them on its next successful writable initialization. Building them
+on a large store can take longer than the existing five-second wait available
+to a competing writer.
 
 - **Tools** (22, sorted): `brief`, `bundle`, `changes`, `churn`, `claim`, `claims`,
   `file_history`, `get_item`, `graph_status`, `open_items`, `path`,

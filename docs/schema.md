@@ -679,8 +679,10 @@ After the migration chain, writable initialization ensures
 `idx_edges_item_relation_cover` for item-to-item relation lookups and
 `idx_pr_files_repo_path_cover` for distinct path reads. This ordering keeps
 the covering indexes available on the first write after a table rebuild.
-A pulled snapshot acquires them on its next writable open. The initial build
-can take longer than the five-second busy timeout used by competing writers.
+Snapshot pull runs writable initialization on the staged database before
+replacing the local store. Existing stores missing the indexes acquire them
+on their next successful writable initialization. The initial build can take
+longer than the five-second busy timeout used by competing writers.
 
 The ordinary MCP read opener optionally applies a connection-local
 `main.mmap_size` limit and `main.cache_size` setting. See the README for

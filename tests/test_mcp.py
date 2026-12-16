@@ -60,10 +60,12 @@ import io
 import json
 import os
 import queue
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -539,6 +541,49 @@ class McpErrorTests(unittest.TestCase):
         self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self._td.cleanup)
         self.root = Path(self._td.name)
+
+    def test_corrupt_store_retains_repair_hint_with_cache_tuning(self) -> None:
+        db = self.root / "history.db"
+        db.write_bytes(b"not a SQLite store\n" * 64)
+        pin_env_for(self, self.root, db=db)
+
+        with patch.dict(os.environ):
+            os.environ.pop("ZAXBYGRAPH_MCP_MMAP_SIZE", None)
+            os.environ.pop("ZAXBYGRAPH_MCP_CACHE_KIB", None)
+            session = McpSession(self, cwd=str(self.root))
+            self.addCleanup(session.stop)
+            session.initialize()
+            for cache_kib in (None, "137"):
+                with self.subTest(cache_kib=cache_kib):
+                    if cache_kib is not None:
+                        os.environ["ZAXBYGRAPH_MCP_CACHE_KIB"] = cache_kib
+                    response = session.call_tool("graph_status", {"repo": REPO})
+                    result, env = tool_envelope(self, response, "corrupt store")
+                    self.assertIs(result.get("isError"), True)
+                    self.assertEqual(env["error"]["code"], "runtime")
+                    self.assertEqual(
+                        env["error"].get("hint"),
+                        "run zaxbygraph sync to create or repair the graph",
+                    )
+            session.stop()
+
+    def test_unavailable_store_retains_open_error(self) -> None:
+        db = self.root / "history.db"
+        pin_env_for(self, self.root, db=db)
+        failure = sqlite3.OperationalError("database is locked")
+        failure.sqlite_errorcode = sqlite3.SQLITE_BUSY
+
+        with patch.object(mcp_server, "open_existing", side_effect=failure):
+            session = McpSession(self, cwd=str(self.root))
+            self.addCleanup(session.stop)
+            session.initialize()
+            response = session.call_tool("graph_status", {"repo": REPO})
+            result, env = tool_envelope(self, response, "locked store")
+            self.assertIs(result.get("isError"), True)
+            self.assertEqual(env["error"]["code"], "runtime")
+            self.assertEqual(env["error"]["message"], "database is locked")
+            self.assertNotIn("hint", env["error"])
+            session.stop()
 
     def test_no_corpus_and_bad_sql_are_structured_errors(self) -> None:
         # -- no corpus -----------------------------------------------------

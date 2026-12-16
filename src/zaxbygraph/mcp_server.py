@@ -776,6 +776,16 @@ def _open_mcp_reader(slug: str, db_path: Path) -> sqlite3.Connection:
     return open_existing(db_path, **settings)
 
 
+def _unreadable_corpus_error(slug: str, db_path: Path, exc: sqlite3.DatabaseError) -> ToolError:
+    return ToolError(
+        "runtime",
+        f"{db_path} is not a zaxbygraph database: {exc}",
+        hint="run zaxbygraph sync to create or repair the graph",
+        slug=slug,
+        db_path=db_path,
+    )
+
+
 def _open_corpus(
     slug: str, db_path: Path, *, allow_uninitialized: bool = False
 ) -> sqlite3.Connection:
@@ -803,6 +813,10 @@ def _open_corpus(
             db_path=db_path,
         ) from None
     except sqlite3.DatabaseError as exc:
+        # SQLite puts the primary result code in the low byte of an extended code.
+        primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        if primary_code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            raise _unreadable_corpus_error(slug, db_path, exc) from exc
         raise ToolError("runtime", str(exc), slug=slug, db_path=db_path) from exc
     try:
         try:
@@ -814,13 +828,7 @@ def _open_corpus(
                 "SELECT repo FROM sync_state WHERE lower(repo) = ?", (slug,)
             ).fetchone()
         except sqlite3.DatabaseError as exc:
-            raise ToolError(
-                "runtime",
-                f"{db_path} is not a zaxbygraph database: {exc}",
-                hint="run zaxbygraph sync to create or repair the graph",
-                slug=slug,
-                db_path=db_path,
-            ) from exc
+            raise _unreadable_corpus_error(slug, db_path, exc) from exc
         if row is not None:
             if row["repo"] != slug:
                 raise ToolError(
