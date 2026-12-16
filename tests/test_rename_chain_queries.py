@@ -35,6 +35,54 @@ def _file(path: str, *, previous: str | None = None, status: str | None = None) 
 
 
 class RenameChainQueryTests(TempDBTest):
+    def test_retained_rename_does_not_consume_current_lineage_budget(self) -> None:
+        _record_pr(self.conn, REPO, 801, 10, [_file("before.py")])
+        current = [_file("after.py", previous="before.py")]
+        current.extend(_file(f"new-{n}", previous=f"old-{n}") for n in range(399))
+        _record_pr(self.conn, REPO, 802, 20, current)
+        _record_pr(
+            self.conn, REPO, 803, 30,
+            [_file("retained.py", previous="retained-origin.py")],
+        )
+        self.conn.execute(
+            "UPDATE pr_files SET file_observation_retained=1 WHERE repo=? AND number=?",
+            (REPO, 803),
+        )
+        self.conn.commit()
+
+        history = query.file_history(self.conn, "after.py", repo=REPO)
+        self.assertEqual(
+            {entry["number"] for entry in history["entries"]}, {801, 802},
+            "retained rename consumed the current-lineage budget",
+        )
+        self.assertFalse(history["rename_lineage"]["limited"])
+
+        historical = query.file_history(self.conn, "retained.py", repo=REPO)
+        self.assertTrue(historical["entries"][0]["file_observation_retained"])
+        self.assertTrue(historical["rename_lineage"]["retained"])
+        self.assertTrue(historical["rename_lineage"]["unresolved"])
+        self.assertEqual(historical["rename_lineage"]["witnesses"], [])
+
+    def test_current_rename_overflow_still_returns_literal_history(self) -> None:
+        _record_pr(self.conn, REPO, 811, 10, [_file("before.py")])
+        current = [_file("after.py", previous="before.py")]
+        current.extend(_file(f"new-{n}", previous=f"old-{n}") for n in range(400))
+        _record_pr(self.conn, REPO, 812, 20, current)
+
+        history = query.file_history(self.conn, "after.py", repo=REPO)
+        self.assertEqual([entry["number"] for entry in history["entries"]], [812])
+        self.assertTrue(history["rename_lineage"]["limited"])
+
+    def test_file_history_without_file_observation_retained_column(self) -> None:
+        _record_pr(self.conn, REPO, 821, 10, [_file("before.py")])
+        _record_pr(self.conn, REPO, 822, 20, [_file("after.py", previous="before.py")])
+        self.conn.execute("ALTER TABLE pr_files DROP COLUMN file_observation_retained")
+
+        history = query.file_history(self.conn, "after.py", repo=REPO)
+        self.assertEqual({entry["number"] for entry in history["entries"]}, {821, 822})
+        self.assertFalse(history["rename_lineage"]["limited"])
+        self.assertFalse(history["rename_lineage"]["retained"])
+
     def test_chain_is_deduplicated_across_history_churn_and_coupling(self) -> None:
         sequence = [
             (701, "A.py", None),

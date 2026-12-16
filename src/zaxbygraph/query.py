@@ -1693,11 +1693,8 @@ def churn(
                 row["rename_lineage"]["base"] = identity[1] or None
                 row["rename_lineage"]["ends_before"] = identity[2] or None
             rows.append(row)
-    elif renames.limited:
-        for row in rows:
-            row["rename_lineage"] = renames.evidence(row["path"], set())
     for row in rows:
-        if row["path"] in renames.unresolved and "rename_lineage" not in row:
+        if (renames.limited or row["path"] in renames.unresolved) and "rename_lineage" not in row:
             row["rename_lineage"] = renames.evidence(row["path"], set())
     return rows
 

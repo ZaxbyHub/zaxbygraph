@@ -9,12 +9,13 @@ from dataclasses import dataclass
 from functools import wraps
 import sqlite3
 
-from zaxbygraph.db import _column_exists
+from zaxbygraph.db import _column_exists, _index_exists
 
 
 # Two names per rename leave room for the repository parameter even on a
 # SQLite build with a 999-variable limit. Overflow keeps literal queries usable.
 _MAX_RENAMES = 400
+_MAX_RETAINED_RENAMES = 400
 _MAX_BOUNDARIES = 2400
 
 # (terminal path, branch, boundary ending this generation)
@@ -70,28 +71,40 @@ class Renames:
         if not repo or not has_previous_path(conn):
             return
 
-        current = " AND f.file_observation_retained=0" if _column_exists(conn, "pr_files", "file_observation_retained") else ""
+        has_retained_observations = has_file_observation_retained(conn)
+        current = " AND f.file_observation_retained=0" if has_retained_observations else ""
+        rename_rows = (
+            " JOIN items i ON i.repo=f.repo AND i.number=f.number"
+            " WHERE f.repo=? AND f.status='renamed' AND i.kind='pr'"
+        )
 
         rows = conn.execute(
             "SELECT f.path, f.previous_path, i.base_ref, i.merged_at, i.number,"
-            " f.previous_path_retained,"
-            + (" f.file_observation_retained" if has_file_observation_retained(conn) else " 0") +
-            " FROM pr_files f JOIN items i ON i.repo=f.repo AND i.number=f.number"
-            " WHERE f.repo=? AND f.status='renamed' AND i.kind='pr'"
-            " LIMIT ?",
+            " f.previous_path_retained FROM pr_files f" + rename_rows + current + " LIMIT ?",
             (repo, _MAX_RENAMES + 1),
         ).fetchall()
+        if has_retained_observations:
+            # Historical observations can explain unresolved paths but never
+            # create traversal events or consume current path placeholders.
+            # In migrated stores, keep ORDER BY from selecting the full file index.
+            rename_index = (
+                " INDEXED BY idx_pr_files_renames"
+                if _index_exists(conn, "idx_pr_files_renames") else ""
+            )
+            historical = conn.execute(
+                "SELECT f.path, f.previous_path FROM pr_files f" + rename_index + rename_rows +
+                " AND f.file_observation_retained=1 ORDER BY f.number, f.path LIMIT ?",
+                (repo, _MAX_RETAINED_RENAMES + 1),
+            ).fetchall()
+            self.limited = len(historical) > _MAX_RETAINED_RENAMES
+            for path, previous in historical[:_MAX_RETAINED_RENAMES]:
+                names = (path, previous) if previous else (path,)
+                self.retained.update(names)
+                self.unresolved.update(names)
         if len(rows) > _MAX_RENAMES:
             self.limited = True
             return
-        for path, previous, branch, time, number, retained, observation_retained in rows:
-            if observation_retained:
-                self.retained.add(path)
-                self.unresolved.add(path)
-                if previous:
-                    self.retained.add(previous)
-                    self.unresolved.add(previous)
-                continue
+        for path, previous, branch, time, number, retained in rows:
             if retained:
                 self.retained.add(path)
                 if previous:

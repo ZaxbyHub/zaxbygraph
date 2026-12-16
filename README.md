@@ -1100,6 +1100,11 @@ GitHub-reported renames in merged PR order within one repository and base
 branch. They stop at known path reuse or ambiguous ordering. `rename_lineage`
 shows available rename PR witnesses and reports unknown origins,
 ambiguous transitions, retained earlier origins, or query limits where applicable.
+Current lineage is bounded to 400 rename rows per repository. The resolver
+reads up to 400 retained rename observations separately for diagnostics. When
+the diagnostic cap is exceeded, `rename_lineage.limited` is true and current
+rename traversal remains available within its own limits. A false `retained`
+or `unresolved` flag can then reflect incomplete historical coverage.
 `churn` can show multiple rows for one spelling when distinct generations or
 base branches have separate evidence. Unmerged file touches stay literal.
 When GraphQL omits a former path, sync checks the PR's base and head revisions
