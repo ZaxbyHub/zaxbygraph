@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Protocol
@@ -92,6 +93,20 @@ class ListingShiftedError(RuntimeError):
     another pass over the window; nothing about the run has failed."""
 
 
+def _wire_failure(stderr: str) -> bool:
+    """Recognize interrupted reads without treating a request URL as a status."""
+    text = stderr.strip().lower().removeprefix("gh: ")
+    if text in {
+        "unexpected eof", "error reading response body: unexpected eof",
+        "tls handshake timeout", "net/http: tls handshake timeout",
+    }:
+        return True
+    return re.fullmatch(
+        r'(?:get|post) "?https?://[^"\s]+"?: (?:net/http: )?(?:tls handshake timeout|unexpected eof)',
+        text,
+    ) is not None
+
+
 def _status_from_stderr(stderr: str) -> int | None:
     text = stderr.lower()
     # Digit matches are anchored: a "404"/"403" inside a larger number (an
@@ -121,6 +136,8 @@ def _status_from_stderr(stderr: str) -> int | None:
     code = _response_status(text)
     if code is not None:
         return code if code in (401, 403, 404, 410, 429) else None
+    if _wire_failure(text):
+        return None
     if re.search(r"\b403\b", text) or "forbidden" in text:
         return 403
     if re.search(r"\b404\b", text) or "not found" in text:
@@ -141,6 +158,49 @@ def _response_status(text: str) -> int | None:
         flags=re.IGNORECASE,
     )
     return int(match.group(1)) if match else None
+
+
+class _TransientReadExhausted(GitHubError):
+    """A required read used its retry budget. Outer scopes propagate it."""
+
+    def __init__(self, exc: GitHubError) -> None:
+        super().__init__(str(exc), status=exc.status, response_status=exc.response_status)
+
+
+def _transient_read_status(exc: GitHubError) -> int | None:
+    """Return a transient HTTP status, or zero for a recognized wire failure."""
+    if isinstance(exc, _TransientReadExhausted) or exc.status == 429:
+        return None
+    status = exc.response_status or _response_status(str(exc))
+    if status is not None:
+        return status if status in (502, 503, 504) else None
+    return 0 if _wire_failure(str(exc)) else None
+
+
+class _ReadRetryBudget:
+    """Own at most two short waits for one required operation."""
+
+    def __init__(self) -> None:
+        self._delays = iter((1, 2))
+
+    def wait(self, exc: GitHubError) -> bool:
+        if _transient_read_status(exc) is None:
+            return False
+        delay = next(self._delays, None)
+        if delay is None:
+            raise _TransientReadExhausted(exc) from exc
+        time.sleep(delay)
+        return True
+
+
+def _retry_required_read(read, *args):
+    budget = _ReadRetryBudget()
+    while True:
+        try:
+            return read(*args)
+        except GitHubError as exc:
+            if not budget.wait(exc):
+                raise
 
 
 class GitHubSource(Protocol):

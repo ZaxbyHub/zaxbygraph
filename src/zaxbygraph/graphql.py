@@ -21,7 +21,11 @@ from zaxbygraph.github import (
     GitHubError,
     GitHubTransportError,
     GhApiSource,
+    _ReadRetryBudget,
+    _response_status,
+    _retry_required_read,
     _status_from_stderr,
+    _transient_read_status,
     strict_int,
 )
 
@@ -1141,7 +1145,10 @@ class GraphQLSource(GhApiSource):
                     )
                     status = 429 if rate_limited else _status_from_stderr(nonzero_err)
                     raise self._with_rate_budget(
-                        GitHubError(nonzero_err, status=status)
+                        GitHubError(
+                            nonzero_err, status=status,
+                            response_status=_response_status(nonzero_err),
+                        )
                     )
                 raise self._with_rate_budget(GitHubError(message, status=status))
         payload = data.get("data")
@@ -1187,14 +1194,41 @@ class GraphQLSource(GhApiSource):
                     kinds[number] = "pr" if "pull_request" in raw else "issue"
             chunk.append(raw)
             if len(chunk) >= GRAPHQL_CHILDREN_PAGE or self._chunk_query_len(chunk) >= _MAX_QUERY_CHARS:
-                children.update(self._fetch_children_chunk(chunk))
+                children.update(self._fetch_required_chunk(chunk))
                 chunk = []
         if chunk:
-            children.update(self._fetch_children_chunk(chunk))
+            children.update(self._fetch_required_chunk(chunk))
         for number in sorted(kinds):
             child = children.get(number)
             if child is not None and child.get("timeline_incomplete"):
                 self._complete_timeline(number, kinds[number], child)
+        return children
+
+    def _fetch_required_chunk(self, chunk: list[dict]) -> dict[int, dict]:
+        """Retry the failed chunk and split once after two gateway timeouts."""
+        budget = _ReadRetryBudget()
+        pending = [chunk]
+        split = False
+        children: dict[int, dict] = {}
+        while pending:
+            batch = pending.pop()
+            consecutive_timeouts = 0
+            while True:
+                try:
+                    children.update(self._fetch_children_chunk(batch))
+                    break
+                except GitHubError as exc:
+                    status = _transient_read_status(exc)
+                    if not budget.wait(exc):
+                        raise
+                    consecutive_timeouts = (
+                        consecutive_timeouts + 1 if status in (502, 504) else 0
+                    )
+                    if consecutive_timeouts == 2 and len(batch) > 1 and not split:
+                        middle = len(batch) // 2
+                        pending.extend((batch[middle:], batch[:middle]))
+                        split = True
+                        break
         return children
 
     def _timeline_page(self, number: int, kind: str, args: str) -> tuple[list[dict], dict]:
@@ -1214,7 +1248,7 @@ class GraphQLSource(GhApiSource):
         # way the page query degrades: the timeline section drops and the
         # retained-set/truncation flag rules apply, instead of aborting the
         # whole sync (issue #23 review round 2).
-        payload = self._graphql(query, aliases={alias: number})
+        payload = _retry_required_read(self._graphql, query, {alias: number})
         repo_payload = payload.get("repository")
         if not isinstance(repo_payload, dict):
             raise GitHubError("unexpected graphql repository payload")
