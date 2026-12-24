@@ -79,7 +79,7 @@ class _WindowTransport:
         return [deepcopy(r) for r in
                 ordered[(page - 1) * per_page:page * per_page]]
 
-    def __call__(self, path, paginate=False, _enrich_rate=True):
+    def __call__(self, path, paginate=False, _enrich_rate=True, *, expect_body=False):
         if path.startswith(f"repos/{self.repo}/issues?"):
             self.listing_requests += 1
             if self.on_request is not None:
@@ -530,7 +530,7 @@ class _ScriptedWindowsTransport:
         self.repo = repo
         self.calls = 0
 
-    def __call__(self, path, paginate=False, _enrich_rate=True):
+    def __call__(self, path, paginate=False, _enrich_rate=True, *, expect_body=False):
         if path.startswith(f"repos/{self.repo}/issues?"):
             window = self.windows[min(self.calls, len(self.windows) - 1)]
             self.calls += 1

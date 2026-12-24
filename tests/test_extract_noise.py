@@ -108,7 +108,7 @@ class _BotGraphQLSource(GraphQLSource):
         self.copilot_typed = True
         self._api = self._rest  # inject at the _api transport seam
 
-    def _rest(self, path, paginate=False, _enrich_rate=True):
+    def _rest(self, path, paginate=False, _enrich_rate=True, *, expect_body=False):
         if path.startswith(f"repos/{REPO}/issues?"):
             return [issue(n, title=f"i{n}", author=a, comments=c, updated_at=ts(n * 10)) for n, a, c in
                     ((1, "cubic-dev-ai[bot]", 0), (2, "alice", 0), (3, "bob", 1), (4, "zed", 0), (5, "dave", 1))]

@@ -98,7 +98,7 @@ class NoCorpusTests(unittest.TestCase):
 
         class _FailingSource(FakeGitHubSource):
             def list_issues(self, since):
-                raise GitHubError("HTTP 502 bad gateway", status=502)
+                raise GitHubError("HTTP 500 server error", status=500)
                 yield  # pragma: no cover - generator shape only
 
         # The store a FAILED first sync leaves: DB file + sync_state row with

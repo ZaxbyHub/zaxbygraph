@@ -235,7 +235,7 @@ def test_non_dict_element_recorded():
         source = GhApiSource("acme", "forgegate")
         page = [issue(1), "not-a-dict", issue(3)]  # short page: len < 100
 
-        def fake_api(path, paginate=False, _enrich_rate=True):
+        def fake_api(path, paginate=False, _enrich_rate=True, *, expect_body=False):
             if "/issues?" in path:      # the listing walker's page read
                 return page
             return [] if paginate else {}   # per-item children / releases

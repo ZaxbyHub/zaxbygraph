@@ -301,7 +301,7 @@ class PagedFailureSource:
             if since is not None:
                 page = [r for r in page if r.get("updated_at", "") >= since]
             yield deepcopy(page)
-        raise GitHubError("HTTP 502", status=502)
+        raise GitHubError("HTTP 500", status=500)
 
     def _unreachable(self, name: str):
         raise AssertionError(f"{name} must not be called for this fixture")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Protocol
@@ -92,6 +93,20 @@ class ListingShiftedError(RuntimeError):
     another pass over the window; nothing about the run has failed."""
 
 
+def _wire_failure(stderr: str) -> bool:
+    """Recognize interrupted reads without treating a request URL as a status."""
+    text = stderr.strip().lower().removeprefix("gh: ")
+    if text in {
+        "unexpected eof", "error reading response body: unexpected eof",
+        "tls handshake timeout", "net/http: tls handshake timeout",
+    }:
+        return True
+    return re.fullmatch(
+        r'(?:get|post) "?https?://[^"\s]+"?: (?:net/http: )?(?:tls handshake timeout|unexpected eof)',
+        text,
+    ) is not None
+
+
 def _status_from_stderr(stderr: str) -> int | None:
     text = stderr.lower()
     # Digit matches are anchored: a "404"/"403" inside a larger number (an
@@ -121,6 +136,8 @@ def _status_from_stderr(stderr: str) -> int | None:
     code = _response_status(text)
     if code is not None:
         return code if code in (401, 403, 404, 410, 429) else None
+    if _wire_failure(text):
+        return None
     if re.search(r"\b403\b", text) or "forbidden" in text:
         return 403
     if re.search(r"\b404\b", text) or "not found" in text:
@@ -143,6 +160,55 @@ def _response_status(text: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+class _EmptyReadResponse(GitHubError):
+    """A JSON read returned no response body or error detail."""
+
+
+class _TransientReadExhausted(GitHubError):
+    """A required read used its retry budget. Outer scopes propagate it."""
+
+    def __init__(self, exc: GitHubError) -> None:
+        super().__init__(str(exc), status=exc.status, response_status=exc.response_status)
+
+
+def _transient_read_status(exc: GitHubError) -> int | None:
+    """Return a transient HTTP status, or zero for a recognized wire failure."""
+    if isinstance(exc, _TransientReadExhausted) or exc.status == 429:
+        return None
+    if isinstance(exc, _EmptyReadResponse):
+        return 0
+    status = exc.response_status or _response_status(str(exc))
+    if status is not None:
+        return status if status in (502, 503, 504) else None
+    return 0 if _wire_failure(str(exc)) else None
+
+
+class _ReadRetryBudget:
+    """Own at most two short waits for one required operation."""
+
+    def __init__(self, delays: tuple[int, ...] = (1, 2)) -> None:
+        self._delays = iter(delays)
+
+    def wait(self, exc: GitHubError) -> bool:
+        if _transient_read_status(exc) is None:
+            return False
+        delay = next(self._delays, None)
+        if delay is None:
+            raise _TransientReadExhausted(exc) from exc
+        time.sleep(delay)
+        return True
+
+
+def _retry_required_read(read, *args, delays: tuple[int, ...] = (1, 2)):
+    budget = _ReadRetryBudget(delays)
+    while True:
+        try:
+            return read(*args)
+        except GitHubError as exc:
+            if not budget.wait(exc):
+                raise
+
+
 class GitHubSource(Protocol):
     def list_issues(self, since: str | None) -> Iterator[list[dict] | dict]: ...
     def get_pull(self, number: int) -> dict: ...
@@ -162,7 +228,10 @@ class GhApiSource:
         self.gh_bin = gh_bin
         self.slug = slug
 
-    def _api(self, path: str, paginate: bool = False, _enrich_rate: bool = True) -> object:
+    def _api(
+        self, path: str, paginate: bool = False, _enrich_rate: bool = True,
+        *, expect_body: bool = False,
+    ) -> object:
         if ".." in path or path.startswith(("/", "-")):
             raise GitHubError(f"refusing API path: {path!r}")
         cmd = [self.gh_bin, "api", path]
@@ -207,6 +276,10 @@ class GhApiSource:
             raise GitHubTransportError(
                 f"gh CLI could not be launched: {exc}"
             ) from exc
+        if expect_body and not proc.stdout.strip() and (
+            proc.returncode == 0 or not proc.stderr.strip()
+        ):
+            raise _EmptyReadResponse("gh api returned no response body")
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "gh api failed")
             if isinstance(err, bytes):
@@ -347,7 +420,7 @@ class GhApiSource:
             qs += f"&since={quote(str(since), safe=':-')}"
         page = 1
         while True:
-            data = self._api(f"repos/{self.slug}/issues?{qs}&page={page}")
+            data = self._api(f"repos/{self.slug}/issues?{qs}&page={page}", expect_body=True)
             if not isinstance(data, list):
                 raise GitHubError("unexpected issues payload")
             # Issue #88: yield the page AS DELIVERED. A non-dict element is a
@@ -361,7 +434,7 @@ class GhApiSource:
             # Verify this page against a fresh read before walking on: the
             # page just served is the boundary the next page's offset is
             # measured from.
-            check = self._api(f"repos/{self.slug}/issues?{qs}&page={page}")
+            check = self._api(f"repos/{self.slug}/issues?{qs}&page={page}", expect_body=True)
             if not isinstance(check, list):
                 raise GitHubError("unexpected issues payload")
             if {repr(item.get("number")) for item in check if isinstance(item, dict)} != {
@@ -425,7 +498,7 @@ class GhApiSource:
     def list_issue_comments(self, number: int) -> list[dict]:
         data = self._api(
             f"repos/{self.slug}/issues/{int(number)}/comments?per_page=100",
-            paginate=True,
+            paginate=True, expect_body=True,
         )
         return list(data) if isinstance(data, list) else []
 

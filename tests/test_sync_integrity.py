@@ -109,7 +109,7 @@ class _MovingOrderTransport:
         return [deepcopy(r) for r in
                 ordered[(page - 1) * per_page:page * per_page]]
 
-    def __call__(self, path, paginate=False, _enrich_rate=True):
+    def __call__(self, path, paginate=False, _enrich_rate=True, *, expect_body=False):
         if path.startswith(f"repos/{self.repo}/issues?"):
             self.listing_requests += 1
             if self.listing_requests == self.fire_after and not self.mutated:

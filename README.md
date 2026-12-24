@@ -768,9 +768,18 @@ roughly one listing call per 100 items plus one bulk-children query per up
 to 40 items — three to four children queries per 100-item page (four to
 five `gh` invocations total once the listing call is counted) (instead of the old
 `≈ 1 + items + 5×prs` per-item fan-out, which `--source rest` still uses). Pages are committed as they arrive: if the listing fails
-partway — 502, network, anything — every page already delivered is ingested
-with its watermark, and `last_error` is recorded, so re-running `sync`
-resumes rather than restarting.
+partway, committed items keep their watermarks. A required read retries
+HTTP 502, 503, and 504 or recognized interrupted connections after waits of
+one and two seconds. A missing response body on the listing, GraphQL
+children query, or REST issue comments is also retryable. A valid empty
+JSON result keeps its usual meaning. Listing retries resume at the inclusive
+committed watermark and renew their budget only when that watermark advances.
+
+After two consecutive HTTP 502 or 504 responses on a multi-item GraphQL
+children chunk, sync splits it once. Each half can retry once after a
+one-second wait, for at most six attempts per original chunk. Retry waits
+hold the sync lock. Optional enrichment still gets one attempt. An exhausted
+required read records `last_error` and stops the run.
 
 Rate limits are budgeted, not fatal: a core rate-limit failure with an
 exhausted budget is slept out until the reported reset (reported afterwards

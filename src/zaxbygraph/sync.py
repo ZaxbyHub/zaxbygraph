@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import time
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import TextIO
 
@@ -20,6 +21,8 @@ from zaxbygraph.github import (
     GitHubSource,
     GitHubTransportError,
     ListingShiftedError,
+    _ReadRetryBudget,
+    _retry_required_read,
     strict_int,
 )
 from zaxbygraph.graphql import GH_TIMEOUT_S
@@ -500,18 +503,21 @@ def _rate_sleep(exc: BaseException) -> None:
     time.sleep(delay)
 
 
-def _call_with_rate_retry(fn, *args):
-    """Run one fetch-layer call under the bounded sleep-until-reset loop
-    (issue #5 AC4). Raises the last error once `_MAX_RATE_WINDOWS` windows
-    have been slept through."""
-    for attempt in range(_MAX_RATE_WINDOWS + 1):
+def _call_with_rate_retry(fn, *args, retry_transient: bool = False):
+    """Keep rate-window and transient budgets at the same read boundary."""
+    windows = 0
+    budget = _ReadRetryBudget() if retry_transient else None
+    while True:
         try:
             return fn(*args)
         except GitHubError as exc:
-            if _rate_attrs(exc) is None or attempt >= _MAX_RATE_WINDOWS:
+            if _rate_attrs(exc) is not None:
+                if windows >= _MAX_RATE_WINDOWS:
+                    raise
+                windows += 1
+                _rate_sleep(exc)
+            elif budget is None or not budget.wait(exc):
                 raise
-            _rate_sleep(exc)
-    raise AssertionError("unreachable")
 
 
 class _BudgetWindow:
@@ -622,7 +628,7 @@ def _resolve_children(
     if pull_raw is None and kind == "pr" and "pull" not in list_raw and not (
         provided is not None and "pull" in provided
     ):
-        pull_raw = source.get_pull(number)
+        pull_raw = _retry_required_read(source.get_pull, number)
         rest_pull_read = True
 
     rest_files_bound = None
@@ -647,7 +653,7 @@ def _resolve_children(
         elif rest_pull_read:
             before = revision
         try:
-            files = list(source.list_pr_files(number))
+            files = list(_retry_required_read(source.list_pr_files, number))
         except GitHubError as exc:
             status = exc.status if exc.status is not None else exc.response_status
             if graph_pull and status in (404, 410):
@@ -721,15 +727,20 @@ def _resolve_children(
             revision = _file_revision(pull_raw)
             rest_only = provided_flagged and revision is None
             rest_files = []
+            read_pull = source.get_pull
+            read_files = source.list_pr_files
+            if provided_flagged:
+                read_pull = partial(_retry_required_read, read_pull)
+                read_files = partial(_retry_required_read, read_files)
             rest_pull = None
             try:
                 revision_matches = False
                 if revision is not None or rest_only:
-                    rest_pull = source.get_pull(number)
+                    rest_pull = read_pull(number)
                     rest_revision = _file_revision(rest_pull)
                     if rest_revision is not None and (rest_only or rest_revision == revision):
-                        rest_files = list(source.list_pr_files(number))
-                        revision_matches = _file_revision(source.get_pull(number)) == rest_revision
+                        rest_files = list(read_files(number))
+                        revision_matches = _file_revision(read_pull(number)) == rest_revision
                 if not revision_matches:
                     if provided_flagged:
                         raise SyncError(f"PR #{number} file continuation: revision could not be verified")
@@ -821,7 +832,10 @@ def _resolve_children(
                 sections[name] = fetch_files()
                 complete[name] = False
             elif list_raw.get(f"{name}_incomplete"):
-                sections[name] = fetch_files() if name == "files" else list(getattr(source, fallback_name)(number))
+                sections[name] = (
+                    fetch_files() if name == "files"
+                    else list(_retry_required_read(getattr(source, fallback_name), number))
+                )
                 complete[name] = False
             else:
                 sections[name] = list(list_raw[name] or [])
@@ -831,7 +845,10 @@ def _resolve_children(
                 sections[name] = fetch_files()
                 complete[name] = False
             elif provided_flagged:
-                sections[name] = fetch_files() if name == "files" else list(getattr(source, fallback_name)(number))
+                sections[name] = (
+                    fetch_files() if name == "files"
+                    else list(_retry_required_read(getattr(source, fallback_name), number))
+                )
                 complete[name] = False
             else:
                 sections[name] = list(provided_section or [])
@@ -845,7 +862,7 @@ def _resolve_children(
         elif kind == "pr" or name == "issue_comments":
             if name == "issue_comments":
                 if list_raw.get("comments"):
-                    sections[name] = list(source.list_issue_comments(number))
+                    sections[name] = list(_retry_required_read(source.list_issue_comments, number))
                 else:
                     sections[name] = []
             elif name == "files":
@@ -856,7 +873,7 @@ def _resolve_children(
                 else:
                     sections[name] = []
             else:
-                sections[name] = list(getattr(source, fallback_name)(number))
+                sections[name] = list(_retry_required_read(getattr(source, fallback_name), number))
             complete[name] = False
         else:
             sections[name] = []
@@ -1211,6 +1228,18 @@ def _number_of(raw: object) -> int | None:
     return None
 
 
+def _targeted_listing(source: GitHubSource):
+    """Restart a fallback listing without changing the targeted run's floor."""
+    budget = _ReadRetryBudget()
+    while True:
+        try:
+            yield from source.list_issues(None)
+            return
+        except GitHubError as exc:
+            if not budget.wait(exc):
+                raise
+
+
 def _numbered_payloads(
     conn: sqlite3.Connection,
     source: GitHubSource,
@@ -1232,7 +1261,7 @@ def _numbered_payloads(
     it are still found - filtered per page to the requested numbers."""
     getter = getattr(source, "get_issues", None)
     if callable(getter):
-        results = _call_with_rate_retry(getter, sorted(wanted)) or {}
+        results = _call_with_rate_retry(getter, sorted(wanted), retry_transient=True) or {}
         # Repository reachability (issue #66 AC5): when EVERY requested
         # number answers 404/410, either the repository itself is
         # unreadable (private, renamed, deleted) or every requested item is
@@ -1324,7 +1353,7 @@ def _numbered_payloads(
         return
     found: set[int] = set()
     malformed_seen = False
-    for page in source.list_issues(None):
+    for page in _targeted_listing(source):
         batch = []
         for raw in _batch(page):
             number = _number_of(raw)
@@ -1415,7 +1444,7 @@ def _resolve_torn_row(source: GitHubSource, list_raw: dict, pull_ts: str) -> dic
         return None
     current: dict | None = None
     for _ in range(_MAX_ITEM_REFRESHES):
-        results = _call_with_rate_retry(getter, [number]) or {}
+        results = _call_with_rate_retry(getter, [number], retry_transient=True) or {}
         entry = results.get(number)
         row = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
             entry if isinstance(entry, dict) else None
@@ -1467,7 +1496,7 @@ def _retry_torn_pending(
     ingested = 0
     malformed_seen = False
     for n in numbers:
-        results = _call_with_rate_retry(getter, [n]) or {}
+        results = _call_with_rate_retry(getter, [n], retry_transient=True) or {}
         entry = results.get(n)
         row = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
             entry if isinstance(entry, dict) else None
@@ -1651,8 +1680,8 @@ def _call_deletion_checker(checker, candidates, corroborator):
     except (TypeError, ValueError):
         takes_witness = False
     if takes_witness:
-        return _call_with_rate_retry(checker, candidates, corroborator)
-    return _call_with_rate_retry(checker, candidates)
+        return _call_with_rate_retry(checker, candidates, corroborator, retry_transient=True)
+    return _call_with_rate_retry(checker, candidates, retry_transient=True)
 
 
 def _deletion_pass(
@@ -2260,6 +2289,7 @@ def sync_repo(
         # new pass resets it to the run's floor so the pass loop's
         # completeness argument (re-walk the whole window) still holds.
         walk_since = since
+        listing_retries = _ReadRetryBudget()
         while True:
             try:
                 # Proactive floor check (issue #5 AC4 "reaches the floor"):
@@ -2316,7 +2346,7 @@ def sync_repo(
                         )
                     ):
                         try:
-                            provided_map = fetch(child_batch) or {}
+                            provided_map = _retry_required_read(fetch, child_batch) or {}
                         except GitHubError as exc:
                             if _rate_attrs(exc) is not None:
                                 raise  # a window: the attempt loop sleeps it out
@@ -2738,7 +2768,8 @@ def sync_repo(
                 pass_numbers = set()
                 prev_pass_counts = pass_counts
                 pass_counts = {}
-                attempts = 0  # a fresh pass gets its own rate-window budget
+                attempts = 0  # a fresh pass gets its own retry budgets
+                listing_retries = _ReadRetryBudget()
                 walk_since = since  # ...and re-walks from the run's floor
                 continue
             except ListingShiftedError:
@@ -2754,30 +2785,34 @@ def sync_repo(
                 prev_pass_counts = pass_counts
                 pass_counts = {}
                 attempts = 0
+                listing_retries = _ReadRetryBudget()
                 walk_since = since
                 continue
             except GitHubError as exc:
                 window = _rate_attrs(exc)
-                if window is None or attempts >= _MAX_RATE_WINDOWS:
+                if window is not None:
+                    if attempts >= _MAX_RATE_WINDOWS:
+                        raise
+                    rate_window = window
+                    attempts += 1
+                    _rate_sleep(exc)
+                elif not listing_interrupted:
                     raise
-                # This error was retried and the next walk will establish
-                # coverage again. Do not let a later non-listing failure pin
-                # a floor for an interruption that already recovered.
-                listing_interrupted = False
-                rate_window = window
-                attempts += 1
-                _rate_sleep(exc)
-                # Resume the interrupted walk from the watermark the items
-                # committed so far have already advanced to (issue #65 AC2) —
-                # never from the run-start binding, which would re-list
-                # everything the pass already delivered. The pass loop resets
-                # walk_since to the run floor on the next pass.
+
+                # Renew the transient budget only on durable forward progress.
+                # Replaying an inclusive boundary row cannot prolong a failure.
                 if numbers is None:
                     committed_since = _committed_watermark(conn, repo)
                     if committed_since is not None and (
                         walk_since is None or committed_since > walk_since
                     ):
                         walk_since = committed_since
+                        listing_retries = _ReadRetryBudget()
+                if window is None and not listing_retries.wait(exc):
+                    raise
+                # The next walk establishes coverage again. A later child
+                # failure does not pin a floor for this recovered interruption.
+                listing_interrupted = False
 
         # Deletion oracle: a drained FULL listing may derive new candidates
         # (issue #5 AC5) — absence from an incremental listing means "not
@@ -2824,7 +2859,7 @@ def sync_repo(
             releases: list[dict] = []
         else:
             try:
-                releases = _call_with_rate_retry(source.list_releases)
+                releases = _call_with_rate_retry(source.list_releases, retry_transient=True)
             except GitHubError as exc:
                 conn.execute("BEGIN IMMEDIATE")
                 set_last_error(conn, repo, str(exc))
