@@ -45,7 +45,22 @@ class RetryScopeControls(TempDBTest):
         ), patch("zaxbygraph.github.subprocess.run", return_value=failure) as gh, patch(
             "zaxbygraph.github.time"
         ) as retry_clock:
+            with self.assertRaisesRegex(SyncError, "unexpected EOF"):
+                sync_repo(self.conn, source, REPO)
+        gh.assert_called_once()
+        retry_clock.sleep.assert_not_called()
+        self.assertEqual(self.count("SELECT COUNT(*) FROM items"), 0)
+
+    def test_optional_rename_blank_output_preserves_single_attempt(self) -> None:
+        source = self.rename_source()
+        reply = CompletedProcess(["gh"], 0, stdout="", stderr="")
+        with patch.object(
+            source, "list_pr_files", GhApiSource("acme", "forgegate").list_pr_files
+        ), patch("zaxbygraph.github.subprocess.run", return_value=reply) as gh, patch(
+            "zaxbygraph.github.time"
+        ) as retry_clock:
             sync_repo(self.conn, source, REPO)
+
         gh.assert_called_once()
         retry_clock.sleep.assert_not_called()
         self.assertIsNone(self.conn.execute("SELECT previous_path FROM pr_files").fetchone()[0])

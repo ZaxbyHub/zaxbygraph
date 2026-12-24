@@ -252,7 +252,7 @@ class _FailingListSource(FakeGitHubSource):
     sync_state and then raises."""
 
     def list_issues(self, since):
-        raise GitHubError("HTTP 502 bad gateway", status=502)
+        raise GitHubError("HTTP 500 server error", status=500)
         yield  # pragma: no cover - generator shape only
 
 
@@ -327,7 +327,7 @@ class RefreshBackoffTests(unittest.TestCase):
             self.assertEqual(len(prod_runner.calls), 1, "AC3(a): the stale read must drive the REAL sync_repo seam exactly once")
             _wait_jobs_settled(prod_db)
             row = _sync_state_row(prod_db)
-            self.assertIn("HTTP 502", str(row.get("last_error")), f"AC3(a): the real listing failure must remain visible; sync_state={row!r}")
+            self.assertIn("HTTP 500", str(row.get("last_error")), f"AC3(a): the real listing failure must remain visible; sync_state={row!r}")
             self.assertTrue(bool(row.get("listing_floor_active")), f"AC3(a): a real ordinary listing failure must retain its recovery floor; sync_state={row!r}")
             self.assertIsNotNone(row.get("last_full_sync_at"), f"AC3(a): the completed full-sync stamp must survive the failed refresh; sync_state={row!r}")
             prod_session.stop()
@@ -356,7 +356,7 @@ class RefreshBackoffTests(unittest.TestCase):
             self.assertEqual(len(empty_runner.calls), 1, "AC3(b): the stale read must drive the REAL sync_repo seam exactly once")
             _wait_jobs_settled(empty_db)
             row = _sync_state_row(empty_db)
-            self.assertIn("HTTP 502", str(row.get("last_error")), f"AC3(b): the real listing failure must remain visible; sync_state={row!r}")
+            self.assertIn("HTTP 500", str(row.get("last_error")), f"AC3(b): the real listing failure must remain visible; sync_state={row!r}")
             self.assertTrue(bool(row.get("listing_floor_active")), f"AC3(b): the empty store must retain a from-beginning recovery floor; sync_state={row!r}")
             self.assertIsNone(row.get("listing_floor"), f"AC3(b): a failed full listing must replay from the beginning; sync_state={row!r}")
             self.assertIsNotNone(row.get("last_full_sync_at"), f"AC3(b): the completed full-sync stamp must survive; sync_state={row!r}")

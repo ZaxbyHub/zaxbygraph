@@ -160,6 +160,10 @@ def _response_status(text: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+class _EmptyReadResponse(GitHubError):
+    """A JSON read returned no response body or error detail."""
+
+
 class _TransientReadExhausted(GitHubError):
     """A required read used its retry budget. Outer scopes propagate it."""
 
@@ -171,6 +175,8 @@ def _transient_read_status(exc: GitHubError) -> int | None:
     """Return a transient HTTP status, or zero for a recognized wire failure."""
     if isinstance(exc, _TransientReadExhausted) or exc.status == 429:
         return None
+    if isinstance(exc, _EmptyReadResponse):
+        return 0
     status = exc.response_status or _response_status(str(exc))
     if status is not None:
         return status if status in (502, 503, 504) else None
@@ -180,8 +186,8 @@ def _transient_read_status(exc: GitHubError) -> int | None:
 class _ReadRetryBudget:
     """Own at most two short waits for one required operation."""
 
-    def __init__(self) -> None:
-        self._delays = iter((1, 2))
+    def __init__(self, delays: tuple[int, ...] = (1, 2)) -> None:
+        self._delays = iter(delays)
 
     def wait(self, exc: GitHubError) -> bool:
         if _transient_read_status(exc) is None:
@@ -193,8 +199,8 @@ class _ReadRetryBudget:
         return True
 
 
-def _retry_required_read(read, *args):
-    budget = _ReadRetryBudget()
+def _retry_required_read(read, *args, delays: tuple[int, ...] = (1, 2)):
+    budget = _ReadRetryBudget(delays)
     while True:
         try:
             return read(*args)
@@ -222,7 +228,10 @@ class GhApiSource:
         self.gh_bin = gh_bin
         self.slug = slug
 
-    def _api(self, path: str, paginate: bool = False, _enrich_rate: bool = True) -> object:
+    def _api(
+        self, path: str, paginate: bool = False, _enrich_rate: bool = True,
+        *, expect_body: bool = False,
+    ) -> object:
         if ".." in path or path.startswith(("/", "-")):
             raise GitHubError(f"refusing API path: {path!r}")
         cmd = [self.gh_bin, "api", path]
@@ -267,6 +276,10 @@ class GhApiSource:
             raise GitHubTransportError(
                 f"gh CLI could not be launched: {exc}"
             ) from exc
+        if expect_body and not proc.stdout.strip() and (
+            proc.returncode == 0 or not proc.stderr.strip()
+        ):
+            raise _EmptyReadResponse("gh api returned no response body")
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "gh api failed")
             if isinstance(err, bytes):
@@ -407,7 +420,7 @@ class GhApiSource:
             qs += f"&since={quote(str(since), safe=':-')}"
         page = 1
         while True:
-            data = self._api(f"repos/{self.slug}/issues?{qs}&page={page}")
+            data = self._api(f"repos/{self.slug}/issues?{qs}&page={page}", expect_body=True)
             if not isinstance(data, list):
                 raise GitHubError("unexpected issues payload")
             # Issue #88: yield the page AS DELIVERED. A non-dict element is a
@@ -421,7 +434,7 @@ class GhApiSource:
             # Verify this page against a fresh read before walking on: the
             # page just served is the boundary the next page's offset is
             # measured from.
-            check = self._api(f"repos/{self.slug}/issues?{qs}&page={page}")
+            check = self._api(f"repos/{self.slug}/issues?{qs}&page={page}", expect_body=True)
             if not isinstance(check, list):
                 raise GitHubError("unexpected issues payload")
             if {repr(item.get("number")) for item in check if isinstance(item, dict)} != {
@@ -485,7 +498,7 @@ class GhApiSource:
     def list_issue_comments(self, number: int) -> list[dict]:
         data = self._api(
             f"repos/{self.slug}/issues/{int(number)}/comments?per_page=100",
-            paginate=True,
+            paginate=True, expect_body=True,
         )
         return list(data) if isinstance(data, list) else []
 

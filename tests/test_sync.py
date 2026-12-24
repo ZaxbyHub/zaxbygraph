@@ -632,7 +632,7 @@ class StreamingTests(TempDBTest):
     are durable, and a drained full listing is the deletion oracle."""
 
     def test_listing_failure_keeps_pages_already_returned(self) -> None:
-        """AC1: a mid-listing 502 keeps every complete page already
+        """AC1: a mid-listing failure keeps every complete page already
         delivered - items and watermark - instead of losing the whole run."""
         page1 = [
             issue(1, title="one", updated_at=ts(10), comments=0),

@@ -23,7 +23,6 @@ from zaxbygraph.github import (
     ListingShiftedError,
     _ReadRetryBudget,
     _retry_required_read,
-    _transient_read_status,
     strict_int,
 )
 from zaxbygraph.graphql import GH_TIMEOUT_S
@@ -756,10 +755,8 @@ def _resolve_children(
                         ) from exc
                     raise
                 status = exc.status if exc.status is not None else exc.response_status
-                if (
-                    not isinstance(exc, GitHubTransportError)
-                    and status not in (404, 410, 500, 502, 503, 504)
-                    and _transient_read_status(exc) is None
+                if not isinstance(exc, GitHubTransportError) and status not in (
+                    404, 410, 500, 502, 503, 504
                 ):
                     raise
                 rest_files = []
@@ -2799,22 +2796,23 @@ def sync_repo(
                     rate_window = window
                     attempts += 1
                     _rate_sleep(exc)
-                elif not listing_interrupted or not listing_retries.wait(exc):
+                elif not listing_interrupted:
                     raise
-                # The next walk establishes coverage again. Do not let a
-                # later child fault pin a floor for a recovered interruption.
-                listing_interrupted = False
-                # Resume the interrupted walk from the watermark the items
-                # committed so far have already advanced to (issue #65 AC2) —
-                # never from the run-start binding, which would re-list
-                # everything the pass already delivered. The pass loop resets
-                # walk_since to the run floor on the next pass.
+
+                # Renew the transient budget only on durable forward progress.
+                # Replaying an inclusive boundary row cannot prolong a failure.
                 if numbers is None:
                     committed_since = _committed_watermark(conn, repo)
                     if committed_since is not None and (
                         walk_since is None or committed_since > walk_since
                     ):
                         walk_since = committed_since
+                        listing_retries = _ReadRetryBudget()
+                if window is None and not listing_retries.wait(exc):
+                    raise
+                # The next walk establishes coverage again. A later child
+                # failure does not pin a floor for this recovered interruption.
+                listing_interrupted = False
 
         # Deletion oracle: a drained FULL listing may derive new candidates
         # (issue #5 AC5) — absence from an incremental listing means "not

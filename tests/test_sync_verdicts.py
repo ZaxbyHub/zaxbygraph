@@ -442,7 +442,7 @@ class _FlakyOracleSource(FakeGitHubSource):
 
     def check_deleted(self, numbers) -> dict[int, str]:
         if self.fail:
-            raise GitHubError("deletion oracle unavailable HTTP 502", status=502)
+            raise GitHubError("deletion oracle unavailable HTTP 500", status=500)
         return {}
 
 

@@ -21,6 +21,7 @@ from zaxbygraph.github import (
     GitHubError,
     GitHubTransportError,
     GhApiSource,
+    _EmptyReadResponse,
     _ReadRetryBudget,
     _response_status,
     _retry_required_read,
@@ -1044,6 +1045,9 @@ class GraphQLSource(GhApiSource):
             raise GitHubTransportError(
                 f"gh CLI could not be launched: {exc}"
             ) from exc
+        stdout = proc.stdout.strip()
+        if not stdout and (proc.returncode == 0 or not proc.stderr.strip()):
+            raise _EmptyReadResponse("gh api graphql returned no response body")
         nonzero_err: str | None = None
         if proc.returncode != 0:
             nonzero_err = (proc.stderr or proc.stdout or "gh api graphql failed").strip()
@@ -1057,7 +1061,7 @@ class GraphQLSource(GhApiSource):
             data = self._errors_payload(proc.stdout) or {}
         else:
             try:
-                data = json.loads(proc.stdout.strip() or "{}")
+                data = json.loads(stdout)
             except (ValueError, RecursionError) as exc:
                 # PR #83 review (F-B1): a pathologically nested untrusted body
                 # raises RecursionError, which is not a ValueError; both parse
@@ -1205,31 +1209,27 @@ class GraphQLSource(GhApiSource):
         return children
 
     def _fetch_required_chunk(self, chunk: list[dict]) -> dict[int, dict]:
-        """Retry the failed chunk and split once after two gateway timeouts."""
+        """Retry a chunk and split it once after two gateway timeouts."""
         budget = _ReadRetryBudget()
-        pending = [chunk]
-        split = False
-        children: dict[int, dict] = {}
-        while pending:
-            batch = pending.pop()
-            consecutive_timeouts = 0
-            while True:
-                try:
-                    children.update(self._fetch_children_chunk(batch))
+        consecutive_timeouts = 0
+        while True:
+            try:
+                return self._fetch_children_chunk(chunk)
+            except GitHubError as exc:
+                status = _transient_read_status(exc)
+                if not budget.wait(exc):
+                    raise
+                consecutive_timeouts = (
+                    consecutive_timeouts + 1 if status in (502, 504) else 0
+                )
+                if consecutive_timeouts == 2 and len(chunk) > 1:
                     break
-                except GitHubError as exc:
-                    status = _transient_read_status(exc)
-                    if not budget.wait(exc):
-                        raise
-                    consecutive_timeouts = (
-                        consecutive_timeouts + 1 if status in (502, 504) else 0
-                    )
-                    if consecutive_timeouts == 2 and len(batch) > 1 and not split:
-                        middle = len(batch) // 2
-                        pending.extend((batch[middle:], batch[:middle]))
-                        split = True
-                        break
-        return children
+
+        middle = len(chunk) // 2
+        # Each half gets a single extra wait and cannot split again.
+        left = _retry_required_read(self._fetch_children_chunk, chunk[:middle], delays=(1,))
+        right = _retry_required_read(self._fetch_children_chunk, chunk[middle:], delays=(1,))
+        return left | right
 
     def _timeline_page(self, number: int, kind: str, args: str) -> tuple[list[dict], dict]:
         """One timeline page for a single item: (events, pageInfo). `args`
