@@ -330,15 +330,23 @@ def _eligible_lines(body: str) -> list[str]:
     quoted lines (a leading ``>``) are stripped before any pattern match,
     so a fenced example or a quoted claim never holds an issue."""
     out: list[str] = []
-    in_fence = False
+    fence_char: str | None = None
+    fence_length = 0
+    fence_re = re.compile(r"^\s*(`{3,}|~{3,})")
     for line in body.split("\n"):
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
+        match = fence_re.match(line)
+        if match:
+            run = match.group(1)
+            if fence_char is None:
+                fence_char = run[0]
+                fence_length = len(run)
+            elif run[0] == fence_char and len(run) >= fence_length:
+                fence_char = None
+                fence_length = 0
             continue
-        if in_fence:
+        if fence_char is not None:
             continue
-        if stripped.startswith(">"):
+        if line.strip().startswith(">"):
             continue
         out.append(line)
     return out
@@ -881,7 +889,10 @@ GhFailure = _GhFailure
 
 def _check_rc(rc: int, stderr: str, what: str) -> None:
     if rc != 0:
-        raise _GhFailure(f"gh {what} failed (rc={rc}): {stderr.strip()[:200]}")
+        kind = "timeout" if "timed out" in stderr.lower() else None
+        raise _GhFailure(
+            f"gh {what} failed (rc={rc}): {stderr.strip()[:200]}", kind=kind
+        )
 
 
 def _json_call(runner: Callable, argv: list[str], what: str):
@@ -1254,7 +1265,14 @@ def _live_claims_for_issue(
         for c in comments
         if isinstance(c, dict)
     ]
-    entries = collect_claims(None, "", rows, cfg, _now().strftime("%Y-%m-%dT%H:%M:%SZ"))
+    comment_times = [
+        parsed
+        for comment in comments
+        if isinstance(comment, dict)
+        and (parsed := _parse_instant(comment.get("created_at"))) is not None
+    ]
+    asof = max([_now(), *comment_times]).isoformat()
+    entries = collect_claims(None, "", rows, cfg, asof)
     if issue_open and not closing_prs:
         return entries
     adjusted: list[dict] = []
@@ -1666,6 +1684,37 @@ def take_claims(
     def _outcome_taken(details: dict, message: str) -> tuple[str, dict, str]:
         return "taken", {**base_data, "outcome": "taken", "details": details}, message
 
+    def _recover_unknown_post(number: int, own_token: str) -> str | None:
+        """Release a timed-out post only after proving its own claim landed."""
+        comments = _issue_comments(runner, repo, number)
+        own_claims: list[tuple[tuple[str, int], dict]] = []
+        matching_releases: list[tuple[str, int]] = []
+        for comment in comments:
+            if not isinstance(comment, dict):
+                continue
+            created_at = str(comment.get("created_at") or "")
+            try:
+                comment_id = int(comment.get("id") or 0)
+            except (TypeError, ValueError):
+                comment_id = 0
+            key = (created_at, comment_id)
+            body = comment.get("body")
+            parsed_claim = parse_claim(body, cfg)
+            if parsed_claim is not None and parsed_claim.get("token") == own_token:
+                own_claims.append((key, comment))
+                continue
+            parsed_release = parse_release(body, cfg)
+            if parsed_release is not None and parsed_release.get("token") == own_token:
+                matching_releases.append(key)
+        if not own_claims:
+            return None
+        claim_key, claim = max(own_claims, key=lambda row: row[0])
+        url = claim.get("html_url") or f"https://github.com/{repo}/issues/{number}"
+        if any(release_key > claim_key for release_key in matching_releases):
+            return url
+        _post_comment(runner, repo, number, _release_body(own_token, cfg))
+        return url
+
     try:
         active, prs, problems = _hold_snapshot(runner, repo, ordered, cfg)
         if problems:
@@ -1722,12 +1771,22 @@ def take_claims(
                         runner, repo, number, _claim_body(token, ordered, cfg)
                     )
                 except _GhFailure as exc:
-                    unreleased = _release_wave(wave)
                     details: dict = {
                         "failed_issue": number,
                         "failure": exc.message,
-                        "released": [e["url"] for e in wave],
+                        "released": [],
                     }
+                    if exc.kind == "timeout":
+                        try:
+                            recovered_url = _recover_unknown_post(number, token)
+                            if recovered_url is None:
+                                details["unknown_result_issues"] = [number]
+                            else:
+                                details["released"].append(recovered_url)
+                        except _GhFailure:
+                            details["unknown_result_issues"] = [number]
+                    unreleased = _release_wave(wave)
+                    details["released"].extend(e["url"] for e in wave)
                     if unreleased:
                         details["unreleased_comments"] = [e["url"] for e in unreleased]
                     return (
@@ -1801,11 +1860,17 @@ def take_claims(
                     comments, number, cfg, issue_open=True, closing_prs=[]
                 )
                 active = [e for e in entries if e.get("active")]
-                if not active:
-                    continue
                 mine = next(
                     (e for e in active if e.get("token") == token), None
                 )
+                if not active or mine is None:
+                    losers[number] = {
+                        "number": number,
+                        "unverified": True,
+                        "created_at": "",
+                        "comment_id": 0,
+                    }
+                    continue
                 competitors = [e for e in active if e.get("token") != token]
                 if not competitors:
                     continue  # our own post is the only active claim
@@ -1836,21 +1901,38 @@ def take_claims(
         wave_start = 0  # index into `posted` where the current wave begins
         while losers:
             winner = min(
-                losers.values(),
+                (entry for entry in losers.values() if not entry.get("unverified")),
                 key=lambda e: (
                     str(e.get("created_at") or ""),
                     e.get("comment_id") or 0,
                 ),
+                default=None,
             )
             wave_slice = posted[wave_start:]
             unreleased = _release_wave(wave_slice)
             details: dict = {
-                "winner": _entry_evidence(winner),
                 "lost_issues": sorted(losers),
                 "released": [e["url"] for e in wave_slice],
             }
+            unverified = sorted(
+                number for number, entry in losers.items() if entry.get("unverified")
+            )
+            if winner is not None:
+                details["winner"] = _entry_evidence(winner)
+            if unverified:
+                details["unverified_issues"] = unverified
             if unreleased:
                 details["unreleased_comments"] = [e["url"] for e in unreleased]
+            if winner is None:
+                race_message = (
+                    "lost the claim race: the settle read could not verify"
+                    " this session's post"
+                )
+            else:
+                race_message = (
+                    "lost the claim race to an earlier claim held by "
+                    + str(winner.get("author") or "another session")
+                )
             if waves >= 2:
                 # The retry wave lost too: roll back and exit -- a third
                 # posting wave never happens, so no retry wait either.
@@ -1862,8 +1944,7 @@ def take_claims(
                         "token": token,
                         "details": details,
                     },
-                    "lost the claim race to an earlier claim held by "
-                    + str(winner.get("author") or "another session"),
+                    race_message,
                 )
             # Random pre-retry wait (Design 3): give the competitor a
             # moment to vanish before the fresh read that gates the ONE
@@ -1881,8 +1962,7 @@ def take_claims(
                         "token": token,
                         "details": details,
                     },
-                    "lost the claim race to an earlier claim held by "
-                    + str(winner.get("author") or "another session"),
+                    race_message,
                 )
             # Clean fresh read: ONE retry wave, atomically rolled back if
             # it loses again.
