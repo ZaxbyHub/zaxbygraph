@@ -340,7 +340,11 @@ def _eligible_lines(body: str) -> list[str]:
             if fence_char is None:
                 fence_char = run[0]
                 fence_length = len(run)
-            elif run[0] == fence_char and len(run) >= fence_length:
+            elif (
+                run[0] == fence_char
+                and len(run) >= fence_length
+                and not line[match.end():].strip()
+            ):
                 fence_char = None
                 fence_length = 0
             continue
@@ -1709,9 +1713,12 @@ def take_claims(
         if not own_claims:
             return None
         claim_key, claim = max(own_claims, key=lambda row: row[0])
-        url = claim.get("html_url") or f"https://github.com/{repo}/issues/{number}"
         if any(release_key > claim_key for release_key in matching_releases):
-            return url
+            # A release already landed after the newest visible own claim: a
+            # newer invisible claim may exist, so report unknown rather than
+            # masking it as released.
+            return None
+        url = claim.get("html_url") or f"https://github.com/{repo}/issues/{number}"
         _post_comment(runner, repo, number, _release_body(own_token, cfg))
         return url
 
@@ -1786,7 +1793,10 @@ def take_claims(
                         except _GhFailure:
                             details["unknown_result_issues"] = [number]
                     unreleased = _release_wave(wave)
-                    details["released"].extend(e["url"] for e in wave)
+                    unreleased_ids = {id(entry) for entry in unreleased}
+                    details["released"].extend(
+                        e["url"] for e in wave if id(e) not in unreleased_ids
+                    )
                     if unreleased:
                         details["unreleased_comments"] = [e["url"] for e in unreleased]
                     return (
@@ -1863,13 +1873,18 @@ def take_claims(
                 mine = next(
                     (e for e in active if e.get("token") == token), None
                 )
-                if not active or mine is None:
+                if not active:
                     losers[number] = {
                         "number": number,
                         "unverified": True,
                         "created_at": "",
                         "comment_id": 0,
                     }
+                    continue
+                if mine is None:
+                    # Our post is invisible but competitors are visible: every
+                    # active entry is a competitor, so the earliest one wins.
+                    losers[number] = min(active, key=_claim_key)
                     continue
                 competitors = [e for e in active if e.get("token") != token]
                 if not competitors:
@@ -1910,9 +1925,12 @@ def take_claims(
             )
             wave_slice = posted[wave_start:]
             unreleased = _release_wave(wave_slice)
+            unreleased_ids = {id(entry) for entry in unreleased}
             details: dict = {
                 "lost_issues": sorted(losers),
-                "released": [e["url"] for e in wave_slice],
+                "released": [
+                    e["url"] for e in wave_slice if id(e) not in unreleased_ids
+                ],
             }
             unverified = sorted(
                 number for number, entry in losers.items() if entry.get("unverified")
@@ -1932,6 +1950,19 @@ def take_claims(
                 race_message = (
                     "lost the claim race to an earlier claim held by "
                     + str(winner.get("author") or "another session")
+                )
+            if unreleased:
+                # Unreleased first-wave comments must not be hidden by a
+                # clean retry: report the loss with the unreleased URLs.
+                return (
+                    "lost_race",
+                    {
+                        **base_data,
+                        "outcome": "lost_race",
+                        "token": token,
+                        "details": details,
+                    },
+                    race_message,
                 )
             if waves >= 2:
                 # The retry wave lost too: roll back and exit -- a third

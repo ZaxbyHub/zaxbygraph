@@ -66,5 +66,8 @@ def test_own_claim_not_visible() -> None:
         env = json.loads(out)
         assert code != 0, f"claimed with no visible own claim: exit must be non-zero, got {code} ({out[:200]})"
         assert _outcome(env) != "claimed", "claimed with no visible own claim: outcome must not be claimed"
+        assert _outcome(env) == "lost_race", f"invisible own post must lose the race, got {_outcome(env)}"
+        details = env.get("data", {}).get("details") or {}
+        assert 5 in (details.get("unverified_issues") or []), f"invisible own post must be unverified: {details}"
     finally:
         base.doCleanups()

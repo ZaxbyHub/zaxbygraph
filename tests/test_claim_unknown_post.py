@@ -82,5 +82,9 @@ def test_disclosed() -> None:
             if "unknown" in k.lower() and (12 in (v if isinstance(v, list) else [v]) or "12" in str(v))
         ]
         assert named, f"no field names #12 as unknown in details: {details}"
+        assert details.get("unknown_result_issues") == [12], f"unknown_result_issues must be exactly [12]: {details}"
+        assert not [
+            (n, b) for n, b in fake.posts if n == 12 and "**Claim released" in b
+        ], f"a release was posted for the unknown issue: {fake.posts}"
     finally:
         base.doCleanups()
