@@ -65,5 +65,5 @@ jobs:
       - name: Seam regression checks
         shell: powershell
         run: |
-          docker run --rm --isolation process zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} python -m pytest tests/test_seam_honesty.py tests/test_seams_extended.py tests/test_mcp_server.py tests/test_cursor_grammar.py tests/test_triage_bounds.py tests/test_hint_fallback.py tests/test_token_canonicalization.py tests/test_device_names_extended.py tests/test_db_uri_open.py::test_authorizer_denies_fts3_tokenizer tests/test_export_alias_guard.py::test_dos_device_names_refused -q
+          docker run --rm --isolation process zaxbygraph-ci:${{ github.run_id }}-${{ matrix.python }} python -m pytest tests/test_seam_honesty.py tests/test_seams_extended.py tests/test_mcp_server.py tests/test_cursor_grammar.py tests/test_triage_bounds.py tests/test_hint_fallback.py tests/test_token_canonicalization.py tests/test_device_names_extended.py tests/test_db_uri_open.py::test_authorizer_denies_fts3_tokenizer tests/test_export_alias_guard.py::test_dos_device_names_refused tests/test_claim_clock_lag.py tests/test_claim_unknown_post.py tests/test_claim_fences.py tests/test_claim_unknown_post_recovery.py -q
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

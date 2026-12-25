@@ -624,14 +624,20 @@ posted — claims disabled by `[claims] enabled = false`, or an untrusted
 login whose posted comments every reader would ignore), `taken` (exit 4 —
 a pre-held issue, an invalid/closed/PR item, an open closing PR, or a
 partial post rolled back with every posted claim released and any
-unreleasable comment listed by URL), `lost_race` (exit 5 — a competitor's
-claim landed between the pre-read and the post-settle read; every posted
-wave is released carrying the session's own token, the winner is named,
-one random-delay retry at most), and `github_unreachable` (exit 6 — gh
-failed; when the failure happened after claim comments were already posted, every
-posted wave was released first and `data.details` names the released URLs — and
-`unreleased_comments` any release that could not be posted, so exit 6 does NOT
-mean "nothing was written": inspect the details before retrying). The refusal
+unreleasable comment listed by URL), `lost_race` (exit 5 — an earlier
+competitor's claim landed between the pre-read and the post-settle read,
+or the settle read could not verify this session's own post; every posted
+wave is released carrying the session's own token, with one random-delay
+retry at most. `details.winner` names a known competitor; an unverified
+result has no named winner and lists `details.unverified_issues`), and
+`github_unreachable` (exit 6 — gh failed; when the failure happened after
+claim comments were already posted, every posted wave was released first
+and `data.details` names the released URLs — and `unreleased_comments` any
+release that could not be posted, so exit 6 does NOT mean "nothing was
+written": inspect the details before retrying). If a claim POST times out,
+the command re-reads that issue and releases a matching landed claim; when
+it cannot confirm or release it, `data.details.unknown_result_issues`
+names the issue for manual follow-up. The refusal
 envelope keeps its data:
 `error.code` is the outcome name and `data.details` carries the evidence.
 
@@ -1515,9 +1521,14 @@ Machine-readable rules, worth knowing before scripting against this:
   claim, is not an open issue, an open PR already closes it, a partial
   claim post was rolled back, a release matched no active claim, or
   `pr-guard` found collisions; the envelope keeps its data — the holder,
-  the PR numbers, the unreleased comment URLs); **`5`** — `lost_race` (a
-  competitor's claim landed between the pre-read and the post-settle read
-  and survived the one retry; the winner is named); **`6`** —
+  the PR numbers, the unreleased comment URLs. A timed-out claim post is
+  re-read and released when found; an unconfirmed or unreleasable result
+  lists `details.unknown_result_issues`); **`5`** — `lost_race` (an
+  earlier competitor's claim landed, or the settle read could not verify
+  this session's own post; every posted wave is released and the command
+  retries once at most. A known competitor appears as `details.winner`; an
+  unverified settle result has no named winner and lists
+  `details.unverified_issues`); **`6`** —
   `github_unreachable` (gh failed; if claim comments were already posted they
   were released first — see `data.details.released` / `unreleased_comments`).
   **The inspection and source-reachability refusals that answer `1` are

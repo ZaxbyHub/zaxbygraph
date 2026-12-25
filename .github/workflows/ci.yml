@@ -48,5 +48,9 @@ jobs:
           tests/test_device_names_extended.py
           tests/test_db_uri_open.py::test_authorizer_denies_fts3_tokenizer
           tests/test_export_alias_guard.py::test_dos_device_names_refused
+          tests/test_claim_clock_lag.py
+          tests/test_claim_unknown_post.py
+          tests/test_claim_fences.py
+          tests/test_claim_unknown_post_recovery.py
           -q
 
