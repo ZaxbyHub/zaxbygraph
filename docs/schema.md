@@ -890,12 +890,14 @@ Two rules that queries and any future ingest code must respect:
   item on the next run, which is harmless because ingest is idempotent — and it
   is the reason no update can fall into a one-second gap.
 
-Each item is ingested in a single `BEGIN IMMEDIATE` transaction that includes
-its own watermark bump, so the watermark never advances past an uncommitted
-item. On recovery, an active listing floor can make the next ordinary listing
-re-drain from the earlier of the floor and watermark. If `full_sync_pending` is
-set, the next listing starts from the beginning, even for debt from incremental
-work.
+In a listing sync, each ingested item and its own watermark update commit
+together in one `BEGIN IMMEDIATE` transaction. A later item can advance the
+watermark past a skipped item. The next ordinary sync retries numbers recorded
+in `sync_pending`. Targeted `sync --numbers` never advances the watermark.
+
+If `full_sync_pending` is set, the next ordinary listing starts from the
+beginning, even for debt from incremental work. Otherwise, an active listing
+floor makes the listing start at the earlier of the floor and watermark.
 
 ## sync_pending
 
