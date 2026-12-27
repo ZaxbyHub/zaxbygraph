@@ -429,6 +429,17 @@ evidence) are gated: withheld from the default ranking
 (`ranked: false` under `--include-gated`), never enter stage 2, and are
 excluded from bundle pools by default (the bundle command's in-pool
 blocker relaxation can admit blocked-only rows, flagged `gate_relaxed`).
+
+A known open local blocker holds an issue. When GitHub reports more open
+blockers than the known open IDs account for, `triage` and `bundle` also
+check for foreign or missing targets and gaps in the reported totals.
+An unresolved open dependency keeps the issue out of a bundle even if all
+known open blockers are in its pool. A stale count alone does not reopen
+a fully accounted set of closed local blockers. In the decision view,
+`blocking.open_items` lists only known open local IDs. When the edge data
+is partial, `blocking.unresolved` explains the excess reported count. No
+foreign issue is looked up or treated as a local issue.
+
 The payload reports the gated block `{count, by_gate, numbers}` for every
 gated open issue. Order is `total_score DESC, number ASC`; `triage_asof`
 (the store's latest sync stamp, or the explicit `--as-of T` instant)
@@ -1089,6 +1100,13 @@ The query agents used to hand-write against `pr_files`: for each unordered
 pair of the given numbers, the file paths both PRs touch (`data.pairs[].shared`,
 sorted; `[]` for disjoint pairs). The collision check before stacking PRs,
 productized so nobody has to guess the join (issue #7).
+
+Both `overlap` and the open-PR collision check in `bundle` include a renamed
+file’s current and stored former paths. A rename with no usable former path
+still contributes its current path. In that case `data.unknown_rename_origins`
+counts affected files across the selected PRs for `overlap` or all scanned
+open PRs for `bundle`. The same path renamed in two PRs counts twice. Repeating
+a PR number does not increase the count. Complete answers omit the field.
 
 ### `file-history` — which PRs touched a path
 
