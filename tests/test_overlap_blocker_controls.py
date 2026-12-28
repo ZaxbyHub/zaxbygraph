@@ -2,10 +2,12 @@
 import unittest
 
 from tests import test_foreign_blocker_gate as gates
+from tests.fixtures import issue
 from tests import test_overlap_renames as renames
 from tests import test_triage_bundle as fixtures
 from zaxbygraph import derive, mcp_server
 from zaxbygraph.query import pr_overlap
+from zaxbygraph.store import upsert_item_row
 
 
 class CollisionAndGateControls(unittest.TestCase):
@@ -98,6 +100,40 @@ class CollisionAndGateControls(unittest.TestCase):
                     self.assertNotIn("blocked", decision["gates"])
                     self.assertIsNone(decision["blocking"]["count"])
                     self.assertTrue(gates._triage(path)["ranked"])
+
+    def test_listing_dependency_counts_resist_sqlite_coercion(self):
+        fields = ("blocked_by", "blocking", "total_blocked_by", "total_blocking")
+        with gates._store() as (conn, path):
+            gates._remove_local_edge(conn)
+            gates._edge(conn, 502, "outside/project#501")
+            raw = issue(502)
+            raw["id"] = conn.execute(
+                "SELECT id FROM items WHERE repo = ? AND number = 502", (fixtures.REPO,),
+            ).fetchone()[0]
+
+            def ingest():
+                upsert_item_row(conn, fixtures.REPO, raw, "issue")
+                conn.commit()
+                return tuple(conn.execute(
+                    "SELECT dependencies_blocked_by, dependencies_blocking,"
+                    " dependencies_total_blocked_by, dependencies_total_blocking"
+                    " FROM items WHERE repo = ? AND number = 502", (fixtures.REPO,),
+                ).fetchone())
+
+            for invalid in (True, False, "1", 1.0, -1, 2**63):
+                with self.subTest(invalid=invalid):
+                    raw["issue_dependencies_summary"] = dict.fromkeys(fields, invalid)
+                    self.assertEqual(ingest(), (None,) * 4)
+                    self.assertNotIn("blocked", gates._triage(path)["gates"])
+
+            raw["issue_dependencies_summary"] = dict(zip(fields, (1, 0, 1, 0)))
+            self.assertEqual(ingest(), (1, 0, 1, 0))
+            gates._assert_held(path)
+            del raw["issue_dependencies_summary"]
+            self.assertEqual(ingest(), (1, 0, 1, 0))
+            raw["issue_dependencies_summary"] = None
+            self.assertEqual(ingest(), (None,) * 4)
+            self.assertNotIn("blocked", gates._triage(path)["gates"])
 
     def test_decision_distinguishes_known_and_unresolved_blockers(self):
         with gates._store() as (conn, _):

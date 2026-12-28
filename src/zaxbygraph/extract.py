@@ -1125,6 +1125,13 @@ def _object_field(value: object, field: str):
     return value.get(field) if isinstance(value, dict) else None
 
 
+def _dependency_count(value: object, field: str) -> int | None:
+    # Reject malformed counts before SQLite can turn True, "1" or 1.0
+    # into a credible open blocker. Its INTEGER binding is signed 64-bit.
+    count = _object_field(value, field)
+    return count if type(count) is int and 0 <= count < 2**63 else None
+
+
 def _login_of(value: object):
     if isinstance(value, dict):
         return value.get("login")
@@ -1154,22 +1161,22 @@ LISTING_SIGNAL_EXTRACTIONS = (
     (
         "dependencies_blocked_by",
         "issue_dependencies_summary",
-        lambda v: _object_field(v, "blocked_by"),
+        lambda v: _dependency_count(v, "blocked_by"),
     ),
     (
         "dependencies_blocking",
         "issue_dependencies_summary",
-        lambda v: _object_field(v, "blocking"),
+        lambda v: _dependency_count(v, "blocking"),
     ),
     (
         "dependencies_total_blocked_by",
         "issue_dependencies_summary",
-        lambda v: _object_field(v, "total_blocked_by"),
+        lambda v: _dependency_count(v, "total_blocked_by"),
     ),
     (
         "dependencies_total_blocking",
         "issue_dependencies_summary",
-        lambda v: _object_field(v, "total_blocking"),
+        lambda v: _dependency_count(v, "total_blocking"),
     ),
     ("author_association", "author_association", None),
 )
