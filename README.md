@@ -769,6 +769,14 @@ zaxbygraph sync --repo OWNER/REPO [--force] [--numbers N,M] [--include-patches] 
 | `--include-patches` | Store unified diffs in `pr_files.patch`. A fresh store starts without patches — they dominate the database size — but a store that has stored patches keeps storing them on later runs (the recorded flag is inherited, and there is no `--no-patches`; disclosed in the PR body). |
 | `--jsonl [DIR]` | Also append one `item_bundle` record per ingested item to `DIR/events.jsonl` (default: a `jsonl/` directory beside the database). Each record is an envelope `{"resource": "item_bundle", "payload": {...}}` whose payload carries `number`, `item`, `pull`, every child section, the timeline, `children_complete` (the exact per-section completeness map the ingest saw, since schema v8), and `gone`/`gone_status` (present on every bundle; `gone: true` marks a recorded deletion, with `gone_note` carrying the exact deletion reason). Every deletion shape is recorded — first-sighting 404/410, an already-stored item that later disappears, the deletion oracle, and targeted refreshes. **Do not deduplicate bundles by `(number, item.updated_at)`**: that pair is not unique — a resumed sync may duplicate lines (collapse only *adjacent* byte-identical records for a number), and distinct same-timestamp observations are real history that LAST-WINS would silently discard. Replay (`JsonlReplaySource`, in the repository's `tests/replay.py`, not part of the installed package) treats bundles as ordered observations, keeps nonconsecutive repeats, serves each version with its own children, applies `children_complete` verbatim, and fails pre-v8 bundles (no `children_complete` key) closed so replay never fabricates deletion evidence the original run did not observe. Replay does not support `--include-patches` replays. The format replaced the pre-0.4.x per-resource records — pre-upgrade `events.jsonl` files contain no bundles and cannot be replayed (start a fresh sidecar file). The file records include patch bodies only when patch capture is enabled. Releases are appended as separate `release` records. |
 
+After a repository rename the configured name remains the store key. The
+owning item or PR supplies the current repository name for closing references
+and dependency links. A targeted refresh that follows an issue transfer
+marks a stored item `transferred`, retains its local evidence and reports
+the number as unavailable. It never imports the destination issue. An
+unstored transfer leaves only a fetch log entry. The live claim and release
+commands check the issue's identity before posting.
+
 Sync is sequential and resumable. With the default `graphql` source, cost is
 roughly one listing call per 100 items plus one bulk-children query per up
 to 40 items — three to four children queries per 100-item page (four to

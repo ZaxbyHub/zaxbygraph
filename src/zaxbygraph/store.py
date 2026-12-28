@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 
 from zaxbygraph import change_tracking, changes, observations
+from zaxbygraph.repo import comparison_repo
 from zaxbygraph.extract import (
     ABSENT,
     CLOSES_REF_MARKER,
@@ -526,7 +527,7 @@ _LINK_RELATIONS = LINK_CONNECTIONS
 
 def rebuild_links(
     conn: sqlite3.Connection, repo: str, number: int, links: dict | None,
-    links_incomplete: object,
+    links_incomplete: object, *, current_repo: str | None = None,
 ) -> None:
     """GitHub-reported link edges (issue #27): per connection, a COMPLETE
     fetch replaces this item's edges of that relation exactly; an OVERFLOWED
@@ -548,8 +549,11 @@ def rebuild_links(
     # unrecognized marker silently retracted edges from a truncated page).
     if incomplete - set(_LINK_RELATIONS):
         incomplete = set(_LINK_RELATIONS) & set(links)
-    union_only = incomplete | malformed_link_connections(repo, number, links)
-    emitted = edges_from_links(repo, number, links)
+    # Match the owning payload's current name, but keep all writes under repo.
+    union_only = incomplete | malformed_link_connections(
+        repo, number, links, current_repo=current_repo,
+    )
+    emitted = edges_from_links(repo, number, links, current_repo=current_repo)
     for connection, relation in _LINK_RELATIONS.items():
         if connection not in links:
             continue
@@ -1320,7 +1324,8 @@ def rebuild_edges(
     # GitHub-reported links replace/union per connection BEFORE the keyword
     # edges insert (issue #27): the link stream's own exemption keeps a
     # degraded re-ingest from retracting them.
-    rebuild_links(conn, repo, number, links, links_incomplete)
+    rebuild_links(conn, repo, number, links, links_incomplete,
+                  current_repo=comparison_repo(repo, item_raw))
     for edge in collapse_edges(collected):
         insert_edge(conn, repo, edge)
     return True
@@ -1773,6 +1778,8 @@ def ingest_item(
             "closed_at",
             "html_url",
             "url",
+            "repository_url",
+            "repository",
             "comments",
             "locked",
             "pull_request",
@@ -1959,7 +1966,9 @@ def ingest_item(
         links=links,
         links_incomplete=incomplete_links,
     )
-    malformed_links = malformed_link_connections(repo, number, links)
+    malformed_links = malformed_link_connections(
+        repo, number, links, current_repo=comparison_repo(repo, merged),
+    )
     observed = {}
     partial = False
     for name in LINK_CONNECTIONS:

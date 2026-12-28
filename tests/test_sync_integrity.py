@@ -410,6 +410,11 @@ class _TornPullSource(FakeGitHubSource):
     it serves each number's refresh queue progressively, counts fetches,
     and rate_once raises one rate window on the first refresh."""
 
+    def canonical_repository(self):
+        # This fixture uses several store keys to isolate scenarios, but
+        # every issues-list and refresh payload originates at fixtures.REPO.
+        return REPO
+
     def __init__(self) -> None:
         super().__init__()
         self.refresh: dict[int, list[dict]] = {}

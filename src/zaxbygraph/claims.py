@@ -34,6 +34,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Sequence
 
+from zaxbygraph.repo import RepoError, comparison_repo, item_repository, validate_slug
+
 try:  # Python 3.11+ stdlib
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - the documented floor has it
@@ -938,9 +940,20 @@ def _split_repo(repo: str) -> tuple[str, str]:
     return owner, name
 
 
+def _current_repository(record: dict, repo: str) -> str:
+    # Some offline runners only supply ownership, without a full_name.
+    full = record.get("full_name", repo)
+    if isinstance(full, str):
+        try:
+            return validate_slug(full)
+        except RepoError:
+            pass
+    raise _GhFailure(f"gh repos/{repo} returned an invalid full_name")
+
+
 def _resolve_login_trust(
     repo: str, runner: Callable
-) -> tuple[bool, dict]:
+) -> tuple[bool, dict, str]:
     """The Design-11 login-trust precheck. Trusted iff the session login is
     the repo owner, OR the org-membership endpoint hits (204), OR the
     repository-collaborator endpoint hits (includes read-only outside
@@ -952,6 +965,7 @@ def _resolve_login_trust(
     repo_rec = _json_call(runner, ["gh", "api", f"repos/{repo}"], f"repos/{repo}")
     if not isinstance(repo_rec, dict):
         raise _GhFailure(f"gh repos/{repo} returned an unexpected payload shape")
+    current = _current_repository(repo_rec, repo)
     owner_login = ((repo_rec.get("owner") or {}).get("login")) or ""
     user_rec = _json_call(runner, ["gh", "api", "user"], "user")
     if not isinstance(user_rec, dict) or not user_rec.get("login"):
@@ -960,7 +974,7 @@ def _resolve_login_trust(
     probes: dict = {"login": login, "owner": owner_login}
     if owner_login and login == owner_login:
         probes["owner_match"] = True
-        return True, probes
+        return True, probes, current
     probes["owner_match"] = False
 
     org_rc, org_out, org_err = runner(
@@ -973,7 +987,7 @@ def _resolve_login_trust(
             f"org membership probe failed (rc={org_rc}): {org_err.strip()[:160]}"
         )
     if org == "hit":
-        return True, probes
+        return True, probes, current
 
     coll_rc, coll_out, coll_err = runner(
         ["gh", "api", f"repos/{repo}/collaborators/{login}"]
@@ -985,7 +999,7 @@ def _resolve_login_trust(
             f"collaborator probe failed (rc={coll_rc}): {coll_err.strip()[:160]}"
         )
     if collab == "hit":
-        return True, probes
+        return True, probes, current
 
     # Both membership probes missed conclusively: the corroborating
     # viewerPermission fallback. A FAILED probe raises (never masked into a
@@ -1017,8 +1031,8 @@ def _resolve_login_trust(
         )
     probes["viewer_permission"] = permission
     if permission in ("ADMIN", "MAINTAIN", "WRITE"):
-        return True, probes
-    return False, probes
+        return True, probes, current
+    return False, probes, current
 
 
 # -- paged reads -------------------------------------------------------------
@@ -1122,15 +1136,32 @@ def _issue_comments(runner: Callable, repo: str, number: int) -> list[dict]:
     )
 
 
-def _issue_record(runner: Callable, repo: str, number: int) -> dict:
+def _issue_record(
+    runner: Callable, repo: str, number: int, current: str | None = None,
+) -> dict:
     rec = _json_call(runner, ["gh", "api", f"repos/{repo}/issues/{number}"],
                      f"issues/{number}")
     if not isinstance(rec, dict):
         raise _GhFailure(f"gh issues/{number} returned an unexpected payload shape")
+    try:
+        reported = item_repository(rec)
+    except RepoError as exc:
+        raise _GhFailure(f"invalid issue repository: {exc}", kind="issue_identity") from exc
+    # take_claims already resolved the name during the login precheck. A
+    # standalone release or listing needs that lookup only on a mismatch.
+    if current is None and reported and reported != repo.lower():
+        record = _json_call(runner, ["gh", "api", f"repos/{repo}"], f"repos/{repo}")
+        if not isinstance(record, dict):
+            raise _GhFailure(f"gh repos/{repo} returned an unexpected payload shape")
+        current = _current_repository(record, repo)
+    if reported and reported != (current or repo.lower()):
+        raise _GhFailure(f"issue #{number} was transferred to another repository",
+                         kind="issue_identity")
+    if type(rec.get("number")) is not int or rec["number"] != number:
+        raise _GhFailure(f"issue number does not match #{number}", kind="issue_identity")
     return rec
 
-
-def _same_repo_ref(node: dict, repo: str) -> bool:
+def _same_repo_ref(node: dict, repo: str, current: str | None = None) -> bool:
     """Whether one closingIssuesReferences element names an issue of THIS
     repo. Real gh answers a flat array whose elements carry a
     ``repository`` object and an ``html_url`` (captured 2026-11-15 on
@@ -1139,32 +1170,18 @@ def _same_repo_ref(node: dict, repo: str) -> bool:
     ref there must never attach to a same-numbered local issue. Elements
     that carry NO repository information (the offline fakes' bare
     ``{"number": N}``) are same-repo by construction."""
-    slug = repo.lower()
-    url = str(node.get("url") or node.get("html_url") or "").lower()
-    if url:
-        if f"github.com/{slug}/issues/" in url or f"/repos/{slug}/issues/" in url:
-            return True
-        if "/issues/" in url or "/pulls/" in url:
-            return False  # an url naming a DIFFERENT repo
-    repository = node.get("repository")
-    if isinstance(repository, dict):
-        owner = repository.get("owner")
-        owner_login = (
-            owner.get("login") if isinstance(owner, dict) else repository.get("login")
-        )
-        name = repository.get("name") or repository.get("full_name")
-        if isinstance(name, str) and "/" in name:
-            full = str(name)
-        elif isinstance(owner_login, str) and isinstance(name, str):
-            full = f"{owner_login}/{name}"
-        else:
-            full = str(repository.get("full_name") or "")
-        if full:
-            return full.lower() == slug
-    return True  # no repo information: same-repo by construction
+    try:
+        reported = item_repository(node)
+    except RepoError:
+        return False
+    if reported:
+        return reported in (repo.lower(), current)
+    return not (node.get("url") or node.get("html_url") or node.get("repository"))
 
 
-def _open_closing_prs(runner: Callable, repo: str) -> list[dict]:
+def _open_closing_prs(
+    runner: Callable, repo: str, *, current_repo: str | None = None,
+) -> list[dict]:
     """The repo's open PRs with their closing references (a safety read for
     claim/pr-guard decisions). ``-R O/R`` appears ONLY here -- ``gh api``
     rejects it and every api route is explicit. The closing references are
@@ -1197,6 +1214,9 @@ def _open_closing_prs(runner: Callable, repo: str) -> list[dict]:
             continue
         if str(entry.get("state") or "open").lower() != "open":
             continue
+        # Prefer the authenticated repository read when available. Standalone
+        # pr-guard can use the owning PR, never the target of the reference.
+        current = current_repo or comparison_repo(repo, entry)
         closes: set[int] = set()
         refs = entry.get("closingIssueReferences")
         if refs is None:
@@ -1213,7 +1233,7 @@ def _open_closing_prs(runner: Callable, repo: str) -> list[dict]:
                     number = int(node.get("number"))
                 except (TypeError, ValueError):
                     continue
-                if _same_repo_ref(node, repo):
+                if _same_repo_ref(node, repo, current):
                     closes.add(number)
             else:
                 # A bare INTEGER element (the shape the offline fakes use
@@ -1576,7 +1596,7 @@ def _entry_evidence(claim: dict) -> dict:
 
 
 def _hold_snapshot(
-    runner: Callable, repo: str, numbers: list[int], cfg: dict
+    runner: Callable, repo: str, numbers: list[int], cfg: dict, current: str
 ) -> tuple[dict[int, list[dict]], list[dict], dict[int, str]]:
     """Pre-read every named issue's FULL history + the open-PR list once.
     Returns (active claims per issue, open closing PRs, issue problems)."""
@@ -1584,7 +1604,13 @@ def _hold_snapshot(
     problems: dict[int, str] = {}
     prs: list[dict] = []
     for number in numbers:
-        record = _issue_record(runner, repo, number)
+        try:
+            record = _issue_record(runner, repo, number, current)
+        except _GhFailure as exc:
+            if exc.kind != "issue_identity":
+                raise
+            problems[number] = exc.message
+            continue
         if isinstance(record.get("pull_request"), dict):
             problems[number] = "not an issue (pull request)"
             continue
@@ -1609,7 +1635,7 @@ def _hold_snapshot(
     # hard refusal on large repositories) or a store read (which trades the
     # live path's freshness guarantee) -- both recorded as boundaries.
     if not problems:
-        prs = _open_closing_prs(runner, repo)
+        prs = _open_closing_prs(runner, repo, current_repo=current)
     return active, prs, problems
 
 
@@ -1639,7 +1665,7 @@ def take_claims(
     base_data: dict = {"claims_config": echo, "config_source": echo["config_source"]}
 
     try:
-        trusted, probes = _resolve_login_trust(repo, runner)
+        trusted, probes, current = _resolve_login_trust(repo, runner)
     except _GhFailure as exc:
         outcome, data, message = _gh_unreachable(exc)
         return outcome, {**base_data, **data}, message
@@ -1672,15 +1698,17 @@ def take_claims(
     posted: list[dict] = []  # this command's posts, for rollback
     token = _mint_token()
 
+    def _release_post(number: int) -> None:
+        # A transfer can occur between the original post and a rollback.
+        _issue_record(runner, repo, number, current)
+        _post_comment(runner, repo, number, _release_body(token, cfg))
+
     def _release_wave(wave: list[dict]) -> list[dict]:
         """Release every comment the wave posted; returns unreleased ones."""
         unreleased: list[dict] = []
         for entry in wave:
             try:
-                _post_comment(
-                    runner, repo, entry["number"],
-                    _release_body(token, cfg),
-                )
+                _release_post(entry["number"])
             except _GhFailure:
                 unreleased.append(entry)
         return unreleased
@@ -1719,11 +1747,11 @@ def take_claims(
             # masking it as released.
             return None
         url = claim.get("html_url") or f"https://github.com/{repo}/issues/{number}"
-        _post_comment(runner, repo, number, _release_body(own_token, cfg))
+        _release_post(number)
         return url
 
     try:
-        active, prs, problems = _hold_snapshot(runner, repo, ordered, cfg)
+        active, prs, problems = _hold_snapshot(runner, repo, ordered, cfg, current)
         if problems:
             return _outcome_taken(
                 {
@@ -1995,6 +2023,16 @@ def take_claims(
                     },
                     race_message,
                 )
+            # Re-check every identity before starting the retry wave. The
+            # comments read alone cannot identify a redirected issue.
+            for number in ordered:
+                try:
+                    _issue_record(runner, repo, number, current)
+                except _GhFailure as exc:
+                    if exc.kind != "issue_identity":
+                        raise
+                    details["invalid_issues"] = [{"number": number, "problem": exc.message}]
+                    return _outcome_taken(details, f"refused: {exc.message}")
             # Clean fresh read: ONE retry wave, atomically rolled back if
             # it loses again.
             waves += 1
@@ -2029,9 +2067,7 @@ def take_claims(
             unreleased: list[str] = []
             for entry in posted[:]:
                 try:
-                    _post_comment(
-                        runner, repo, entry["number"], _release_body(token, cfg)
-                    )
+                    _release_post(entry["number"])
                     released_ok.append(entry["url"])
                 except _GhFailure:
                     unreleased.append(entry["url"])
@@ -2065,7 +2101,18 @@ def release_claims(
     try:
         matching: list[int] = []
         for number in ordered:
-            record = _issue_record(runner, repo, number)
+            try:
+                record = _issue_record(runner, repo, number)
+            except _GhFailure as exc:
+                if exc.kind != "issue_identity":
+                    raise
+                return (
+                    "taken",
+                    {**base_data, "outcome": "taken", "details": {
+                        "invalid_issues": [{"number": number, "problem": exc.message}],
+                    }},
+                    f"refused: {exc.message}",
+                )
             if isinstance(record.get("pull_request"), dict):
                 continue
             comments = _issue_comments(runner, repo, number)

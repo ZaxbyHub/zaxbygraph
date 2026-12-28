@@ -909,6 +909,16 @@ the durable retry set, keyed `(repo, number, reason)`.
  for weeks says so. NULL only on a row written by an intermediate build of
  this unreleased slot — `init_schema` converges that shape on open. |
 
+On an exact-number read, a different repository name can mean a rename or
+a transferred issue. The GitHub sources resolve the repository's current
+`full_name` on a mismatch. Failure to resolve it stops the refresh. Offline
+sources without this lookup use an unchanged number and matching stored
+issues-list ID as a rename signal. This fallback cannot distinguish a
+transfer that preserves both. A confirmed transfer retains the local row,
+children and edges, records a gone bundle when the local payload exists,
+and clears only the matching `torn` retry. It does not set a recovery floor.
+A wrong number from the same repository is still a malformed observation.
+
 Written **before** the unresolved work is attempted, so any raise
 leaves every number pending for the next run; a clean run of *other*
 items never clears it, and the advancing per-item watermark can

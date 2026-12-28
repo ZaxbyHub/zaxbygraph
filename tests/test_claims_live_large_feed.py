@@ -23,7 +23,8 @@ class ClaimsLiveLargeFeedTests(unittest.TestCase):
                 start = (page - 1) * 100
                 return 0, json.dumps(comments[start:start + 100]), ""
             if "/issues/" in endpoint:
-                return 0, json.dumps({"state": "open", "title": "Issue"}), ""
+                number = int(endpoint.rsplit("/", 1)[1])
+                return 0, json.dumps({"number": number, "state": "open", "title": "Issue"}), ""
             self.fail(f"unexpected command: {argv!r}")
         return run
 
@@ -156,7 +157,7 @@ class ClaimsLiveLargeFeedTests(unittest.TestCase):
 
         def unverified_issue(argv):
             if argv[1:3] == ["api", "repos/o/r/issues/1"]:
-                return 0, json.dumps({"title": "Issue"}), ""
+                return 0, json.dumps({"number": 1, "title": "Issue"}), ""
             return run(argv)
 
         with patch.object(claims, "_now", return_value=self.now):

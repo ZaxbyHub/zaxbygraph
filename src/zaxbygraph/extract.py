@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 
+from zaxbygraph.repo import comparison_repo
+
 _CLOSE_KW = r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?"
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 #: A same-repo reference longer than this many digits is not an issue number:
@@ -766,7 +768,9 @@ LINK_CONNECTIONS = {
 SINGULAR_LINK_CONNECTIONS = frozenset({"parent", "duplicate_of"})
 
 
-def _link_dst(repo: str, node: object, number: int) -> str | None:
+def _link_dst(
+    repo: str, node: object, number: int, current_repo: str | None = None,
+) -> str | None:
     """One {number, repo} link node -> the stored endpoint id: bare number
     when same-repo, repo-qualified 'owner/repo#N' when foreign (the
     cross_referenced precedent); self-references and malformed nodes yield
@@ -780,14 +784,14 @@ def _link_dst(repo: str, node: object, number: int) -> str | None:
     dst_repo = node.get("repo")
     if isinstance(dst_number, bool) or not isinstance(dst_number, int):
         return None
-    if dst_number == number and (not isinstance(dst_repo, str) or dst_repo.lower() == repo.lower()):
-        return None
-    if isinstance(dst_repo, str) and dst_repo and dst_repo.lower() != repo.lower():
+    if isinstance(dst_repo, str) and dst_repo and dst_repo.lower() not in (repo.lower(), current_repo):
         return f"{dst_repo}#{dst_number}"
-    return str(dst_number)
+    return None if dst_number == number else str(dst_number)
 
 
-def edges_from_links(repo: str, number: int, links: object) -> list[tuple]:
+def edges_from_links(
+    repo: str, number: int, links: object, *, current_repo: str | None = None,
+) -> list[tuple]:
     """Edges for the link connections a payload CARRIED (issue #27): items
     point at their blockers/parents/duplicates/open linked PRs with
     source='link'. Whether a connection's edges REPLACE or UNION is the
@@ -805,13 +809,15 @@ def edges_from_links(repo: str, number: int, links: object) -> list[tuple]:
         value = links[connection]
         nodes = value if isinstance(value, list) else [value]
         for node in nodes:
-            dst = _link_dst(repo, node, number)
+            dst = _link_dst(repo, node, number, current_repo)
             if dst is not None:
                 edges.append(("item", nid, relation, "item", dst, f"links.{connection}", "link"))
     return edges
 
 
-def malformed_link_connections(repo: str, number: int, links: object) -> set[str]:
+def malformed_link_connections(
+    repo: str, number: int, links: object, *, current_repo: str | None = None,
+) -> set[str]:
     """The connections a payload CARRIED that must not retract stored edges
     (issue #53).
 
@@ -850,7 +856,7 @@ def malformed_link_connections(repo: str, number: int, links: object) -> set[str
             malformed.add(connection)  # a scalar/garbage value
             continue
         for node in nodes:
-            if _link_dst(repo, node, number) is None:
+            if _link_dst(repo, node, number, current_repo) is None:
                 malformed.add(connection)
                 break
     return malformed
@@ -1027,6 +1033,7 @@ def edges_from_pr_state(
         edges.append(
             ("item", nid, "merged_commit", "commit", merge_sha.strip(), "pull mergeCommit", "payload")
         )
+    current_repo = comparison_repo(repo, raw)
     for ref in raw.get("closing_issues_references") or []:
         if not isinstance(ref, dict):
             continue
@@ -1034,7 +1041,7 @@ def edges_from_pr_state(
         ref_repo = ref.get("repo")
         if not isinstance(ref_number, int) or not isinstance(ref_repo, str) or not ref_repo:
             continue
-        if ref_repo.lower() != repo.lower() or ref_number == number:
+        if ref_repo.lower() not in (repo.lower(), current_repo) or ref_number == number:
             continue
         edges.append(
             ("item", nid, "closes", "item", str(ref_number), "closingIssuesReferences", "closing_ref")

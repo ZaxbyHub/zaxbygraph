@@ -26,7 +26,7 @@ from zaxbygraph.github import (
     strict_int,
 )
 from zaxbygraph.graphql import GH_TIMEOUT_S
-from zaxbygraph.repo import validate_slug
+from zaxbygraph.repo import RepoError, item_repository, validate_slug
 from zaxbygraph.db import get_meta, set_meta
 from zaxbygraph.store import (
     ISO_Z,
@@ -1228,6 +1228,68 @@ def _number_of(raw: object) -> int | None:
     return None
 
 
+def _transfer_check(conn: sqlite3.Connection, source: GitHubSource, repo: str):
+    """Resolve an ambiguous redirect once per batch, before ingesting any shell."""
+    canonical: str | None = None
+
+    def transferred(number: int, row: dict) -> bool:
+        nonlocal canonical
+        try:
+            reported = item_repository(row)
+        except RepoError as exc:
+            raise SyncError(f"ambiguous repository for #{number}: {exc}") from exc
+        if reported is None or reported == repo.lower():
+            return False
+        # A redirected item can keep BOTH its number and its database ID.
+        # Resolve the repository independently, not through the issue URL.
+        lookup = getattr(source, "canonical_repository", None)
+        if callable(lookup):
+            if canonical is None:
+                try:
+                    full = _call_with_rate_retry(lookup)
+                    if not isinstance(full, str):
+                        raise RepoError("missing repository full_name")
+                    canonical = validate_slug(full)
+                except (GitHubError, RepoError) as exc:
+                    raise SyncError(f"repository {repo} could not be identified: {exc}") from exc
+            return reported != canonical
+        # Offline sources may have no repository read. Only an unchanged
+        # number AND an existing matching issues-list ID can support a rename.
+        prior = conn.execute(
+            "SELECT id FROM items WHERE repo = ? AND number = ?", (repo, number)
+        ).fetchone()
+        return not (
+            _number_of(row) == number and prior is not None and prior[0] is not None
+            and strict_int(row.get("id")) == prior[0]
+        )
+
+    return transferred
+
+
+def _mark_transfer(
+    conn: sqlite3.Connection, repo: str, number: int, jsonl_handle: TextIO | None,
+) -> None:
+    """Keep the last local evidence, never the redirected item or its children."""
+    note = "exact-number response belongs to a different repository"
+    stored = conn.execute(
+        "SELECT 1 FROM items WHERE repo = ? AND number = ?", (repo, number)
+    ).fetchone()
+    if stored is not None:
+        _write_gone_bundle(
+            jsonl_handle, number, _stored_list_raw(conn, repo, number), note, "transferred",
+        )
+        _mark_gone(conn, repo, number, "transferred", note)
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            log_fetch(conn, repo, "item", str(number),
+                      note=f"skipped transferred item: {note}, never stored")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+
 def _targeted_listing(source: GitHubSource):
     """Restart a fallback listing without changing the targeted run's floor."""
     budget = _ReadRetryBudget()
@@ -1277,17 +1339,26 @@ def _numbered_payloads(
             for entry in results.values()
         ):
             _assert_repository_readable(source, repo)
+        transferred = _transfer_check(conn, source, repo)
+        moved: set[int] = set()
         shells: list[dict] = []
         for n in sorted(wanted):
             entry = results.get(n)
             payload = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
                 entry if isinstance(entry, dict) else None
             )
-            if isinstance(payload, dict) and _number_of(payload) == n:
-                shells.append(payload)
+            if isinstance(payload, dict):
+                if transferred(n, payload):
+                    moved.add(n)
+                elif _number_of(payload) == n:
+                    shells.append(payload)
         if shells:
             yield shells
         for n in sorted(wanted):
+            if n in moved:
+                _mark_transfer(conn, repo, n, jsonl_handle)
+                state["target_unavailable"].add(n)
+                continue
             entry = results.get(n)
             payload = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
                 entry if isinstance(entry, dict) else None
@@ -1495,6 +1566,7 @@ def _retry_torn_pending(
         return 0, False
     ingested = 0
     malformed_seen = False
+    transferred = _transfer_check(conn, source, repo)
     for n in numbers:
         results = _call_with_rate_retry(getter, [n], retry_transient=True) or {}
         entry = results.get(n)
@@ -1503,6 +1575,10 @@ def _retry_torn_pending(
         )
         status = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else None
         if isinstance(row, dict):
+            if transferred(n, row):
+                _mark_transfer(conn, repo, n, jsonl_handle)
+                clear_pending(conn, repo, [n], "torn")
+                continue
             reason, row_number = _malformed_listing(row)
             if reason is None and row_number != n:
                 reason = f"torn retry response did not identify #{n}"
@@ -2279,6 +2355,7 @@ def sync_repo(
         # resolution would burn the refresh budget twice and re-log the
         # same fault — the durable pending set already holds them.
         torn_skipped: set[int] = set()
+        torn_transfer = _transfer_check(conn, source, repo)
         # The updated_at each number was ingested with this run, so a
         # verification pass can skip an unchanged re-delivery (no children
         # re-fetch, no re-ingest) while still re-ingesting a NEWER row and
@@ -2549,8 +2626,8 @@ def sync_repo(
                                 last_number = number
                                 continue
                             refreshed = _resolve_torn_row(source, list_raw, pull_ts)
-                            if refreshed is None:
-                                # The listing never caught up: skip the item,
+                            if refreshed is None or torn_transfer(number, refreshed):
+                                # No usable local refresh: skip the item,
                                 # leave its stored row byte-unchanged, and
                                 # record the durable retry.
                                 torn_skipped.add(number)

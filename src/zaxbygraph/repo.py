@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -29,6 +30,70 @@ class GitDiscoveryTimeout(RepoError):
     """A bounded Git discovery command exceeded its deadline."""
 
     pass
+
+
+def _repository_in_url(value: object, *, repository: bool = False) -> str | None:
+    """Read an owner/name only from a GitHub web, REST or Enterprise REST path."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return None
+    if url.scheme not in ("http", "https") or not url.hostname:
+        return None
+    parts = url.path.strip("/").split("/")
+    if parts[:2] == ["api", "v3"]:
+        parts = parts[2:]
+    rest = parts[:1] == ["repos"] and len(parts) in (3, 5)
+    if rest:
+        parts = parts[1:]
+    if repository:
+        if len(parts) != 2 or not rest:
+            return None
+    elif (len(parts) != 4 or parts[2] not in ("issues", "pull", "pulls")
+          or not parts[3].isascii() or not parts[3].isdecimal()):
+        return None
+    return validate_slug(f"{parts[0]}/{parts[1]}")
+
+
+def item_repository(raw: dict) -> str | None:
+    """The repository reported by an item or reference, never its linked targets.
+
+    Older snapshots and offline sources can omit repository metadata. When
+    GitHub supplies multiple identities they must agree before we use them.
+    """
+    names = {
+        _repository_in_url(raw.get("html_url")),
+        _repository_in_url(raw.get("url")),
+        _repository_in_url(raw.get("repository_url"), repository=True),
+    }
+    record = raw.get("repository")
+    if isinstance(record, dict):
+        owner = record.get("owner")
+        login = owner.get("login") if isinstance(owner, dict) else record.get("login")
+        name = record.get("name")
+        full = record.get("full_name")
+        if isinstance(full, str) and full:
+            names.add(validate_slug(full))
+        if isinstance(name, str) and name:
+            if "/" in name:
+                names.add(validate_slug(name))
+            elif isinstance(login, str) and login:
+                names.add(validate_slug(f"{login}/{name}"))
+    names.discard(None)
+    if len(names) > 1:
+        raise RepoError("conflicting repository names in GitHub payload")
+    return next(iter(names), None)
+
+
+def comparison_repo(repo: str, item: dict) -> str:
+    """Use the owning item's current slug for GitHub links, never as a store key."""
+    try:
+        return item_repository(item) or repo.lower()
+    except RepoError:
+        # Conflicting data cannot establish an alias.
+        return repo.lower()
 
 
 def validate_slug(slug: str) -> str:
