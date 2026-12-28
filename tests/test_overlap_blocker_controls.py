@@ -50,6 +50,55 @@ class CollisionAndGateControls(unittest.TestCase):
             self.assertIs(budgeted["truncated"], True)
             self.assertEqual(budgeted[key], 1)
 
+    def test_malformed_total_does_not_abort_selection(self):
+        with gates._store() as (conn, path):
+            gates._remove_local_edge(conn)
+            gates._set_count(conn, 0)
+            conn.execute(
+                "UPDATE items SET dependencies_total_blocked_by = 'unknown'"
+                " WHERE repo = ? AND number = 502", (fixtures.REPO,),
+            )
+            conn.commit()
+            self.assertTrue(gates._triage(path)["ranked"])
+            self.assertIn({501, 502}, gates._bundle_members(path))
+            decision = derive.brief(conn, fixtures.REPO, 502, view="decision")
+            self.assertNotIn("blocked", decision["gates"])
+
+            # A bad total must not cancel valid evidence of an open blocker.
+            gates._edge(conn, 502, "external/project#3")
+            gates._set_count(conn, 1)
+            conn.commit()
+            gates._assert_held(path)
+
+    def test_bad_open_count_does_not_override_known_edges(self):
+        with gates._store() as (conn, path):
+            for invalid in ("unknown", 2.5, -2):
+                with self.subTest(invalid=invalid):
+                    gates._set_count(conn, invalid)
+                    conn.commit()
+                    decision = derive.brief(conn, fixtures.REPO, 502, view="decision")
+                    self.assertIn("blocked", decision["gates"])
+                    self.assertEqual(decision["blocking"]["open_items"], [501])
+                    self.assertEqual(decision["blocking"]["count"], 1)
+                    self.assertNotIn("unresolved", decision["blocking"])
+                    self.assertIn({501, 502}, gates._bundle_members(path))
+
+    def test_invalid_counts_without_edges_stay_unknown(self):
+        with gates._store() as (conn, path):
+            conn.execute("DELETE FROM edges WHERE rel = 'blocked_by'")
+            for invalid in ("unknown", 1.5, -1):
+                with self.subTest(invalid=invalid):
+                    conn.execute(
+                        "UPDATE items SET dependencies_blocked_by = ?,"
+                        " dependencies_blocking = ? WHERE repo = ? AND number = 502",
+                        (invalid, invalid, fixtures.REPO),
+                    )
+                    conn.commit()
+                    decision = derive.brief(conn, fixtures.REPO, 502, view="decision")
+                    self.assertNotIn("blocked", decision["gates"])
+                    self.assertIsNone(decision["blocking"]["count"])
+                    self.assertTrue(gates._triage(path)["ranked"])
+
     def test_decision_distinguishes_known_and_unresolved_blockers(self):
         with gates._store() as (conn, _):
             gates._edge(conn, 502, "outside/project#501")

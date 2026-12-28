@@ -2260,6 +2260,15 @@ def _synced_at(conn: sqlite3.Connection, repo: str) -> str | None:
     return row["last_incr_sync_at"] or row["last_full_sync_at"]
 
 
+def _dependency_count(value: object) -> int | None:
+    """A malformed listing field provides no usable count.
+
+    SQLite's INTEGER affinity can retain text and fractional values. Never
+    truncate them into a gate or discard known edges because of a bad row.
+    """
+    return value if type(value) is int and value >= 0 else None
+
+
 def _unresolved_open_blockers(
     reported_open_count: int,
     local_open_count: int,
@@ -2500,12 +2509,9 @@ def _triage_features(
 
     unresolved_blocker_counts: dict[int, int] = {}
     for number, row in rows.items():
-        # A missing or null reported open count is zero, not an unknown gate.
-        reported_open = int(row["dependencies_blocked_by"] or 0)
-        reported_total_value = row["dependencies_total_blocked_by"]
-        reported_total = (
-            int(reported_total_value) if reported_total_value is not None else None
-        )
+        # Only a usable open count can establish an excess over known IDs.
+        reported_open = _dependency_count(row["dependencies_blocked_by"]) or 0
+        reported_total = _dependency_count(row["dependencies_total_blocked_by"])
         unresolved = _unresolved_open_blockers(
             reported_open,
             len(open_blockers.get(number, set())),
@@ -2795,7 +2801,7 @@ def _triage_features(
             # the feature is MISSING, not zero.
             blocking_open = None
         elif row["dependencies_blocking"] is not None:
-            blocking_open = int(row["dependencies_blocking"])
+            blocking_open = _dependency_count(row["dependencies_blocking"])
         else:
             blocking_open = 0
 
@@ -5491,10 +5497,11 @@ def _brief(
         blocker_count = len(blockers)
         if blocking_source == "dependencies_blocking":
             blocking_source = "dependencies_blocked_by"
-            blocker_count = conn.execute(
+            reported = conn.execute(
                 "SELECT dependencies_blocked_by FROM items WHERE repo = ? AND number = ?",
                 (repo, number),
             ).fetchone()[0]
+            blocker_count = _dependency_count(reported)
         elif blocking_source != "edges":
             blocker_count = None
         blocking = {
