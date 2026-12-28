@@ -107,6 +107,23 @@ class LiveCheckControls(unittest.TestCase):
                 self.assertEqual(state, "failure")
                 self.assertIs(row.get("ci_incomplete"), True)
 
+    def test_unidentified_runs_cannot_establish_complete_coverage(self):
+        for identity in (None, "1", True, 1.5):
+            with self.subTest(identity=identity):
+                row = check(1, "success")
+                if identity is None:
+                    del row["id"]
+                else:
+                    row["id"] = identity
+                state, entry = _read(Checks([row, row.copy()]))
+                self.assertEqual(state, "pending", "unidentified runs reported complete")
+                self.assertIs(entry.get("ci_incomplete"), True)
+                # Incomplete identity must not suppress a genuine failure.
+                row["conclusion"] = "failure"
+                state, entry = _read(Checks([row]))
+                self.assertEqual(state, "failure")
+                self.assertIs(entry.get("ci_incomplete"), True)
+
     def test_partial_page_preserves_observed_failure(self):
         def fail_next(page, result):
             if page > 1:

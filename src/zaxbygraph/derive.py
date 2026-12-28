@@ -4866,7 +4866,9 @@ def _live_check_state(gh, path: str, combined: dict) -> tuple[str | None, bool]:
         if inconsistent or seen > total:
             break
         if seen == total:
-            complete = True
+            # The row count alone cannot establish coverage. Unidentified
+            # runs may repeat across pages, even when all look successful.
+            complete = len(ids) == seen
             break
         if not runs:
             break
