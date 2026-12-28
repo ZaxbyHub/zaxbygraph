@@ -292,11 +292,22 @@ def status(conn: sqlite3.Connection, repo: str | None = None) -> dict:
         + " GROUP BY repo, kind, state",
         (repo,) if repo else (),
     ).fetchall()
+    pending_cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_pending)")}
     for row in states:
+        detail_pending = []
+        if {"repo", "number", "reason"} <= pending_cols:
+            detail_pending = [
+                int(r[0]) for r in conn.execute(
+                    "SELECT number FROM sync_pending WHERE repo = ? AND reason = 'detail' ORDER BY number",
+                    (row["repo"],),
+                )
+            ]
+        row["detail_pending"] = detail_pending
         row["complete"] = (
             not row.get("full_sync_pending")
             and row.get("last_error") is None
             and not row.get("listing_floor_active")
+            and not detail_pending
         )
     snapshot = None
     meta_rows = dict(conn.execute("SELECT key, value FROM meta WHERE key LIKE 'snapshot.%'").fetchall())

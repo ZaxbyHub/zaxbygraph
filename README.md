@@ -831,10 +831,18 @@ The payload below is what you get under `data` (the envelope adds
 }
 ```
 
-Each `repos` row carries `complete`: true only when no full sync is pending
-and the last sync recorded no error — the readiness signal to gate on. Check
+Each `repos` row carries `complete`: true only when no full sync or listing
+floor is pending, no detail debt remains, and the last sync recorded no error.
+This is the readiness signal to gate on. Check
 `last_error` first. Non-null means the last sync did not fully discharge its
 obligations (it stopped early, or a pending retry it attempted failed).
+`detail_pending` lists item numbers whose individual detail requests failed
+permanently. Their previous rows remain intact and ordinary sync retries them
+by number before listing, even after the watermark advances. A source without
+an exact-number getter retains the debt until a successful listing refresh.
+Five distinct permanent detail failures in one run stop the sync after the
+fifth is recorded. Authentication, rate-limit and other run-wide failures
+still stop the run; targeted sync only refreshes the requested numbers.
 
 ### `search` — full-text
 
