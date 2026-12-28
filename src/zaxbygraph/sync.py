@@ -1509,7 +1509,7 @@ def _retry_torn_pending(
     repo: str,
     numbers: list[int],
     include_patches: bool,
-    seen_numbers: set[int],
+    retry_protected: set[int],
     jsonl_handle: TextIO | None,
     run_floor: str | None,
     detail_numbers: set[int],
@@ -1538,15 +1538,15 @@ def _retry_torn_pending(
     the malformed flag reaches the caller's finalization so the run cannot
     certify completeness. A pre-v12 store aborts loudly inside the recorder
     rather than finishing clean."""
+    # Missing retry replies are not evidence of absence. Protect the whole
+    # batch without promoting unlisted numbers to live deletion witnesses.
+    retry_protected.update(numbers)
     getter = getattr(source, "get_issues", None)
     if not callable(getter):
-        seen_numbers.update(numbers)
         return 0, False
     ingested = 0
     malformed_seen = False
     for n in numbers:
-        # Pending is not evidence of absence, even if the getter omits it.
-        seen_numbers.add(n)
         try:
             results = _call_with_rate_retry(getter, [n], retry_transient=True) or {}
         except GitHubError as exc:
@@ -1756,13 +1756,15 @@ def _deletion_pass(
     jsonl_handle: TextIO | None = None,
     *,
     derive_new: bool = True,
+    retry_protected: set[int] | None = None,
 ) -> None:
     """Consult the source's deletion oracle after a drained full listing.
 
     Only a run that started at since=None may derive NEW candidates: absence
     from an incremental listing means "not updated", never "gone". The
     candidate set is stored, unmarked items minus everything seen across the
-    whole run (including rate-limit restarts), unioned with any numbers a
+    whole run (including rate-limit restarts) and any exact retry obligations,
+    unioned with any numbers a
     previous run left pending (issue #66 AC4: a pass that did not complete
     retries from the durable set, never from a laundered clean state).
 
@@ -1788,7 +1790,8 @@ def _deletion_pass(
             (repo,),
         ).fetchall()
         candidates = sorted(
-            ({int(r["number"]) for r in rows} - set(seen_numbers)) | pending
+            ({int(r["number"]) for r in rows} - seen_numbers - (retry_protected or set()))
+            | pending
         )
     else:
         # Retry shape: only the durable set, so an incremental window's
@@ -2260,6 +2263,7 @@ def sync_repo(
             full = since is None or pending_at_start
             started_full = since is None
         seen_numbers: set[int] = set()
+        retry_protected: set[int] = set()
         detail_failures: set[int] = set()
         # Issue #88: the run-local malformed-row obligation. `malformed_seen`
         # gates the deletion oracle, the clean-finish stamps and the floor
@@ -2297,7 +2301,7 @@ def sync_repo(
                 retry_ingested: set[int] = set()
                 added, torn_malformed = _retry_torn_pending(
                     conn, source, repo, pending_retry, include_patches,
-                    seen_numbers, jsonl_handle, since, pending_detail, detail_failures,
+                    retry_protected, jsonl_handle, since, pending_detail, detail_failures,
                     retry_ingested,
                 )
                 ingested += added
@@ -2928,6 +2932,7 @@ def sync_repo(
                     # stored items absent; independently pending deletion
                     # retries (derive_new=False) keep their own semantics.
                     derive_new=started_full and not malformed_seen,
+                    retry_protected=retry_protected,
                 )
 
         # Fields the capability probe dropped from the page queries
