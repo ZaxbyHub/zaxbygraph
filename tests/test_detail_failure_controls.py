@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from fixtures import REPO, ts
-from test_poison_item_isolation import _RestSource, _add_pr, _new_store, _sync
+from test_poison_item_isolation import _RestSource, _TornRetrySource, _add_pr, _new_store, _sync
 from zaxbygraph.query import status
 from zaxbygraph.store import write_pending
 from zaxbygraph.github import GitHubError, GitHubTransportError
@@ -42,7 +42,7 @@ def test_fifth_distinct_failure_is_recorded_before_abort():
         for n in range(201, 206):
             _add_pr(source, n, ts(n), str(n), f"{n}.py")
             source.reject_file_numbers.add(n)
-        with pytest.raises(SyncError):
+        with pytest.raises(SyncError, match="five distinct item detail failures"):
             _sync(conn, source, "rest")
         assert [r[0] for r in conn.execute("SELECT number FROM sync_pending WHERE repo=? AND reason='detail' ORDER BY number", (REPO,))] == list(range(201, 206))
     finally:
@@ -51,9 +51,15 @@ def test_fifth_distinct_failure_is_recorded_before_abort():
 
 def test_repeated_failure_spends_one_budget_slot():
     class RepeatingSource(_RestSource):
+        def __init__(self):
+            super().__init__()
+            self.poison_deliveries = 0
+
         def list_issues(self, since):
             for row in super().list_issues(since):
                 for _ in range(6):
+                    if row["number"] == 209:
+                        self.poison_deliveries += 1
                     yield row
 
     conn = _new_store()
@@ -63,6 +69,9 @@ def test_repeated_failure_spends_one_budget_slot():
         _add_pr(source, 210, ts(2100), "healthy", "healthy.py")
         source.reject_file_numbers.add(209)
         _sync(conn, source, "rest")
+        # Recovery may walk the listing again. The invariant is that at
+        # least six deliveries of one number spend a single budget slot.
+        assert source.poison_deliveries >= 6
         assert conn.execute("SELECT 1 FROM items WHERE repo=? AND number=210", (REPO,)).fetchone()
         assert conn.execute("SELECT COUNT(*) FROM sync_pending WHERE repo=? AND reason='detail'", (REPO,)).fetchone()[0] == 1
     finally:
@@ -72,11 +81,12 @@ def test_repeated_failure_spends_one_budget_slot():
 def test_torn_retry_converts_to_detail_with_actual_status():
     conn = _new_store()
     try:
-        source = _RestSource()
+        source = _TornRetrySource()
         _add_pr(source, 209, ts(2090), "old", "old.py")
         _sync(conn, source, "rest")
         write_pending(conn, REPO, [209], "torn")
         source.reject_file_numbers.add(209)
+        source.hidden_from_listing.add(209)
         _sync(conn, source, "rest")
         reasons = {r[0] for r in conn.execute("SELECT reason FROM sync_pending WHERE repo=? AND number=209", (REPO,))}
         assert reasons == {"torn", "detail"}
@@ -86,23 +96,44 @@ def test_torn_retry_converts_to_detail_with_actual_status():
 
 
 def test_missing_exact_retry_retains_debt_without_tombstone():
+    class MissingSource(_RestSource):
+        def __init__(self):
+            super().__init__()
+            self.deletion_candidates = []
+
+        def check_deleted(self, numbers):
+            self.deletion_candidates.extend(numbers)
+            return {n: "deleted" for n in numbers}
+
     conn = _new_store()
     try:
-        source = _RestSource()
+        source = MissingSource()
         _add_pr(source, 209, ts(2090), "old", "old.py")
+        _add_pr(source, 210, ts(2100), "other", "other.py")
         _sync(conn, source, "rest")
         write_pending(conn, REPO, [209], "detail")
         del source.issues[209]
-        _sync(conn, source, "rest")
+        del source.issues[210]
+        sync_repo(conn, source, REPO, force=True, fetch_source="rest")
         assert conn.execute("SELECT 1 FROM sync_pending WHERE repo=? AND number=209 AND reason='detail'", (REPO,)).fetchone()
         assert conn.execute("SELECT state FROM items WHERE repo=? AND number=209", (REPO,)).fetchone()[0] == "open"
+        assert source.deletion_candidates == [210]
+        assert conn.execute("SELECT state FROM items WHERE repo=? AND number=210", (REPO,)).fetchone()[0] == "deleted"
     finally:
         conn.close()
 
 
 def test_detail_and_torn_retry_propagates_run_wide_error():
     class ForbiddenSource(_RestSource):
+        def __init__(self):
+            super().__init__()
+            self.file_calls = []
+
+        def list_issues(self, since):
+            return iter(())
+
         def list_pr_files(self, number):
+            self.file_calls.append(number)
             raise GitHubError("forbidden", status=403)
 
     conn = _new_store()
@@ -111,8 +142,9 @@ def test_detail_and_torn_retry_propagates_run_wide_error():
         _add_pr(source, 209, ts(2090), "old", "old.py")
         write_pending(conn, REPO, [209], "torn")
         write_pending(conn, REPO, [209], "detail")
-        with pytest.raises(SyncError):
+        with pytest.raises(SyncError, match="forbidden"):
             _sync(conn, source, "rest")
+        assert source.file_calls == [209]
         assert {r[0] for r in conn.execute("SELECT reason FROM sync_pending WHERE repo=? AND number=209", (REPO,))} == {"torn", "detail"}
     finally:
         conn.close()
