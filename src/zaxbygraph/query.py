@@ -1394,11 +1394,15 @@ def item_as_of(
     # have a usable date, even on stores that predate text revisions.
     closed = _parse_instant_lenient(rec.get("closed_at"))
     merged = _parse_instant_lenient(rec.get("merged_at"))
+    # The listing owns closed_at and the pull owns merged_at. They can
+    # describe different instants, so roll back each dated fact separately.
+    later_close = closed is not None and closed > at
     later_merge = merged is not None and merged > at
-    if later_merge or (closed is not None and closed > at and merged is None):
-        rec["state"] = "open"
+    if later_close or (closed is None and later_merge):
         rec["closed_at"] = None
         rec["state_reason"] = None
+        if merged is None or later_merge:
+            rec["state"] = "open"
     if later_merge:
         rec["merged_at"] = None
         rec["merged_by"] = None

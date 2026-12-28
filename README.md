@@ -997,10 +997,11 @@ current text unevaluated by any window — both carry `history_note` (and the
 pre-v8 `--as-of` payload has no `absent_entities` key).
 
 `--as-of T` also undoes a closure or merge dated after T. A timestamp equal
-to T still counts. If a later reopen erased `closed_at`, the item can appear
-open even if it was closed at T. Check `as_of_basis` for these limits and the
-fields that still describe the current item, including labels, milestone and
-files.
+to T still counts. GitHub can report the closure and merge in separate
+responses. A later merge does not erase a closure recorded at or before T.
+If a later reopen erased `closed_at`, the item can appear open even if it
+was closed at T. Check `as_of_basis` for these limits and the fields that
+still describe the current item, including labels, milestone and files.
 
 With `--no-bots`, both history views filter comment and review versions
 using the live author. A deleted child has no live row to establish its

@@ -95,6 +95,49 @@ def _set_current_state(conn, *, state, closed_at=None, state_reason=None,
 
 
 class HistoricalItemControlsTests(unittest.TestCase):
+    def test_later_merge_preserves_a_recorded_close_through_the_cutoff(self):
+        for closed_at in ("2026-01-01T12:00:05Z", "2026-01-01T07:00:10-05:00"):
+            with self.subTest(closed_at=closed_at):
+                conn, source = _new_store()
+                self.addCleanup(conn.close)
+                # The listing and pull details can describe different instants.
+                source.issues[1].update(
+                    state="closed", closed_at=closed_at, state_reason="completed",
+                )
+                source.pulls[1].update(
+                    merged=True, merged_at=END, merged_by={"login": "octocat"},
+                    merge_commit_sha="0123456789abcdef",
+                )
+                _ingest(conn, source, END)
+                data = item_as_of(conn, 1, AT, repo=REPO)
+                self.assertEqual(data["state"], "closed")
+                self.assertEqual(data["closed_at"], closed_at)
+                self.assertEqual(data["state_reason"], "completed")
+                self.assertIsNone(data["merged_at"])
+                self.assertIsNone(data["merged_by"])
+                self.assertIsNone(data["merge_commit"])
+                current = item_as_of(conn, 1, AFTER_END, repo=REPO)
+                self.assertEqual(current["merged_at"], END)
+                self.assertEqual(current["merged_by"], "octocat")
+                self.assertEqual(current["merge_commit"], "0123456789abcdef")
+
+    def test_later_closure_does_not_erase_a_known_merge(self):
+        conn, source = _new_store()
+        self.addCleanup(conn.close)
+        _ingest(conn, source, START)
+        # Defensive control for inconsistent dates in an older stored row.
+        _set_current_state(
+            conn, state="closed", closed_at=END, state_reason="completed",
+            merged_at=START, merged_by="octocat", merge_commit="0123456789abcdef",
+        )
+        data = item_as_of(conn, 1, AT, repo=REPO)
+        self.assertEqual(data["state"], "closed")
+        self.assertIsNone(data["closed_at"])
+        self.assertIsNone(data["state_reason"])
+        self.assertEqual(data["merged_at"], START)
+        self.assertEqual(data["merged_by"], "octocat")
+        self.assertEqual(data["merge_commit"], "0123456789abcdef")
+
     def test_merge_at_exact_offset_boundary_keeps_metadata(self):
         conn, source = _new_store()
         self.addCleanup(conn.close)
