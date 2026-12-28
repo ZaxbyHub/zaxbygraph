@@ -21,6 +21,7 @@ from zaxbygraph.db import SCHEMA_VERSION, connect, init_schema
 
 
 _CHILD = """
+import os
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -31,12 +32,20 @@ if sys.argv[4] == "hold":
     lock = acquire_sync_lock(Path(sys.argv[2]))
     assert lock is not None
 try:
-    Path(sys.argv[3]).touch()
+    ready = Path(sys.argv[3])
+    temporary = ready.with_suffix(".writing")
+    temporary.write_text(str(os.getpid()), encoding="ascii")
+    temporary.replace(ready)
     sys.stdin.buffer.read(1)
 finally:
     if lock is not None:
         lock.release_owned()
 """
+
+
+def _interpreter_pid(path):
+    # A Windows venv launcher may start the interpreter in a second process.
+    return int(path.with_suffix(".ready").read_text(encoding="ascii"))
 
 
 @contextmanager
@@ -95,14 +104,14 @@ def test_no_migration():
             assert data["joined"] and data["mcp"] and data["mcp_clients"]
             run.assert_not_called()
             assert owner.poll() is None
-            assert sync.read_lock_observer(path)["pid"] == owner.pid
+            assert sync.read_lock_observer(path)["pid"] == _interpreter_pid(path)
 
 
 def test_reused_pid():
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "store.db"
         with _child(path, hold=False) as unrelated:
-            stale = {"host": socket.gethostname(), "pid": unrelated.pid,
+            stale = {"host": socket.gethostname(), "pid": _interpreter_pid(path),
                      "started_at": "2020-01-01T00:00:00Z"}
             lockfile = sync.lock_path_for(path)
             lockfile.write_bytes(b"\x00" + json.dumps(stale).encode("utf-8"))
