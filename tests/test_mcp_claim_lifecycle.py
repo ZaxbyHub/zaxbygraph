@@ -247,12 +247,16 @@ class ClaimLifecycleTests(unittest.TestCase):
             with _hold_result() as (ready, resume):
                 _begin(session, "broken", settle=0)
                 self.assertTrue(ready.wait(5))
-                with patch.object(session.stdout, "flush", side_effect=OSError(errno.EINVAL, "pipe")):
+                with patch.object(
+                    session.stdout, "flush", side_effect=OSError(errno.EINVAL, "pipe"),
+                ) as failed_flush:
                     resume.set()
                     self.assertTrue(self.fake.wait_for(_released))
-                    # A blocking text reader wakes on the next frame or EOF.
-                    session.request("ping")
-                    self.assertTrue(session.finished.wait(5))
+                    failed_flush.assert_called_once_with()
+                # Restore a healthy stream before waking the reader. Otherwise
+                # an unrelated ping failure can mask a lost worker exception.
+                session.request("ping")
+                self.assertTrue(session.finished.wait(5), "worker delivery failure was lost")
         finally:
             session.stdin.send_eof()
             session._thread.join(5)
