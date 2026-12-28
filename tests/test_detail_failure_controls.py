@@ -101,6 +101,11 @@ def test_missing_exact_retry_retains_debt_without_tombstone():
             super().__init__()
             self.deletion_candidates = []
 
+        def probe_repository(self):
+            # A fabricated 404 must reach the state assertion, even when
+            # the repository is readable but the item is absent.
+            return True
+
         def check_deleted(self, numbers):
             self.deletion_candidates.extend(numbers)
             return {n: "deleted" for n in numbers}
@@ -115,8 +120,14 @@ def test_missing_exact_retry_retains_debt_without_tombstone():
         del source.issues[209]
         del source.issues[210]
         sync_repo(conn, source, REPO, force=True, fetch_source="rest")
-        assert conn.execute("SELECT 1 FROM sync_pending WHERE repo=? AND number=209 AND reason='detail'", (REPO,)).fetchone()
-        assert conn.execute("SELECT state FROM items WHERE repo=? AND number=209", (REPO,)).fetchone()[0] == "open"
+        state = conn.execute(
+            "SELECT state FROM items WHERE repo=? AND number=209", (REPO,)
+        ).fetchone()
+        assert state and state[0] == "open", "an omitted retry must not mark the item gone"
+        assert conn.execute(
+            "SELECT 1 FROM sync_pending WHERE repo=? AND number=209 AND reason='detail'",
+            (REPO,),
+        ).fetchone(), "an omitted retry must retain detail debt"
         assert source.deletion_candidates == [210]
         assert conn.execute("SELECT state FROM items WHERE repo=? AND number=210", (REPO,)).fetchone()[0] == "deleted"
     finally:
