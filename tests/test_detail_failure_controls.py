@@ -3,7 +3,9 @@ from __future__ import annotations
 import pytest
 
 from fixtures import REPO, ts
-from test_poison_item_isolation import _RestSource, _TornRetrySource, _add_pr, _new_store, _sync
+from test_poison_item_isolation import (
+    _GraphQLSource, _RestSource, _TornRetrySource, _add_pr, _new_store, _sync,
+)
 from zaxbygraph.query import status
 from zaxbygraph.store import write_pending
 from zaxbygraph.github import GitHubError, GitHubTransportError
@@ -130,6 +132,47 @@ def test_missing_exact_retry_retains_debt_without_tombstone():
         ).fetchone(), "an omitted retry must retain detail debt"
         assert source.deletion_candidates == [210]
         assert conn.execute("SELECT state FROM items WHERE repo=? AND number=210", (REPO,)).fetchone()[0] == "deleted"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("reply,live", [
+    (None, None), (404, None), (410, 211), (None, 211),
+])
+def test_retry_without_a_listed_row_is_not_a_deletion_witness(reply, live):
+    class Source(_GraphQLSource):
+        def __init__(self):
+            super().__init__()
+            self.probes = []
+
+        def get_issues(self, numbers):
+            if numbers == [209]:
+                return {} if reply is None else {209: (None, reply)}
+            return super().get_issues(numbers)
+
+        def probe_repository(self):
+            return True
+
+        def check_deleted(self, numbers, corroborator):
+            self.probes.append((list(numbers), corroborator()))
+            return {n: "deleted" for n in numbers}
+
+    conn = _new_store()
+    try:
+        source = Source()
+        for n in (209, 210):
+            _add_pr(source, n, ts(n), str(n), f"{n}.py")
+        _sync(conn, source, "graphql")
+        write_pending(conn, REPO, [209], "detail")
+        del source.issues[209]
+        del source.issues[210]
+        if live is not None:
+            _add_pr(source, live, ts(live), "listed", "listed.py")
+        sync_repo(conn, source, REPO, force=True, fetch_source="graphql")
+        assert source.probes == [([210], live)], "an unlisted retry cannot vouch for deletion"
+        states = dict(conn.execute("SELECT number, state FROM items WHERE repo=?", (REPO,)))
+        assert states[209] == {None: "open", 404: "deleted", 410: "transferred"}[reply]
+        assert states[210] == "deleted"
     finally:
         conn.close()
 
