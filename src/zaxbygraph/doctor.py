@@ -2476,7 +2476,8 @@ def doctor(
         store_db.parent.mkdir(parents=True, exist_ok=True)
         lock = acquire_sync_lock(store_db, wait=False)
         if lock is None:
-            winner["consolidation_refused"] = "sync is in progress"
+            # A foreign-host record can refuse acquisition even without a live writer.
+            winner["consolidation_refused"] = "sync lock unavailable"
         else:
             try:
                 try:
