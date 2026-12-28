@@ -4812,14 +4812,16 @@ def _live_check_state(gh, path: str, combined: dict) -> tuple[str | None, bool]:
     # has finished. A real pending context must still block success.
     empty = combined.get("statuses") == [] and combined.get("total_count", 0) == 0
     pending = legacy != "success" and not (legacy == "pending" and empty)
-    deadline = monotonic() + 30
+    # Compute elapsed time first. On a coarse clock, adding a deadline and
+    # subtracting the same tick can round the first timeout above 30 seconds.
+    started = monotonic()
     page, size = 1, 20
     expected = None
     seen = 0
     ids: set[int] = set()
     complete = False
     for _ in range(_BRIEF_CHECK_MAX_PAGES):
-        remaining = deadline - monotonic()
+        remaining = 30 - (monotonic() - started)
         if remaining <= 0:
             break
         try:

@@ -51,6 +51,14 @@ def _read(rest):
 
 
 class LiveCheckControls(unittest.TestCase):
+    def test_same_clock_tick_keeps_timeout_within_budget(self):
+        # Repeated coarse monotonic readings are valid. Adding the deadline
+        # and subtracting the same float can round just above 30 seconds.
+        with patch.object(derive, "monotonic", return_value=2.2):
+            state, row = _read(Checks([check(1, "success")]))
+        self.assertEqual(state, "success")
+        self.assertNotIn("ci_incomplete", row)
+
     def test_pending_and_non_failing_outcomes(self):
         success = check(1, "success")
         active = dict(check(2, None), status="in_progress")
