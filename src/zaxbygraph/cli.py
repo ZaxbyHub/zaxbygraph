@@ -3903,18 +3903,13 @@ def cmd_snapshot_publish(args: argparse.Namespace) -> int:
     # than the null block the connection-less envelope defaulted to.
     pre_fresh = _snapshot_freshness(store_db, repo)
     try:
-        result = snapshot_publish(store_db, args.target, args.publisher,
-                               expected_repo=repo)
+        result = snapshot_publish(
+            store_db, args.target, args.publisher, expected_repo=repo,
+            allow_revision_loss=args.allow_revision_loss,
+        )
     except SnapshotError as exc:
-        # The refusal's own exit code, honoured here as in cmd_snapshot_pull.
-        # The exit-1 raises are the per-attempt inspection refusal
-        # (dest_uninspectable: a stat/open fault on the destination or store
-        # path). Every publish-reachable raise -- including git_timeout,
-        # whose hint says to retry -- uses the default 2. That is a policy,
-        # not a claim about causes: dest_open can be a busy destination and
-        # dest_sidecar_stale's first leg is an uninspectable -wal, and
-        # git_timeout fires from the transport before the destination is
-        # inspected at all. So this is consistency, not a behaviour change.
+        # Match pull: source_unreachable exits 1, including when the other
+        # snapshot ref is readable. A guard refusal retains its own code.
         return _emit_snapshot_failure(
             args, exc.exit_code, exc.message, slug=repo, db_path=store_db,
             code_key=exc.code, hint=exc.hint, freshness=pre_fresh)
@@ -4870,6 +4865,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp_pub)
     sp_pub.add_argument("target", help="Target git repository (path or URL)")
     sp_pub.add_argument("--publisher", default=None, help="Publisher name recorded in the manifest")
+    sp_pub.add_argument(
+        "--allow-revision-loss", action="store_true",
+        help="Allow replacing more remote revisions or an invalid revision count",
+    )
     sp_pub.set_defaults(func=cmd_snapshot_publish)
     sp_pull = snap_sub.add_parser("pull", help="Verify and install a snapshot")
     add_common(sp_pull)

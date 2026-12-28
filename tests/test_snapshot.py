@@ -519,16 +519,9 @@ class SnapshotReviewFixTests(unittest.TestCase):
         try:
             db = _build_store(td)
             bare = _bare(td)
-            hook = bare / "hooks" / "pre-receive"
-            hook.write_text(
-                "#!/bin/sh\n"
-                'echo "custom snapshot namespace refused" >&2\n'
-                'while read old new ref; do\n'
-                '  case "$ref" in refs/zaxbygraph/*) exit 1 ;; esac\n'
-                'done\n',
-                encoding="utf-8")
-            import os as _os
-            _os.chmod(hook, 0o755)  # POSIX find_hook requires X_OK
+            # A real receive-pack refusal without an executable hook in
+            # the temporary directory (the Linux runner mounts it noexec).
+            _git("config", "receive.hideRefs", SNAPSHOT_REF, cwd=bare, check=True)
             out = publish(db, str(bare), publisher="fb")
             self.assertEqual(out["pushed_ref"], "refs/heads/" + SNAPSHOT_BRANCH)
             remote = _ls_remote(bare, "refs/heads/" + SNAPSHOT_BRANCH)
@@ -537,22 +530,16 @@ class SnapshotReviewFixTests(unittest.TestCase):
             shutil.rmtree(td, ignore_errors=True)
 
     def test_pull_accepts_branch_only_source(self) -> None:
-        # the source carries ONLY the branch fallback: a hooked target
+        # the source carries ONLY the branch fallback: a configured target
         # refuses the custom ref, publish lands on the branch, and pull
         # installs from it
         td = Path(tempfile.mkdtemp(prefix="branchonly_"))
         try:
             db = _build_store(td)
             bare = _bare(td)
-            hook = bare / "hooks" / "pre-receive"
-            hook.write_text(
-                "#!/bin/sh" + chr(10)
-                + 'while read old new ref; do' + chr(10)
-                + '  case "$ref" in refs/zaxbygraph/*) exit 1 ;; esac' + chr(10)
-                + 'done' + chr(10),
-                encoding="utf-8")
-            import os as _os
-            _os.chmod(hook, 0o755)
+            # A real receive-pack refusal without an executable hook in
+            # the temporary directory (the Linux runner mounts it noexec).
+            _git("config", "receive.hideRefs", SNAPSHOT_REF, cwd=bare, check=True)
             publish(db, str(bare), publisher="bo")
             self.assertIsNone(_ls_remote(bare, SNAPSHOT_REF),
                               "the custom ref must be absent on this target")
