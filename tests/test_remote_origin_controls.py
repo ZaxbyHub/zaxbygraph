@@ -72,6 +72,16 @@ class TestRemoteOriginControls(unittest.TestCase):
         self.assertIn("ZAXBYGRAPH_PROXY_FORGE_HOST", str(caught.exception))
         self.assertNotIn("secret", str(caught.exception))
 
+        # The simple O/R.git case still looks like a valid slug even when
+        # the attribution path forgets to strip the suffix. A separate .git
+        # component would instead leave an invalid third path component.
+        separate = "http://127.0.0.1:41233/git/O/R/.git/"
+        with patch.dict(repo.os.environ, {repo._PROXY_ENV_VAR: "ghe.example.org"}):
+            self.assertEqual(self.origin(separate), ("ghe.example.org", "o/r"))
+        with patch.dict(repo.os.environ, {repo._PROXY_ENV_VAR: ""}):
+            with self.assertRaisesRegex(repo.RepoError, "ZAXBYGRAPH_PROXY_FORGE_HOST"):
+                self.origin(separate)
+
     def test_single_label_http_hosts_remain_valid_and_case_folds(self) -> None:
         self.assertEqual(
             self.origin("https://GHE/Owner/Repo.git"), ("ghe", "owner/repo")
