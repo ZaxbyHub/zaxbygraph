@@ -568,7 +568,8 @@ review request, or a live block that exceeds the packet budget, yields
 The probe and up to 10 PRs cost at most `1 + N × (3 + 100)` requests.
 Each request has a 30-second timeout. All check pages for a PR share
 30 seconds, including retries with smaller pages when a response exceeds
-256 KiB. The total timeout allowance is at most 1,230 seconds for 10 PRs,
+256 KiB. The reader stops at the first byte beyond this limit and discards
+`gh` stderr. The total timeout allowance is at most 1,230 seconds for 10 PRs,
 plus process startup and local work.
 
 Configuration lives in a `[triage]` TOML table resolved through the same

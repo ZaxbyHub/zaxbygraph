@@ -1,7 +1,10 @@
 """Extra coverage for partial GitHub responses and bounded live briefs."""
 
 import json
+import os
 import subprocess
+import sys
+import threading
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -48,6 +51,100 @@ def _read(rest):
     assert set(ci) == {"sha", "state", "contexts"}
     assert set(ci["state"]) == {"untrusted_text"}
     return plain(ci["state"]), row
+
+
+class LiveCaptureControls(unittest.TestCase):
+    def test_real_child_is_cut_off_at_the_first_oversize_byte(self):
+        # Give the reader a real OS pipe. A failed write after the reader
+        # closes it must still count as overflow and trigger the smaller page.
+        run = subprocess.run
+        read = os.read
+        sizes, delivered = [], []
+        rest = Checks([check(1, "failure")])
+
+        def observed_read(fd, count):
+            chunk = read(fd, count)
+            if threading.current_thread() is not threading.main_thread():
+                delivered.append(len(chunk))
+            return chunk
+
+        def respond(argv, **kwargs):
+            path = urlsplit(argv[2])
+            if path.path.endswith("/check-runs"):
+                size = int(parse_qs(path.query)["per_page"][0])
+                sizes.append(size)
+                if len(sizes) == 1:
+                    with patch.object(os, "read", observed_read):
+                        result = run([
+                            sys.executable, "-B", "-c",
+                            "import sys\n"
+                            "sys.stderr.buffer.write(b'e' * 524288)\n"
+                            "sys.stdout.buffer.write(b'x' * 2097152)\n",
+                        ], **kwargs)
+                    self.assertTrue(result.stdout is None, 'stdout was accumulated in memory')
+                    self.assertTrue(result.stderr is None, 'stderr was accumulated in memory')
+                    return result
+            return rest(argv, **kwargs)
+
+        state, row = _read(respond)
+        self.assertEqual(sizes, [20, 5])
+        self.assertEqual(sum(delivered), derive._GH_STDOUT_BYTE_CAP + 1)
+        self.assertEqual(state, "failure")
+        self.assertNotIn("ci_incomplete", row)
+
+    def test_capture_is_inclusive_and_does_not_wait_for_an_inherited_writer(self):
+        retained = []
+        writers = []
+        guard_fired = threading.Event()
+
+        def release():
+            while retained:
+                os.close(retained.pop())
+
+        def watchdog():
+            guard_fired.set()
+            release()
+
+        def respond(argv, **kwargs):
+            writer = kwargs["stdout"]
+            writers.append(writer)
+            retained.append(os.dup(writer))
+            chunk = b"{}" + b" " * (derive._GH_STDOUT_BYTE_CAP - 2)
+            while chunk:
+                chunk = chunk[os.write(writer, chunk):]
+            return subprocess.CompletedProcess(argv, 0)
+
+        timer = threading.Timer(5, watchdog)
+        timer.start()
+        try:
+            with patch("subprocess.run", side_effect=respond):
+                live, error = derive._brief_live(REPO, [], "offline-gh")
+            self.assertIsNone(error)
+            self.assertEqual(live["prs"], [])
+            self.assertFalse(guard_fired.is_set())
+            self.assertEqual(len(writers), 1)
+            with self.assertRaises(OSError):
+                os.fstat(writers[0])
+        finally:
+            timer.cancel()
+            timer.join()
+            release()
+
+    def test_launch_failure_and_timeout_close_the_pipe(self):
+        for exc in (OSError("no gh"), subprocess.TimeoutExpired("offline-gh", 1)):
+            writers = []
+
+            def fail(argv, **kwargs):
+                writers.append(kwargs["stdout"])
+                raise exc
+
+            with self.subTest(exc=exc), patch("subprocess.run", side_effect=fail):
+                live, error = derive._brief_live(REPO, [], "offline-gh")
+                self.assertIsNone(live)
+                self.assertIn("probe failed", error)
+                self.assertEqual(len(writers), 1)
+                with self.assertRaises(OSError):
+                    os.fstat(writers[0])
 
 
 class LiveCheckControls(unittest.TestCase):

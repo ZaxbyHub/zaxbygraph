@@ -34,6 +34,7 @@ import fnmatch
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import subprocess
@@ -4892,6 +4893,97 @@ def _live_truncated(block: dict | None) -> bool:
     )))
 
 
+def _live_pipe_reader(fd: int):
+    """Return immediately when the pipe has no bytes, even on Windows 3.11."""
+    if os.name != "nt":
+        os.set_blocking(fd, False)
+
+        def read(size):
+            try:
+                return os.read(fd, size)
+            except BlockingIOError:
+                return b""
+
+        return read
+
+    # Windows 3.11 does not support os.set_blocking on pipes. There is a
+    # single reader, so the bytes PeekNamedPipe reports cannot disappear.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    count = ctypes.POINTER(wintypes.DWORD)
+    peek.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                     count, count, count)
+    peek.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(fd)
+
+    def read_windows(size):
+        available = wintypes.DWORD()
+        if not peek(handle, None, 0, None, ctypes.byref(available), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return os.read(fd, min(size, available.value)) if available.value else b""
+
+    return read_windows
+
+
+def _live_api_bytes(gh_path: str, api_path: str, timeout: float) -> bytes:
+    """Keep at most one byte past the response limit, including on failed calls."""
+    done = threading.Event()
+    output = bytearray()
+    failures = []
+    reader, writer = os.pipe()
+
+    def drain():
+        try:
+            read = _live_pipe_reader(reader)
+            while len(output) <= _GH_STDOUT_BYTE_CAP:
+                # Observe process completion before checking for buffered data.
+                # A helper that inherited stdout must not keep this call alive.
+                finished = done.is_set()
+                chunk = read(min(65536, _GH_STDOUT_BYTE_CAP + 1 - len(output)))
+                if chunk:
+                    output.extend(chunk)
+                elif finished:
+                    return
+                else:
+                    done.wait(0.001)
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            os.close(reader)
+
+    try:
+        try:
+            worker = threading.Thread(target=drain)
+            worker.start()
+        except BaseException:
+            os.close(reader)
+            raise
+        try:
+            proc = subprocess.run(
+                [gh_path, "api", api_path], stdout=writer,
+                stderr=subprocess.DEVNULL, timeout=timeout,
+            )
+        finally:
+            done.set()
+            worker.join()
+    finally:
+        os.close(writer)
+
+    if failures:
+        raise RuntimeError("could not read gh response") from failures[0]
+    data = output if proc.stdout is None else proc.stdout
+    # Closing an oversized pipe can make the writer exit nonzero. Prefer
+    # the size signal so the check-run reader can retry with a smaller page.
+    if len(data) > _GH_STDOUT_BYTE_CAP:
+        raise _LivePageTooLarge(f"gh api {api_path}: response too large")
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh api {api_path} exited {proc.returncode}")
+    return bytes(data)
+
+
 def _brief_live(
     repo: str, pr_numbers: list[int], gh_path: str
 ) -> tuple[dict | None, str | None]:
@@ -4907,20 +4999,12 @@ def _brief_live(
     L = 100 check pages including size retries, and one review page.
     Each call has a 30s timeout. All check requests for one PR share
     30s, so the total timeout budget is 30 * (1 + 4N) seconds. The
-    256 KiB response limit applies before parsing. Only the first ten
+    256 KiB response limit applies while reading. Only the first ten
     legacy contexts and the first 30 reviews are displayed."""
 
     def _gh(api_path: str, timeout: float = 30):
-        proc = subprocess.run(
-            [gh_path, "api", api_path],
-            capture_output=True,
-            timeout=timeout,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"gh api {api_path} exited {proc.returncode}")
-        if len(proc.stdout) > _GH_STDOUT_BYTE_CAP:
-            raise _LivePageTooLarge(f"gh api {api_path}: response too large")
-        return json.loads(proc.stdout.decode("utf-8", "replace"))
+        data = _live_api_bytes(gh_path, api_path, timeout)
+        return json.loads(data.decode("utf-8", "replace"))
 
     try:
         _gh(f"repos/{repo}")
