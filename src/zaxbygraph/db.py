@@ -231,7 +231,8 @@ _MAX_SQLITE_CACHE_KIB = (1 << 31) - 1
 
 
 def open_existing(
-    db_path: Path, *, mmap_size: int | None = None, cache_kib: int | None = None
+    db_path: Path, *, mmap_size: int | None = None, cache_kib: int | None = None,
+    busy_timeout_ms: int = 5000,
 ) -> sqlite3.Connection:
     """Open an existing graph read-only; NEVER create anything (issue #2).
 
@@ -245,8 +246,11 @@ def open_existing(
     cannot serve the corpus, and a corrupt file surfaces as
     sqlite3.DatabaseError from the first statement.
 
-    Optional mmap bytes and cache kibibytes apply to this connection only.
+    Optional mmap bytes, cache kibibytes and lock waits apply to this connection
+    only. A short wait also bounds contention during the initial FTS probe.
     """
+    if type(busy_timeout_ms) is not int or not 0 <= busy_timeout_ms <= 5000:
+        raise ValueError("busy_timeout_ms must be an integer from 0 through 5000")
     for name, value, maximum in (
         ("mmap_size", mmap_size, _MAX_SQLITE_MMAP_BYTES),
         ("cache_kib", cache_kib, _MAX_SQLITE_CACHE_KIB),
@@ -259,7 +263,7 @@ def open_existing(
     conn = sqlite3.connect(_readonly_uri(db_path), uri=True)
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
         if mmap_size is not None:
             conn.execute(f"PRAGMA main.mmap_size = {mmap_size}").close()
         if cache_kib is not None:

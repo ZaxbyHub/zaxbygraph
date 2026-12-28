@@ -1795,9 +1795,12 @@ def open_items(
     if kind is not None and kind not in ("issue", "pr"):
         raise ValueError(f"kind must be 'issue' or 'pr', not {kind!r}")
     repo = _fold_repo(repo)
+    # After a large sync, sampled statistics can make a repo-only index
+    # look as selective as (kind, state). Most rows in a history are closed.
+    # Hint at that skew without requiring an index on an older store.
     sql = """
         SELECT repo, number, kind, title, author, updated_at, html_url
-        FROM items WHERE state = 'open'
+        FROM items WHERE unlikely(state = 'open')
     """
     params: list[object] = []
     if repo:

@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.10.0 hash=8774ca150f2f254ea5410d01bc68a1da2840af2b35da05661ea22b4d3f65a546 -->
+<!-- zaxbygraph skill-version: 0.10.0 hash=7e2e343047927f4173d2e0d3204695bb3eb417b530c99fe421ddcfcbd9e120b4 -->
 
 # ZaxbyGraph
 
@@ -173,6 +173,23 @@ zaxbygraph sql "SELECT c.kind, c.github_id, c.html_url, snippet(comments_fts, -1
 
 Older versions may pick a different snippet when BM25 ties. Cite the returned
 URL only after confirming that this row contains the evidence you need.
+
+## Optional foreground reader
+
+For repeated ordinary searches on one synced store, start
+`zaxbygraph mcp --warm-read --repo owner/repo --db PATH` in a separate
+terminal. Set `ZAXBYGRAPH_IPC=1` and assign the printed session ID to
+`ZAXBYGRAPH_IPC_SESSION` in the client environment. Keep the ID private.
+Use the same explicit repository and database on both sides.
+
+The CLI verifies the current store for each reply. A single current
+`item`, a bounded `open` page, and a default-policy `search` can use the
+reader. Only the most recent matching search can be reused. Unsupported
+operations, large results, unavailable or slow readers, and stale replies
+fall back to the usual read path. This does not replace a sync or change
+the freshness rules. Run `zaxbygraph mcp --close-warm-read SESSION` when
+finished and clear both environment variables. The foreground reader
+also exits after five minutes of inactivity.
 
 ## Which command answers which question
 

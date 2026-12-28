@@ -1201,8 +1201,19 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
     finally:
         ro.close()
 
+def _warm_candidate(args: argparse.Namespace, op: str, **params):
+    if os.environ.get("ZAXBYGRAPH_IPC") != "1" or getattr(args, "max_age", None) is not None:
+        return None
+    session = os.environ.get("ZAXBYGRAPH_IPC_SESSION")
+    if not session:
+        return None
+    from .warm_read import Candidate
+
+    return Candidate(session, op, params)
+
+
 def _open_for_read(
-    args: argparse.Namespace, *, allow_uninitialized: bool = False
+    args: argparse.Namespace, *, allow_uninitialized: bool = False, warm=None
 ) -> tuple[sqlite3.Connection, str | None, Path]:
     """Resolution + corpus guards for every read command (issue #2 AC3/AC4).
 
@@ -1261,8 +1272,14 @@ def _open_for_read(
             )
         return conn, None, db_path
     slug = repo
+    if warm is not None:
+        # Do not pin a local SQLite reader while waiting for a peer.
+        warm.fetch(db_path, slug)
     try:
         conn = open_existing(db_path)
+        if warm is not None and not warm.verify(conn, db_path):
+            conn.close()
+            conn = open_existing(db_path)
         # PR #98 review P5: recorded the moment the open succeeds, BEFORE
         # any guard below can refuse — a guard refusal (mismatched casing,
         # no-corpus) is still a post-open failure whose envelope deserves
@@ -1343,15 +1360,15 @@ def _open_for_read(
     return conn, slug, db_path
 
 
-def _run_read(args: argparse.Namespace, query_fn, *extra) -> int:
+def _run_read(args: argparse.Namespace, query_fn, *extra, warm=None) -> int:
     repo: str | None = None
     db_path: Path | None = None
     try:
-        conn, repo, db_path = _open_for_read(args)
+        conn, repo, db_path = _open_for_read(args, warm=warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
-        data = query_fn(conn, *extra, repo=repo)
+        data = warm.data if warm and warm.hit else query_fn(conn, *extra, repo=repo)
         fresh = _freshness(conn, repo)
         line = _identity_line(conn, repo, db_path)
     except LookupError as exc:
@@ -1674,7 +1691,13 @@ def cmd_search(args: argparse.Namespace) -> int:
             match_policy=args.match_policy,
         )
 
-    return _run_read_promote_truncated(args, _query)
+    warm = None
+    if args.intent == "all" and args.match_policy == "default":
+        warm = _warm_candidate(
+            args, "search", query=args.query, limit=args.limit, offset=offset,
+            exclude_bots=exclude_bots,
+        )
+    return _run_read_promote_truncated(args, _query, warm=warm)
 
 
 def _parse_as_of(value: str) -> datetime:
@@ -1701,8 +1724,14 @@ def _item_not_found_row(number: int) -> dict:
 def cmd_item(args: argparse.Namespace) -> int:
     repo: str | None = None
     db_path: Path | None = None
+    warm = None
+    numbers = list(getattr(args, "number") or [])
+    exclude_bots = bool(getattr(args, "no_bots", False))
+    if (len(numbers) == 1 and not getattr(args, "history", False)
+            and getattr(args, "as_of", None) is None):
+        warm = _warm_candidate(args, "item", number=numbers[0], exclude_bots=exclude_bots)
     try:
-        conn, repo, db_path = _open_for_read(args)
+        conn, repo, db_path = _open_for_read(args, warm=warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
@@ -1730,13 +1759,12 @@ def cmd_item(args: argparse.Namespace) -> int:
                     db_path=db_path,
                     code_key="bad_as_of",
                 )
-        numbers = list(getattr(args, "number") or [])
-        exclude_bots = bool(getattr(args, "no_bots", False))
         if len(numbers) <= 1:
             # Single number: the historical object payload, byte-identical to
             # the pre-v8 shape when neither evidence-history flag is passed.
             number = numbers[0] if numbers else None
-            data = item(conn, number, repo=repo, exclude_bots=exclude_bots)
+            data = (warm.data if warm and warm.hit
+                    else item(conn, number, repo=repo, exclude_bots=exclude_bots))
             if data is not None:
                 if at is not None:
                     data = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
@@ -2018,7 +2046,8 @@ def cmd_open(args: argparse.Namespace) -> int:
             conn, limit, offset, kind=kind, label=label, repo=repo
         )
 
-    return _run_read(args, _query)
+    warm = _warm_candidate(args, "open", limit=limit, offset=offset, kind=kind, label=label)
+    return _run_read(args, _query, warm=warm)
 
 
 def cmd_path(args: argparse.Namespace) -> int:
@@ -2937,7 +2966,7 @@ def cmd_claims(args: argparse.Namespace) -> int:
 
 
 def _run_read_promote_truncated(
-    args: argparse.Namespace, query_fn, *extra
+    args: argparse.Namespace, query_fn, *extra, warm=None
 ) -> int:
     """_run_read for the product queries (issue #7): a data-level
     `truncated` key (file_history's over-fetch evidence) is promoted to
@@ -2945,11 +2974,11 @@ def _run_read_promote_truncated(
     repo: str | None = None
     db_path: Path | None = None
     try:
-        conn, repo, db_path = _open_for_read(args)
+        conn, repo, db_path = _open_for_read(args, warm=warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
-        data = query_fn(conn, *extra, repo=repo)
+        data = warm.data if warm and warm.hit else query_fn(conn, *extra, repo=repo)
         truncated = False
         if isinstance(data, dict) and "truncated" in data:
             truncated = bool(data.pop("truncated"))
@@ -3422,6 +3451,24 @@ def cmd_skill(args: argparse.Namespace) -> int:
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
+    if getattr(args, "close_warm_read", None) is not None:
+        from .warm_ipc import close_session
+
+        if not close_session(args.close_warm_read):
+            return emit_failure(args, 1, "warm read session did not acknowledge close")
+        return 0
+    if getattr(args, "warm_read", False):
+        if not args.repo or not args.db:
+            return emit_failure(args, 2, "--warm-read requires explicit --repo and --db")
+        from .mcp_server import serve_warm_read
+
+        try:
+            conn, repo, db_path = _open_for_read(args)
+        except _ReadFailure as exc:
+            return _emit_read_failure(args, exc, args.repo, args.db)
+        conn.close()
+        serve_warm_read(sys.stdout, db_path, repo)
+        return 0
     # Deferred import: mcp_server imports this module's helpers, so the
     # dependency only ever points one way at import time.
     from zaxbygraph.mcp_server import serve
@@ -4995,6 +5042,11 @@ def build_parser() -> argparse.ArgumentParser:
             "(default 900; env ZAXBYGRAPH_MCP_STALE_SECONDS)"
         ),
     )
+    session = sp.add_mutually_exclusive_group()
+    session.add_argument("--warm-read", action="store_true",
+                         help="Serve local item, open and search reads for --repo and --db")
+    session.add_argument("--close-warm-read", metavar="SESSION",
+                         help="Close a local foreground read session")
     sp.set_defaults(func=cmd_mcp)
     return p
 
