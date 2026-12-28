@@ -9,8 +9,8 @@ JSON envelope `{ok, db, repo, freshness, data, truncated}` (plus
 Framing: newline-delimited JSON-RPC 2.0 over TEXT streams — one UTF-8
 JSON object per line. stdout carries ONLY protocol frames; every log line
 goes to stderr. serve() returns at stdin EOF without joining in-flight
-background jobs (daemon threads; the whole-run sync lock's same-host
-dead-PID takeover recovers abandoned locks).
+background jobs (daemon threads). A later writer recovers an abandoned
+same-host record after the operating system releases the lock.
 
 Disclosed boundaries:
 - Requests are serialized; messages that arrive while the server awaits
@@ -300,82 +300,84 @@ def _default_sync_runner(
         conn.close()
 
 
-def _start_job(db_path: Path, slug: str, sync_runner) -> tuple[str, bool]:
-    """Start one background sync for (db_path, slug); never blocks.
-
-    Single-flight is enforced twice, in this order: an atomic registry
-    check keyed by the exact db_path string (covers injected runners that
-    hold no OS lock), then the whole-run sync lock (covers other
-    processes). The thread body clears its registry state in its
-    `finally` BEFORE releasing the lock, so a stale read can never see a
-    free lock behind a still-running registry entry. Returns
-    (job_id, started); started is False when an equivalent job is already
-    in flight or the lock is held elsewhere (reported as joined).
-    """
+def _start_job(
+    db_path: Path, slug: str, sync_runner, *, host: str = DEFAULT_HOST,
+    force: bool = False, include_patches: bool = False,
+    numbers: list[int] | None = None, source: str | None = None,
+) -> tuple[str, bool]:
+    """Reserve one writer per path. Only a launched, equivalent job can join."""
     key = str(db_path)
+    request = (host, slug, force, include_patches, tuple(numbers or ()), source)
+
+    def busy() -> ToolError:
+        return ToolError(
+            "sync_busy", "The store is busy. This sync request did not start.",
+            hint="Check graph_status and retry. If it stays busy, check the sync lock owner.",
+            slug=slug, db_path=db_path,
+        )
+
     with _JOBS_LOCK:
         for job_id, job in _JOBS.items():
-            if job["db_path"] == key and job["state"] == "running":
-                return job_id, False
-        finished = [k for k, v in _JOBS.items() if v["state"] != "running"]
-        while len(finished) >= 50:  # settled bound: after insert at most 50
-            # finished entries remain
-            _JOBS.pop(finished.pop(0), None)
+            if job["db_path"] == key and job["state"] in ("starting", "running"):
+                if job["state"] == "running" and job["_request"] == request:
+                    return job_id, False
+                raise busy()
+        finished = [k for k, v in _JOBS.items() if v["state"] in ("done", "failed")]
+        for old_id in finished[:-50]:
+            del _JOBS[old_id]
         job_id = f"sync-{next(_JOB_SEQ)}"
-        _JOBS[job_id] = {
-            "id": job_id,
-            "db_path": key,
-            "repo": slug,
-            "state": "running",
-            "error": None,
+        job = _JOBS[job_id] = {
+            "id": job_id, "db_path": key, "repo": slug,
+            "state": "starting", "error": None, "_request": request,
         }
-    try:
-        lock = acquire_sync_lock(db_path)
-    except Exception as exc:
-        # Any failure here (not just OSError) must roll the entry back,
-        # or every later read joins a phantom forever (review F9).
-        with _JOBS_LOCK:
-            _JOBS.pop(job_id, None)
-        raise
-    if lock is None:
-        # Another process owns the run lock: our caller joins it. Roll
-        # the entry back — no thread exists to transition it, and a
-        # stuck 'running' row would wedge single-flight forever
-        # (review round-3). The external sync stays visible through
-        # read_lock_observer.
-        with _JOBS_LOCK:
-            _JOBS.pop(job_id, None)
-        return "external", False
 
     def _body() -> None:
+        error = None
         try:
             sync_runner(db_path, slug)
-            with _JOBS_LOCK:
-                _JOBS[job_id]["state"] = "done"
-        except BaseException as exc:  # contained: job marked failed, logged
-            _log(f"background sync {job_id} for {slug} failed: {exc}")
-            with _JOBS_LOCK:
-                _JOBS[job_id]["state"] = "failed"
-                _JOBS[job_id]["error"] = str(exc)
+        except BaseException as exc:
+            try:
+                error = str(exc) or type(exc).__name__
+            except BaseException:
+                error = type(exc).__name__
         finally:
-            # Registry state first, then the lock (plan-pinned order).
+            # Publish the terminal result even when stderr has been closed.
+            with _JOBS_LOCK:
+                job["state"] = "failed" if error is not None else "done"
+                job["error"] = error
             lock.release_owned()
+        if error is not None:
+            try:
+                _log(f"background sync {job_id} for {slug} failed: {error}")
+            except Exception:
+                pass  # graph_status already carries the failure
 
+    lock = None
     try:
+        lock = acquire_sync_lock(db_path)
+        if lock is None:
+            # An OS lock carries no proof of the repo or requested work.
+            raise busy()
         threading.Thread(target=_body, name=f"zaxbygraph-{job_id}", daemon=True).start()
-    except BaseException as exc:
-        # Roll everything back: the lock is ours, the registry entry is
-        # ours, and no thread exists to release either (review F9).
+    except BaseException:
         with _JOBS_LOCK:
             _JOBS.pop(job_id, None)
-        lock.release_owned()
+        if lock is not None:
+            lock.release_owned()
         raise
+    with _JOBS_LOCK:
+        if job["state"] == "starting":  # a fast worker can already be done
+            job["state"] = "running"
     return job_id, True
 
 
 def _jobs_snapshot(db_key: str) -> list[dict]:
     with _JOBS_LOCK:
-        return [dict(job) for job in _JOBS.values() if job["db_path"] == db_key]
+        return [
+            {k: v for k, v in job.items() if k != "_request"}
+            for job in _JOBS.values()
+            if job["db_path"] == db_key and job["state"] != "starting"
+        ]
 
 
 #: (db_path string, slug) -> time.monotonic() of the last FAILED
@@ -941,13 +943,10 @@ def _read_envelope(conn, slug, db_path, data, truncated, ctx) -> dict:
     """Envelope for a successful read, with the staleness refresh kick.
 
     A stale read (age_s > stale_after_s) answers from current data and
-    starts at most one background sync; freshness.refreshing is true when
-    a refresh was started or is already in flight (a joined read is
-    genuinely refreshing too — preserving C9). The kicked runner runs
-    under CF-B refresh isolation (snapshot-restore + failure backoff);
-    the explicit `sync` tool keeps the plain runner. Only a
-    backoff-suppressed re-arm leaves refreshing unset and carries
-    freshness.refresh_failed naming the recorded failure. Failed reads
+    starts or joins an equivalent local refresh when possible. A busy
+    store still serves the read without claiming another job is refreshing
+    this repo. A failed background refresh also backs off re-arming and
+    reports freshness.refresh_failed. Failed reads
     never reach this function, so a no-corpus call never kicks a refresh
     (and never creates anything)."""
     fresh = _freshness(conn, slug)
@@ -967,10 +966,13 @@ def _read_envelope(conn, slug, db_path, data, truncated, ctx) -> dict:
                 # the injected body, so the contract holds either way.
                 kick_runner = _isolated_refresh_runner(ctx.sync_runner)
             try:
-                # started OR joined-in-flight (an external lock holder is
-                # a genuinely running sync too): refreshing is true.
-                _start_job(db_path, slug, kick_runner)
+                _start_job(
+                    db_path, slug, kick_runner, host=_call_state()["host"] or DEFAULT_HOST,
+                )
                 fresh["refreshing"] = True
+            except ToolError as exc:
+                if exc.code_key != "sync_busy":
+                    raise
             except Exception as exc:
                 _log(f"staleness refresh for {slug} could not start: {exc}")
     return build_envelope(
@@ -1807,7 +1809,7 @@ def _tool_sync(arguments: dict, ctx) -> dict:
             "config_error", str(exc),
             hint="set ZAXBYGRAPH_CHANGE_RETENTION to an integer from 1 through 1000000",
         ) from exc
-    slug, db_path = _resolve_target(arguments, ctx)
+    host, slug, db_path = _resolve_target_with_host(arguments, ctx)
     # The sync tool is the one explicit write surface: it may create what
     # a sync would create (cmd_sync's connect() does the same mkdir).
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1854,7 +1856,7 @@ def _tool_sync(arguments: dict, ctx) -> dict:
                 f"numbers is capped at {_MAX_NUMBERS} items",
                 hint=f"refresh at most {_MAX_NUMBERS} items per call",
             )
-        numbers = numbers_raw
+        numbers = list(numbers_raw)
     if runner is _default_sync_runner and (
         force or include_patches or numbers or source
     ):
@@ -1867,7 +1869,12 @@ def _tool_sync(arguments: dict, ctx) -> dict:
                 numbers=_numbers, source=_source,
             )
     try:
-        job_id, started = _start_job(db_path, slug, runner)
+        job_id, started = _start_job(
+            db_path, slug, runner, host=host, force=force, include_patches=include_patches,
+            numbers=numbers, source=source,
+        )
+    except ToolError:
+        raise
     except Exception as exc:
         raise ToolError(
             "runtime", f"sync could not start: {exc}", hint="check the database directory permissions"
@@ -3015,8 +3022,8 @@ _TOOL_SHAPES: dict[str, dict] = {
     },
     "sync": {
         "cli": None,  # the write surface; schema --output refuses non-read commands
-        "description": "The started-or-joined background sync job (never"
-        " blocks; graph_status reports progress).",
+        "description": "The new or equivalent local sync job. A conflicting or unverified"
+        " request returns sync_busy. Use graph_status to check progress.",
         "data_keys": ("job",),
         "data": _props(
             {
@@ -3027,8 +3034,7 @@ _TOOL_SHAPES: dict[str, dict] = {
                 },
                 "joined": {
                     "type": "boolean",
-                    "description": "a sync was already running and this call"
-                    " joined it",
+                    "description": "this call joined equivalent work in this server",
                 },
             },
             ("job",),
@@ -3820,7 +3826,7 @@ _TOOLS: list[dict] = [
     },
     {
         "name": "sync",
-        "description": "Start one background incremental sync; never blocks — returns a job id, graph_status reports progress",
+        "description": "Start a background sync or join matching work. Check graph_status and retry on sync_busy.",
         "inputSchema": _schema(
             {
                 "force": {"type": "boolean", "description": "Ignore the watermark; full pull"},

@@ -377,8 +377,6 @@ import json
 import socket
 import subprocess
 import sys
-import threading
-import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -479,9 +477,11 @@ class SyncLockTests(TempDBTest):
         return code, out.getvalue(), err.getvalue()
 
     def spawn_holder(self):
-        return subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"]
-        )
+        # Use the same real OS owner as the cross-process init regression.
+        from test_init_lock_order import _child
+
+        self.db_path.with_suffix(".ready").unlink(missing_ok=True)
+        return self.enterContext(_child(self.db_path, hold=True))
 
     def dead_pid(self):
         """A provably-dead pid (retried in the unlikely event of pid reuse)."""
@@ -502,10 +502,7 @@ class SyncLockTests(TempDBTest):
 
         # --- holder is a live process on this host: join with zero calls ---
         holder = self.spawn_holder()
-        self.addCleanup(holder.wait)
-        self.addCleanup(holder.kill)
-        self.assertTrue(_pid_alive(holder.pid), "holder child died prematurely")
-        self.write_lock(holder.pid, socket.gethostname())
+        self.assertIsNone(holder.poll(), "holder child died prematurely")
         code, out, err = self.cli_sync()
         self.assertEqual(code, 0, err)
         data = json.loads(out)
@@ -516,12 +513,16 @@ class SyncLockTests(TempDBTest):
         self.assertTrue(_pid_alive(holder.pid), "a joining sync must not kill the holder")
         # Round-2 critic blocker 3: the join path must NOT wipe the live
         # holder's payload (a wiped payload would let a third sync run).
-        payload = json.loads(self.lock_path().read_text(encoding="utf-8"))
-        self.assertEqual(payload["pid"], holder.pid, "join clobbered the holder's payload")
+        from zaxbygraph.sync import read_lock_observer
+        payload = read_lock_observer(self.db_path)
+        self.assertIsInstance(payload, dict)
+        self.assertTrue(_pid_alive(payload["pid"]))
         self.assertEqual(payload["host"], socket.gethostname())
+        holder.stdin.close()
+        holder.wait(timeout=10)
 
         # --- holder on a different host: never stolen, treated as held ---
-        self.write_lock(holder.pid, "foreign-host-" + socket.gethostname())
+        self.write_lock(os.getpid(), "foreign-host-" + socket.gethostname())
         code, out, err = self.cli_sync()
         self.assertEqual(code, 0, err)
         data = json.loads(out)
@@ -563,8 +564,8 @@ class SyncLockTests(TempDBTest):
         # --- PRR-003: a join AFTER a corpus exists carries the recorded ---
         # --- freshness of that corpus, not null placeholders. The join  ---
         # --- blocks above run pre-corpus, where nulls are legitimate.   ---
-        self.write_lock(holder.pid, socket.gethostname())
-        self.assertTrue(_pid_alive(holder.pid))
+        holder = self.spawn_holder()
+        self.assertIsNone(holder.poll())
         code, out, err = self.cli_sync()
         self.assertEqual(code, 0, err)
         data = json.loads(out)
@@ -574,32 +575,26 @@ class SyncLockTests(TempDBTest):
         self.assertIs(data["freshness"]["complete"], True)
 
         # --- --wait blocks for the lock instead of joining ---------------
-        self.write_lock(holder.pid, socket.gethostname())
-        self.assertTrue(_pid_alive(holder.pid))
+        # Let a real holder release only after the waiter has observed
+        # contention twice and read its payload. No wall-clock lower bound.
+        from zaxbygraph import sync as sync_module
 
-        def release():
-            time.sleep(0.6)
-            holder.kill()
-            holder.wait()  # reap: on Linux a killed-but-unreaped child is a
-            # zombie and _pid_alive(zombie) stays True forever, so the
-            # --wait takeover would never fire (Linux-only hang, found in CI).
-            # Deliberately NO unlink (PRR-012): the waiter must observe the
-            # dead same-host payload and take over under the range lock.
+        observe = sync_module._observe_lock_file
 
-        releaser = threading.Thread(target=release)
-        releaser.start()
-        try:
-            started = time.monotonic()
-            code, out, err = self.cli_sync("--wait")
-            elapsed = time.monotonic() - started
-        finally:
-            releaser.join()
+        def release_after_observation(path):
+            payload = observe(path)
+            holder.stdin.close()
+            holder.wait(timeout=10)
+            return payload
+
+        with patch.object(sync_module, "_observe_lock_file",
+                          side_effect=release_after_observation) as observer:
+            code, out, err = self.cli_sync("--wait", "--wait-timeout", "15")
+        observer.assert_called()
         self.assertEqual(code, 0, err)
         data = json.loads(out)
         self.assertIs(data["ok"], True)
         self.assertIsNot(data["data"].get("joined"), True)
-        self.assertGreaterEqual(elapsed, 0.45, "--wait returned before the holder died")
-        self.assertLess(elapsed, 30.0, "--wait spun far too long")
         # Idempotent re-sync of the same corpus: still exactly the 2 items.
         self.assertEqual(self.count("SELECT COUNT(*) FROM items"), 2)
 

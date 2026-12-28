@@ -41,6 +41,10 @@ jobs:
           tests/test_seam_honesty.py
           tests/test_seams_extended.py
           tests/test_mcp_server.py
+          tests/test_mcp_sync_job_identity.py
+          tests/test_init_lock_order.py
+          tests/test_mcp_sync_controls.py
+          tests/test_init_lock_controls.py
           tests/test_cursor_grammar.py
           tests/test_triage_bounds.py
           tests/test_hint_fallback.py

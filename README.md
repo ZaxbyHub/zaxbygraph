@@ -258,11 +258,15 @@ the upstream matrix and is deliberately only a recovery-planning hint: a
 version or journal mode cannot prove database damage, and vendor backports may
 not change the reported version.
 
-Concurrent `sync` runs of one
+Concurrent CLI `sync` runs of one
 repo serialize through a lock file (`<db>.sync.lock`): a second sync joins
 with `{"ok": true, ..., "data": {"joined": true}}` and zero GitHub calls. Use `sync --wait --wait-timeout SECONDS`
 to bound the lock wait. A deadline returns `sync_busy` with retry guidance.
-Omit the timeout to keep waiting. A lock left by a dead same-host PID is recovered automatically.
+Omit the timeout to keep waiting. Both `init` and `sync` take the lock before
+opening a writable store or migrating it. After a crash, a free operating
+system lock allows the next writer to reclaim a same-host record even if
+the old process ID has been reused. A foreign-host record still blocks
+takeover.
 
 **Do not commit `history.db`** — it is a rebuildable cache, not source.
 
@@ -1301,8 +1305,14 @@ to a competing writer.
   takes it too), while there is no briefs knob over MCP; the CLI `bundle`
   command ships no budget and turns briefs off unless `--with-briefs`
   (`brief` defaults to 4000), so exact parity needs a matching CLI call;
-  identity/freshness fields are per-surface by construction; `sql` reuses the CLI's read-only guard stack; `sync` never blocks —
-  it returns a job id and `graph_status` reports progress. The `sync` tool accepts the same `source` (`graphql`/`rest`) argument the CLI flag takes and honors the store's recorded profile when it is omitted.
+  identity/freshness fields are per-surface by construction. `sql` reuses the CLI's read-only guard stack.
+  MCP `sync` returns a job ID after starting a sync or joining matching work
+  on this server. The database path, host, repository, `force`, `include_patches`,
+  ordered `numbers`, and `source` must match. Omit `source` to use the store's
+  recorded profile, or specify `graphql` or `rest`. If the work differs,
+  is still starting, or belongs to another process, the call returns
+  `sync_busy`. Two path spellings for one locked store may also get this
+  response. Check `graph_status` and retry when the store is available.
   The claim tools follow their CLI commands: `claim`/`release` write
   GitHub comments (readOnlyHint false), `pr_guard` and `claims`
   (`live: bool` for the live view) are reads, and a nonzero claim outcome
@@ -1333,8 +1343,10 @@ to a competing writer.
 - **Staleness**: when a read answers and `freshness.age_s` exceeds the
   threshold (`--stale-seconds`, default 900, env
   `ZAXBYGRAPH_MCP_STALE_SECONDS`), the answer still comes from current data
-  and one background incremental sync starts (guarded by the sync lock);
-  `freshness.refreshing` is `true` on the answer that started or joined a background refresh; the key is absent otherwise (it never reads `false`). While it is `true`, `complete: false` is expected for the ordinary refresh in progress, not evidence that the prior sync stopped early.
+  and the server tries to start or join a matching background refresh.
+  Only a confirmed start or join sets `freshness.refreshing` to `true`.
+  If another job or an external lock prevents the refresh, the key stays
+  absent. While the ordinary refresh runs, `complete: false` is expected.
   An injected background failure that made no sync writes is restored to its
   pre-run snapshot. A real ordinary listing failure instead retains its
   recovery floor and error, so the store honestly becomes incomplete until a

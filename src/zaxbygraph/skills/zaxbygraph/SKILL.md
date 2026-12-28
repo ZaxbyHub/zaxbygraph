@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.10.0 hash=8774ca150f2f254ea5410d01bc68a1da2840af2b35da05661ea22b4d3f65a546 -->
+<!-- zaxbygraph skill-version: 0.10.0 hash=6f1cfce75853396164f0cccafb08a0fb23ff7cc636a73ba40e170999d84964bd -->
 
 # ZaxbyGraph
 
@@ -43,9 +43,10 @@ install gh, or `gh auth login`), runs the first sync through the same
 locked path as `sync`, and prints the MCP registration line
 (`claude mcp add zaxbygraph -- zaxbygraph mcp`).
 
-For an MCP answer with `freshness.refreshing: true`, `complete: false` is
-expected while its ordinary background refresh is in progress; use
-`graph_status` to watch it rather than starting another sync. When no refresh
+When MCP starts or joins an equivalent local refresh, it sets
+`freshness.refreshing: true`. An external lock alone leaves the flag absent.
+For a refresh in progress, `complete: false` is expected. Use
+`graph_status` to watch it. When no refresh
 is in progress, `complete: false` or a non-null `last_error` means the last
 sync stopped early — including an ordinary listing that committed a prefix but
 still has an active recovery floor. Re-run the same `sync`: it re-drains from
@@ -142,10 +143,11 @@ registers it.
   `initialize`; an undeclared client is never asked, and its repo-less calls
   resolve through the server pin or the server cwd's git origin, else answer
   a structured error naming `repo`.)
-- Stale reads (default threshold 15 minutes) answer immediately and start one
+- Stale reads (default threshold 15 minutes) answer immediately and try to start one
   background sync (except `resolve_ref`, which never starts one even when its
   source is stale: run `sync` explicitly to refresh it);
-  `freshness.refreshing: true` tells you new data is landing.
+  `freshness.refreshing: true` means this server started or joined a matching
+  refresh. Other work or an external lock can prevent that refresh.
   While it is true, `freshness.complete: false` is expected for that ordinary
   refresh in progress, not a stopped-early signal; use `graph_status` for sync
   progress instead of starting another sync. When a background refresh FAILS, the
@@ -637,8 +639,11 @@ corpus exists for the resolved repo.
   (the stamp carries the package version and the skill body's sha256);
   `skill --check [--dir DIR]` is the read-only version of the same scan
   doctor reports. `--install` is the only write path.
-- A second `sync` while one is running joins it: `{ok: true, ..., data: {joined: true}}`
-  with zero GitHub calls; `--wait` blocks for the lock instead.
+- A second CLI `sync` joins a busy store with zero GitHub calls. Use
+  `--wait` to wait for the lock. MCP `sync` joins only a matching job that
+  this server has started on the same database path, host and repo, with the
+  same options. A conflicting request or an unknown external owner returns
+  `sync_busy`. Check `graph_status` and retry when the store is available.
 
 Never commit `history.db` — it is a rebuildable cache.
 

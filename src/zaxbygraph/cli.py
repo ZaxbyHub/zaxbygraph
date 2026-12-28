@@ -3215,77 +3215,51 @@ def cmd_init(args: argparse.Namespace) -> int:
             f" {host}` to see the state yourself; if the token is stale,"
             f" run `gh auth login -h {host}`, then re-run zaxbygraph init",
         )
-    conn: sqlite3.Connection | None = None
+    # The lock covers writable open and schema migration as well as sync.
     try:
-        conn = connect(db_path)
-        init_schema(conn)
-    except RuntimeError as exc:
-        # Environment guards (SQLite floor, database newer than this build):
-        # never retryable — the same exit-2 contract as cmd_sync. The
-        # store's real freshness is captured while the connection is open
-        # (AC3), mirroring cmd_sync's arms.
-        fresh = _open_freshness(conn, slug)
-        if conn is not None:
-            conn.close()
-        return emit_failure(
-            args, 2, str(exc), slug=slug, db_path=db_path, freshness=fresh
-        )
-    except Exception as exc:
-        # A storage fault before the sync starts is a result object, not a
-        # traceback (AGENTS.md: reported, not swallowed).
-        fresh = _open_freshness(conn, slug)
-        if conn is not None:
-            conn.close()
-        emit_result(
-            args,
-            None,
-            slug=slug,
-            db_path=db_path,
-            error=_error_for("runtime", str(exc)),
-            identity=False,
-            freshness=fresh,
-        )
-        return 1
-    # PR #98 review P6: mirror cmd_sync — record the invocation context so
-    # an unexpected exception from here on keeps the catch-all's identity.
-    _note_open(conn, slug, db_path)
-    lock: SyncLock | None = None
-    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         lock = acquire_sync_lock(db_path, wait=False)
     except OSError as exc:
-        fresh = _open_freshness(conn, slug)
-        conn.close()
         emit_result(
-            args,
-            None,
-            slug=slug,
-            db_path=db_path,
-            error=_error_for("runtime", str(exc)),
-            identity=False,
-            freshness=fresh,
+            args, None, slug=slug, db_path=db_path,
+            error=_error_for("runtime", str(exc)), identity=False,
+            freshness=_readonly_freshness(db_path, slug),
         )
         return 1
     if lock is None:
-        # The cmd_sync contract: another process is already syncing this
-        # store — join it (zero GitHub calls) instead of double-syncing,
-        # and still report the registration line.
-        fresh = _freshness(conn, slug)
-        conn.close()
+        try:
+            fresh = _joined_sync_freshness(db_path, slug)
+        except RuntimeError as exc:
+            return emit_failure(
+                args, 2, str(exc), slug=slug, db_path=db_path,
+                freshness=_readonly_freshness(db_path, slug),
+                code_key="environment_guard",
+            )
+        except Exception as exc:
+            emit_result(
+                args, None, slug=slug, db_path=db_path,
+                error=_error_for("runtime", str(exc)), identity=False,
+                freshness=_readonly_freshness(db_path, slug),
+            )
+            return 1
         emit_result(
             args,
-            {
-                "repo": slug,
-                "joined": True,
-                "mcp": MCP_REGISTRATION_LINE,
-                "mcp_clients": dict(MCP_REGISTRATION_SNIPPETS),
-            },
-            slug=slug,
-            db_path=db_path,
-            freshness=fresh,
-            identity=False,
+            {"repo": slug, "joined": True, "mcp": MCP_REGISTRATION_LINE,
+             "mcp_clients": dict(MCP_REGISTRATION_SNIPPETS)},
+            slug=slug, db_path=db_path, freshness=fresh, identity=False,
         )
         return 0
+    conn: sqlite3.Connection | None = None
     try:
+        try:
+            conn = connect(db_path)
+            init_schema(conn)
+        except RuntimeError as exc:
+            return emit_failure(
+                args, 2, str(exc), slug=slug, db_path=db_path,
+                freshness=_open_freshness(conn, slug),
+            )
+        _note_open(conn, slug, db_path)
         # Profile inheritance, mirroring cmd_sync: a run without an explicit
         # source uses the store's recorded profile read UNDER the sync lock
         # (a fresh store has no row yet and takes the graphql default), and
@@ -3310,32 +3284,20 @@ def cmd_init(args: argparse.Namespace) -> int:
             source_name=stored_source,
             stamp_source=None,
         )
-    except SyncError as exc:
+        fresh = _freshness(conn, slug)
+    except Exception as exc:
         emit_result(
-            args,
-            None,
-            conn=conn,
-            slug=slug,
-            db_path=db_path,
-            error=_error_for("runtime", str(exc)),
-            identity=False,
-        )
-        return 1
-    except Exception as exc:  # recorded by sync_repo; reported, not a traceback
-        emit_result(
-            args,
-            None,
-            conn=conn,
-            slug=slug,
-            db_path=db_path,
-            error=_error_for("runtime", str(exc)),
-            identity=False,
+            args, None, slug=slug, db_path=db_path,
+            error=_error_for("runtime", str(exc)), identity=False,
+            freshness=_open_freshness(conn, slug),
         )
         return 1
     finally:
-        lock.release_owned()
-        fresh = _freshness(conn, slug)
-        conn.close()
+        try:
+            if conn is not None:
+                conn.close()
+        finally:
+            lock.release_owned()
     sync_summary = {k: v for k, v in result.items() if k not in ("repo", "db")}
     emit_result(
         args,
