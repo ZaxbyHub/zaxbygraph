@@ -1302,15 +1302,16 @@ caches rendered output. Each CLI invocation still pays startup and
 verification costs. Short queries can take longer with the reader enabled.
 See `tests/benchmark_warm_read.py` for the offline comparison.
 
-In one Linux x86-64 run on CPython 3.11.16 with 4,000 offline issues
-(60 open), the median paired changes in wall time were as follows.
+On Linux x86-64 with CPython 3.11.16, we measured the reader at commit
+`f91b5c0` on 4,000 offline issues (60 open). The table shows the median
+paired change in wall time for each command.
 Each cell covers 15 alternating-order pairs. A minus sign means faster.
 
 | Command | Same process | Fresh CLI |
 | --- | ---: | ---: |
-| `item 7` | +5.4 ms | +18.0 ms |
-| `open --limit 20 --kind issue` | +5.8 ms | +18.1 ms |
-| `search "maple cedar" --limit 20` | −89.9 ms | −84.5 ms |
+| `item 7` | +5.6 ms | +9.6 ms |
+| `open --limit 20 --kind issue` | +6.5 ms | +8.5 ms |
+| `search "maple cedar" --limit 20` | −85.9 ms | −83.5 ms |
 
 These measurements include local verification and rendering. The
 interpreter startup cost is included in the fresh CLI column. The run
