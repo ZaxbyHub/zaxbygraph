@@ -8,6 +8,7 @@ from zaxbygraph.repo import (
     DEFAULT_HOST,
     GIT_DISCOVERY_TIMEOUT_S,
     GitDiscoveryTimeout,
+    RemoteAliasError,
     RepoError,
     validate_slug,
 )
@@ -142,7 +143,7 @@ def resolve_db(
         # Explicit no-filter without a db: nothing to resolve.
         raise RepoError("cannot resolve a database without --db or a repo")
     if host is None:
-        host = _cwd_origin_host(cwd) or DEFAULT_HOST
+        host = _cwd_origin_host(cwd, repo) or DEFAULT_HOST
     store = store_db_path(host, repo)
     if store.exists():
         chain.append(f"store exists: {store}")
@@ -188,7 +189,7 @@ def default_jsonl_dir(db_path: Path) -> Path:
     return db_path.parent / "jsonl"
 
 
-def _cwd_origin_host(cwd: Path | None) -> str | None:
+def _cwd_origin_host(cwd: Path | None, requested_repo: str | None = None) -> str | None:
     from zaxbygraph.repo import remote_info
 
     try:
@@ -199,5 +200,9 @@ def _cwd_origin_host(cwd: Path | None) -> str | None:
             "git origin lookup timed out while resolving the database host; "
             "pass --db PATH to select the intended store"
         ) from exc
+    except RemoteAliasError as exc:
+        if requested_repo is not None and exc.slug == validate_slug(requested_repo):
+            raise
+        return None
     except RepoError:
         return None

@@ -48,6 +48,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 from zaxbygraph import claims as _claims
+from zaxbygraph.gh_route import gh_command
 from zaxbygraph.extract import _MAX_REF_DIGITS
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
 from zaxbygraph.query import _clamp_limit
@@ -4829,7 +4830,7 @@ def _brief_live(
 
     def _gh(api_path: str):
         proc = subprocess.run(
-            [gh_path, "api", api_path],
+            gh_command([gh_path, "api", api_path]),
             capture_output=True,
             timeout=30,
         )

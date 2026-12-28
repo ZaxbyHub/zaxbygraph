@@ -14,7 +14,14 @@ from zaxbygraph.paths import (
     legacy_db_paths,
     store_db_path,
 )
-from zaxbygraph.repo import DEFAULT_HOST, RepoError, _clean_host, remote_info, validate_slug
+from zaxbygraph.repo import (
+    DEFAULT_HOST,
+    RemoteAliasError,
+    RepoError,
+    _clean_host,
+    remote_info,
+    validate_slug,
+)
 
 DEFAULT_LIST_LIMIT = 50
 MAX_LIST_LIMIT = 200
@@ -146,6 +153,10 @@ def _host_from_db(conn: sqlite3.Connection, repo: str, host: str | None) -> str:
         return cleaned
     try:
         origin_host, origin_repo = remote_info()
+    except RemoteAliasError as exc:
+        if exc.slug == validate_slug(repo):
+            raise
+        return DEFAULT_HOST
     except RepoError:
         return DEFAULT_HOST
     if origin_repo != repo:
@@ -185,6 +196,10 @@ def _legacy_destination(host: str, repo: str) -> Path | None:
     """Return a legacy candidate only for the checkout's own origin identity."""
     try:
         origin_host, origin_repo = remote_info()
+    except RemoteAliasError as exc:
+        if exc.slug == validate_slug(repo):
+            raise
+        return None
     except RepoError:
         return None
     if (origin_host, origin_repo) != (host, repo):

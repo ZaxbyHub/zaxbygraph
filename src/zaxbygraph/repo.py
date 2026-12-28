@@ -25,6 +25,22 @@ class RepoError(ValueError):
     pass
 
 
+class RemoteAliasError(RepoError):
+    """An SSH host alias cannot identify the forge without ssh_config."""
+
+    def __init__(self, alias: str, slug: str) -> None:
+        clean_alias = _clean_host(alias)
+        if clean_alias is None or "." in clean_alias:
+            raise ValueError("remote alias must be a validated single-label host")
+        self.alias = clean_alias
+        self.slug = validate_slug(slug)
+        super().__init__(
+            f"SSH alias {self.alias!r} does not identify a forge hostname for "
+            f"{self.slug}; replace it with the full forge hostname, for example "
+            f"https://HOST/{self.slug}.git"
+        )
+
+
 class GitDiscoveryTimeout(RepoError):
     """A bounded Git discovery command exceeded its deadline."""
 
@@ -68,6 +84,38 @@ def _clean_host(raw_host: str) -> str | None:
     return host
 
 
+def _origin_authority_parts(authority: str) -> tuple[str, str | None]:
+    """Return a credential-free host and optional explicit decimal port."""
+    authority = authority.rsplit("@", 1)[-1]
+    host, separator, port = authority.rpartition(":")
+    if separator and port.isdigit():
+        return host, port
+    return authority, None
+
+
+def _origin_host(authority: str, scheme: str) -> str | None:
+    """Canonicalize an origin authority while preserving explicit ports."""
+    host_key = _clean_host(authority)
+    if host_key is None:
+        return None
+    host_raw, port = _origin_authority_parts(authority)
+    hostname = _clean_host(host_raw)
+    if hostname is None:
+        return None
+
+    # GitHub's documented web hosts and SSH endpoint are one public store.
+    # Port-bearing keys remain distinct except for ssh.github.com:443, the
+    # documented public SSH-over-HTTPS endpoint.
+    if port is None and hostname in {
+        "github.com",
+        "www.github.com",
+    }:
+        return DEFAULT_HOST
+    if scheme == "ssh" and hostname == "ssh.github.com" and port in {None, "443"}:
+        return DEFAULT_HOST
+    return host_key
+
+
 def _parse_remote_info(url: str) -> tuple[str, str] | None:
     """Parse an origin URL into (host, slug) for any git host.
 
@@ -83,25 +131,30 @@ def _parse_remote_info(url: str) -> tuple[str, str] | None:
     ZAXBYGRAPH_PROXY_FORGE_HOST has zmem's four states (see
     _loopback_proxy_forge).
     """
-    url = url.strip()
+    url = url.strip().rstrip("/")
     if not url:
         return None
     if url.endswith(".git"):
         url = url[:-4]
-    # scp-like form: git@host:owner/repo (the host MUST survive — issue #2
-    # keys the store by <host>/<owner>/<repo>).
-    if url.startswith("git@"):
-        _, _, rest = url.partition(":")
-        rest = rest.strip("/")
+    # scp-like SSH form: user@host:owner/repo (the host MUST survive —
+    # issue #2 keys the store by <host>/<owner>/<repo>).
+    scp_head, scp_separator, scp_path = url.partition(":")
+    if scp_separator and "@" in scp_head:
+        rest = scp_path.strip("/")
         if REPO_SLUG_RE.match(rest):
-            host = _clean_host(url[4:].split(":", 1)[0])
+            host = _origin_host(scp_head, "ssh")
             if host is None:
                 return None
+            hostname, _port = _origin_authority_parts(scp_head)
+            alias = _clean_host(hostname)
+            if alias is not None and "." not in alias:
+                raise RemoteAliasError(alias, validate_slug(rest))
             return (host, rest)
         return None
-    for scheme in ("https://", "http://", "ssh://"):
-        if url.startswith(scheme):
-            rest = url[len(scheme) :]
+    for scheme in ("https", "http", "ssh"):
+        prefix = scheme + "://"
+        if url.startswith(prefix):
+            rest = url[len(prefix) :]
             if rest.startswith("git@"):
                 rest = rest[4:]
             host_raw, _, path = rest.partition("/")
@@ -114,9 +167,14 @@ def _parse_remote_info(url: str) -> tuple[str, str] | None:
                     host = _clean_host(forge)
                     if host is not None:
                         return (host, slug)
-            host = _clean_host(host_raw)
+            host = _origin_host(host_raw, scheme)
             if host is None or not REPO_SLUG_RE.match(path):
                 return None
+            if scheme == "ssh":
+                hostname, _port = _origin_authority_parts(host_raw)
+                alias = _clean_host(hostname)
+                if alias is not None and "." not in alias:
+                    raise RemoteAliasError(alias, validate_slug(path))
             return (host, path)
     return None
 
@@ -219,7 +277,7 @@ def _proxy_disabled_reason(url: str) -> str | None:
     mirrors _parse_remote_info exactly (final-critic round: a trailing
     .git is stripped first, so a .git-suffixed proxy URL that would
     resolve through the rewrite still attributes)."""
-    url = url.strip()
+    url = url.strip().rstrip("/")
     if url.endswith(".git"):
         url = url[:-4]
     for scheme in ("https://", "http://", "ssh://"):

@@ -70,6 +70,7 @@ from zaxbygraph.db import connect, connect_readonly_query, init_schema, open_exi
 from zaxbygraph.derive import BRIEF_BATCH_MAX, ConfigError as DeriveConfigError
 from zaxbygraph.packet_budget import json_chars, stamp_omissions, tokens_for_chars
 from zaxbygraph.claims import ConfigError as ClaimsConfigError
+from zaxbygraph.gh_route import explicit_host, github_host
 from zaxbygraph.github import GhApiSource as GhRestSource
 from zaxbygraph.graphql import GraphQLSource as GhApiSource
 from zaxbygraph.paths import resolve_db, store_db_path
@@ -104,7 +105,9 @@ from zaxbygraph.query import (
     UnknownFilePathError,
     what_closed,
 )
-from zaxbygraph.repo import DEFAULT_HOST, RepoError, _clean_host, remote_info, validate_slug
+from zaxbygraph.repo import (
+    DEFAULT_HOST, RemoteAliasError, RepoError, _clean_host, remote_info, validate_slug,
+)
 from zaxbygraph.schema_notes import describe_schema
 from zaxbygraph.sync import acquire_sync_lock, read_lock_observer, sync_repo
 
@@ -312,6 +315,9 @@ def _start_job(db_path: Path, slug: str, sync_runner) -> tuple[str, bool]:
     (job_id, started); started is False when an equivalent job is already
     in flight or the lock is held elsewhere (reported as joined).
     """
+    # Validate on the reader before reserving a job. ContextVars and
+    # thread-local request identity do not implicitly follow a new worker.
+    host = explicit_host(_call_state()["host"])
     key = str(db_path)
     with _JOBS_LOCK:
         for job_id, job in _JOBS.items():
@@ -349,7 +355,8 @@ def _start_job(db_path: Path, slug: str, sync_runner) -> tuple[str, bool]:
 
     def _body() -> None:
         try:
-            sync_runner(db_path, slug)
+            with github_host(host):
+                sync_runner(db_path, slug)
             with _JOBS_LOCK:
                 _JOBS[job_id]["state"] = "done"
         except BaseException as exc:  # contained: job marked failed, logged
@@ -664,6 +671,8 @@ def _roots_slugs(ctx) -> list[tuple[str, str]]:
         for path in _root_paths(result.get("roots") or []):
             try:
                 host, slug = remote_info(path)
+            except RemoteAliasError as exc:
+                raise ToolError("bad_request", str(exc)) from exc
             except RepoError:
                 continue  # a root that is not a git checkout is not fatal
             pair = (host, slug)
@@ -971,6 +980,8 @@ def _read_envelope(conn, slug, db_path, data, truncated, ctx) -> dict:
                 # a genuinely running sync too): refreshing is true.
                 _start_job(db_path, slug, kick_runner)
                 fresh["refreshing"] = True
+            except RepoError as exc:
+                fresh["refresh_failed"] = str(exc)
             except Exception as exc:
                 _log(f"staleness refresh for {slug} could not start: {exc}")
     return build_envelope(
@@ -1868,6 +1879,8 @@ def _tool_sync(arguments: dict, ctx) -> dict:
             )
     try:
         job_id, started = _start_job(db_path, slug, runner)
+    except RepoError as exc:
+        raise ToolError("bad_request", str(exc), slug=slug, db_path=db_path) from exc
     except Exception as exc:
         raise ToolError(
             "runtime", f"sync could not start: {exc}", hint="check the database directory permissions"
@@ -2107,10 +2120,14 @@ def _tool_brief(arguments: dict, ctx) -> dict:
                 budget_tokens, exclude_bots, None, view,
             )
         else:
-            data = _translated_derive(
-                _brief_query, conn, slug, db_path, number, budget_tokens, live,
-                exclude_bots, None, view,
-            )
+            try:
+                with github_host(_call_state()["host"] if live else None):
+                    data = _translated_derive(
+                        _brief_query, conn, slug, db_path, number, budget_tokens, live,
+                        exclude_bots, None, view,
+                    )
+            except RepoError as exc:
+                raise ToolError("bad_request", str(exc), slug=slug, db_path=db_path) from exc
         _enforce_packet_minimum(
             data, arguments.get("budget_tokens"), modern=getattr(ctx, "modern", False),
             tool="brief", slug=slug, db_path=db_path,
@@ -2253,7 +2270,11 @@ def _live_claims_envelope(slug: str, db_path: Path, flow, *, tool: str) -> dict:
         cfg = _claims_cfg_for(db_path)
     except Exception as exc:
         raise _claims_tool_error(exc, slug=slug, db_path=db_path) from exc
-    env, _exit_code = claims_command_envelope(slug, db_path, cfg, flow)
+    try:
+        with github_host(_call_state()["host"]):
+            env, _exit_code = claims_command_envelope(slug, db_path, cfg, flow)
+    except RepoError as exc:
+        raise ToolError("bad_request", str(exc), slug=slug, db_path=db_path) from exc
     if env.get("ok") is False:
         data = env.get("data")
         if isinstance(data, dict):

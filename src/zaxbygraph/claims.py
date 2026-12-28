@@ -34,6 +34,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Sequence
 
+from zaxbygraph.gh_route import gh_command
+
 try:  # Python 3.11+ stdlib
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - the documented floor has it
@@ -872,9 +874,8 @@ def run_gh(argv: list[str]) -> tuple[int, str, str]:
 def _runner(run_gh: Callable | None) -> Callable:
     """Late-bind the module-level gh runner at call time (the injectable
     seam the tests patch by assigning ``zaxbygraph.claims.run_gh``)."""
-    if run_gh is not None:
-        return run_gh
-    return sys.modules[__name__].run_gh
+    transport = run_gh if run_gh is not None else sys.modules[__name__].run_gh
+    return lambda argv: transport(gh_command(argv))
 
 
 class _GhFailure(Exception):

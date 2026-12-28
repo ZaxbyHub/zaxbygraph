@@ -30,6 +30,7 @@ from zaxbygraph.snapshot import SnapshotError, publish as snapshot_publish, pull
 # The default sync source is the GraphQL bulk source (issue #5); it is bound
 # under the name the test suite patches (`zaxbygraph.cli.GhApiSource`), and
 # the REST fallback stays reachable as GhRestSource for `--source rest`.
+from zaxbygraph.gh_route import explicit_host, github_host
 from zaxbygraph.github import GhApiSource as GhRestSource
 from zaxbygraph.graphql import GraphQLSource as GhApiSource
 from zaxbygraph.paths import (
@@ -1157,12 +1158,13 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
                     # is recorded. Mark the eventual error envelope as a
                     # pre-refresh observation rather than a post-failure one.
                     try:
-                        _run_refresh_sync(
-                            conn,
-                            slug,
-                            include_patches=refresh_patches,
-                            source_name=refresh_source,
-                        )
+                        with github_host(getattr(args, "_resolved_host", None)):
+                            _run_refresh_sync(
+                                conn,
+                                slug,
+                                include_patches=refresh_patches,
+                                source_name=refresh_source,
+                            )
                     except BaseException:
                         # Only the refresh's own failure makes the invocation
                         # snapshot pre-refresh.  A later command failure must
@@ -1231,6 +1233,7 @@ def _open_for_read(
         db_path, _chain = resolve_db(repo, explicit=explicit, host=host)
     except RepoError as exc:
         raise _ReadFailure(2, str(exc))
+    args._resolved_host = host
     if repo is not None and getattr(args, "max_age", None) is not None:
         # --max-age D (issue #31 AC5): refresh a stale store before reading.
         # Scoped to repo-resolved reads; the no-filter branch below skips it
@@ -1429,6 +1432,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             host = DEFAULT_HOST
         else:
             host, slug = remote_info()
+        explicit_host(host)  # reject ambiguous store keys before any live work
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=None)
     try:
@@ -1596,16 +1600,17 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 args.include_patches if args.include_patches else stored_patches
             )
             effective_source = getattr(args, "source", None) or stored_source
-            result = _sync_core(
-                conn,
-                slug,
-                force=args.force,
-                include_patches=effective_patches,
-                jsonl_path=jsonl,
-                numbers=numbers,
-                source_name=effective_source,
-                stamp_source=getattr(args, "source", None),
-            )
+            with github_host(host):
+                result = _sync_core(
+                    conn,
+                    slug,
+                    force=args.force,
+                    include_patches=effective_patches,
+                    jsonl_path=jsonl,
+                    numbers=numbers,
+                    source_name=effective_source,
+                    stamp_source=getattr(args, "source", None),
+                )
         except SyncError as exc:
             emit_result(
                 args,
@@ -2075,7 +2080,9 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
             code_key="repo_required",
         )
     try:
-        data = query_fn(conn, *extra, repo=repo, db_path=db_path)
+        live_host = getattr(args, "_resolved_host", None) if getattr(args, "live", False) else None
+        with github_host(live_host):
+            data = query_fn(conn, *extra, repo=repo, db_path=db_path)
         fresh = _freshness(conn, repo)
         line = _identity_line(conn, repo, db_path)
     except LookupError as exc:
@@ -2806,7 +2813,11 @@ def _run_claims_live(
         return emit_failure(
             args, 2, message, slug=repo, db_path=db_path, code_key="config_error"
         )
-    env, exit_code = claims_command_envelope(repo, db_path, cfg, flow)
+    try:
+        with github_host(host):
+            env, exit_code = claims_command_envelope(repo, db_path, cfg, flow)
+    except RepoError as exc:
+        return emit_failure(args, 2, str(exc), slug=repo, db_path=db_path, code_key="bad_request")
     _emit_claims_envelope(
         args,
         env.get("data"),
@@ -3170,6 +3181,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             host = DEFAULT_HOST
         else:
             host, slug = remote_info()
+        explicit_host(host)  # reject ambiguous store keys before any live work
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=None)
     try:
@@ -3300,16 +3312,17 @@ def cmd_init(args: argparse.Namespace) -> int:
         stored_source = (
             stored["fetch_source"] if stored and stored["fetch_source"] else None
         ) or "graphql"
-        result = _sync_core(
-            conn,
-            slug,
-            force=False,
-            include_patches=stored_patches,
-            jsonl_path=None,
-            numbers=None,
-            source_name=stored_source,
-            stamp_source=None,
-        )
+        with github_host(host):
+            result = _sync_core(
+                conn,
+                slug,
+                force=False,
+                include_patches=stored_patches,
+                jsonl_path=None,
+                numbers=None,
+                source_name=stored_source,
+                stamp_source=None,
+            )
     except SyncError as exc:
         emit_result(
             args,

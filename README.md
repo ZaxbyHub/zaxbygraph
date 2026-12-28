@@ -188,10 +188,27 @@ serving a legacy in-repo DB, before `doctor --consolidate`) run
 
 The store root is `%LOCALAPPDATA%\zaxbygraph` on Windows and
 `${XDG_DATA_HOME:-~/.local/share}/zaxbygraph` elsewhere; `ZAXBYGRAPH_HOME`
-overrides it. `<host>` comes from the origin URL host (`github.com` default —
-a bare `--repo OWNER/REPO` carries no host, so GitHub Enterprise users should
-sync from a checkout whose origin is the GHE URL rather than passing `--repo`
-by hand, or their store keys collide with github.com slugs).
+overrides it. The origin URL selects the store host. A bare `--repo OWNER/REPO`
+has no host of its own. For GitHub Enterprise, run from a checkout whose origin
+uses the fully qualified forge hostname. A hostless lookup outside a matching
+checkout defaults to `github.com`.
+
+- Public GitHub URLs, `www.github.com` and the public SSH endpoint
+  `ssh.github.com` (SSH port 443 or no explicit port) share the `github.com`
+  store. A trailing slash after `.git` is fine. Public commands keep the usual
+  `gh` defaults, including `GH_HOST`. Check that setting before syncing.
+- A fully qualified Enterprise host keeps its complete name, including any
+  `www.` prefix. Live API calls use `gh api --hostname HOST`, and PR listings
+  use `-R HOST/OWNER/REPO`. Both override an ambient `GH_HOST`.
+- A single-label SSH alias such as `git@work:OWNER/REPO.git` cannot identify the
+  forge reliably. Use a fully qualified hostname in the origin. ZaxbyGraph
+  does not run SSH or read your SSH config to guess the hostname.
+- Other explicit ports remain in separate `host_port` store keys. These stores
+  support offline reads only. The same restriction applies to literal hostnames
+  ending in an underscore followed by digits, since those keys look identical.
+  For live access, use the actual forge hostname without a port in the origin
+  and configure any SSH port in your SSH config. Sync again to populate the
+  corresponding store. Existing stores are never moved automatically.
 
 `ZAXBYGRAPH_BOT_LOGINS` (comma-separated **exact** logins, matched
 literally — no patterns, no case folding) adds actors to the

@@ -26,6 +26,7 @@ from zaxbygraph.github import (
     strict_int,
 )
 from zaxbygraph.graphql import GH_TIMEOUT_S
+from zaxbygraph.gh_route import current_host
 from zaxbygraph.repo import validate_slug
 from zaxbygraph.db import get_meta, set_meta
 from zaxbygraph.store import (
@@ -1925,9 +1926,8 @@ _GH_VERSION_CACHE: dict[str, str] = {}
 
 
 def _gh_host() -> str:
-    """Host for the capability-cache key: GH_HOST when set, else github.com
-    (gh's GraphQL endpoint follows the gh-configured/GH_HOST host)."""
-    return os.environ.get("GH_HOST") or "github.com"
+    """Cache against the same explicit host as gh, else its ambient default."""
+    return current_host() or os.environ.get("GH_HOST") or "github.com"
 
 
 def _probe_failed_key(source: GitHubSource) -> str:
@@ -1950,10 +1950,22 @@ def _clear_probe_failures(conn: sqlite3.Connection) -> None:
     PRR-033). The delete is scoped to the CURRENT host's keys: probe
     markers are host-specific, and a success against one host must not
     erase another host's active failure (PR #76 review N8)."""
-    conn.execute(
-        "DELETE FROM meta WHERE key LIKE ?",
-        (f"capability_probe_failed:%:{_gh_host()}:%",),
-    )
+    # Match the actual host field literally. A LIKE pattern would make an
+    # underscore in a hostname match every other single character. Walk
+    # bounded batches without deleting from an active SELECT cursor.
+    host = _gh_host()
+    last_key = ""
+    while rows := conn.execute(
+        "SELECT key FROM meta WHERE key GLOB 'capability_probe_failed:*' "
+        "AND key > ? ORDER BY key LIMIT 64", (last_key,),
+    ).fetchall():
+        last_key = rows[-1][0]
+        for (key,) in rows:
+            # Drop the fixed prefix, schema version and final gh version.
+            # Preserve any ':' in a legacy host:port field.
+            tail = key.partition(":")[2].partition(":")[2]
+            if tail.rpartition(":")[0] == host:
+                conn.execute("DELETE FROM meta WHERE key = ?", (key,))
 
 
 def _attach_capabilities(conn: sqlite3.Connection, source: GitHubSource, repo: str) -> bool:
