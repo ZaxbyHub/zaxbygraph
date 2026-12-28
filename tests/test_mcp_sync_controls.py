@@ -15,6 +15,8 @@ class SyncRequestTests(unittest.TestCase):
             server._tool_sync(arguments, ctx)
         exc = failure.exception
         self.assertEqual(exc.code_key, "sync_busy")
+        # Contention may come from this process or a stale foreign lock.
+        self.assertEqual(exc.message, "The store is busy. This sync request did not start.")
         self.assertEqual(exc.slug, REPO)
         self.assertEqual(exc.db_path, ctx.default_db)
         self.assertIn("retry", exc.hint.lower())
