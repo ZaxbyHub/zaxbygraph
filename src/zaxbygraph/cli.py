@@ -1360,11 +1360,18 @@ def _open_for_read(
     return conn, slug, db_path
 
 
+def _open_candidate_read(args: argparse.Namespace, warm):
+    """Keep the ordinary reader unchanged for operations without a candidate."""
+    if warm is None:
+        return _open_for_read(args)
+    return _open_for_read(args, warm=warm)
+
+
 def _run_read(args: argparse.Namespace, query_fn, *extra, warm=None) -> int:
     repo: str | None = None
     db_path: Path | None = None
     try:
-        conn, repo, db_path = _open_for_read(args, warm=warm)
+        conn, repo, db_path = _open_candidate_read(args, warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
@@ -1731,7 +1738,7 @@ def cmd_item(args: argparse.Namespace) -> int:
             and getattr(args, "as_of", None) is None):
         warm = _warm_candidate(args, "item", number=numbers[0], exclude_bots=exclude_bots)
     try:
-        conn, repo, db_path = _open_for_read(args, warm=warm)
+        conn, repo, db_path = _open_candidate_read(args, warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
@@ -2974,7 +2981,7 @@ def _run_read_promote_truncated(
     repo: str | None = None
     db_path: Path | None = None
     try:
-        conn, repo, db_path = _open_for_read(args, warm=warm)
+        conn, repo, db_path = _open_candidate_read(args, warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
