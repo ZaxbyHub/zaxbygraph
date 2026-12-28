@@ -1328,6 +1328,9 @@ def _item_revisions(
     return kept
 
 
+# Both historical reads must see the same snapshot for retained authors,
+# their revisions and omission counts, even when sync commits between SELECTs.
+@snapshot_read
 def item_history(
     conn: sqlite3.Connection,
     number: int,
@@ -1364,6 +1367,7 @@ def item_history(
     return rec
 
 
+@snapshot_read
 def item_as_of(
     conn: sqlite3.Connection,
     number: int,

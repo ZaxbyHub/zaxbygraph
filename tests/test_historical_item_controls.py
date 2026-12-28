@@ -4,12 +4,13 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from fixtures import FakeGitHubSource, REPO, comment, issue, pull, review
+from zaxbygraph import query
 from zaxbygraph.cli import main as cli_main
 from zaxbygraph.db import init_schema
 from zaxbygraph.query import item_as_of, item_history
@@ -94,6 +95,73 @@ def _set_current_state(conn, *, state, closed_at=None, state_reason=None,
 
 
 class HistoricalItemControlsTests(unittest.TestCase):
+    def test_merge_at_exact_offset_boundary_keeps_metadata(self):
+        conn, source = _new_store()
+        self.addCleanup(conn.close)
+        _ingest(conn, source, START)
+        same_instant = "2026-01-01T07:00:10-05:00"
+        _set_current_state(
+            conn, state="closed", closed_at=same_instant, state_reason="completed",
+            merged_at=same_instant, merged_by="octocat", merge_commit="0123456789abcdef",
+        )
+        data = item_as_of(conn, 1, AT, repo=REPO)
+        self.assertEqual(data["state"], "closed")
+        self.assertEqual(data["state_reason"], "completed")
+        self.assertEqual(data["closed_at"], same_instant)
+        self.assertEqual(data["merged_at"], same_instant)
+        self.assertEqual(data["merged_by"], "octocat")
+        self.assertEqual(data["merge_commit"], "0123456789abcdef")
+
+    def test_concurrent_sync_cannot_mix_bot_revisions_with_visible_children(self):
+        during_edit = datetime(2026, 1, 1, 12, 1, tzinfo=timezone.utc)
+        for read, args in ((item_history, ()), (item_as_of, (during_edit,))):
+            with self.subTest(read=read.__name__), tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp) / "history.db"
+                with closing(sqlite3.connect(db)) as writer, closing(sqlite3.connect(db)) as reader:
+                    writer.row_factory = reader.row_factory = sqlite3.Row
+                    self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                    init_schema(writer)
+                    source = FakeGitHubSource()
+                    source.add_pr(issue(1, kind="pr", created_at=START, updated_at=START), pull(1))
+                    _ingest(writer, source, START, issue_comments=[comment(101, "VISIBLE", "sam", START)])
+                    revision_rows = query._revision_rows
+
+                    def sync_between_reads(*params):
+                        # Commit two edits after the reader selects the visible
+                        # children. The first bot edit is now a past version.
+                        for stamp, text in ((EDIT, "BOT_REVISION"), (END, "BOT_LIVE")):
+                            row = comment(101, text, "sam", START)
+                            row["user"]["type"] = "Bot"
+                            row["updated_at"] = stamp
+                            _ingest(writer, source, stamp, issue_comments=[row])
+                        return revision_rows(*params)
+
+                    with patch.object(query, "_revision_rows", side_effect=sync_between_reads) as fetch:
+                        data = read(reader, 1, *args, repo=REPO, exclude_bots=True)
+                    fetch.assert_called_once()
+                    self.assertFalse(reader.in_transaction)
+                    self.assertIn("BOT_REVISION", json.dumps(item_history(reader, 1, repo=REPO)))
+                    self.assertEqual(item_history(reader, 1, repo=REPO, exclude_bots=True)["comments"], [])
+                    self.assertNotIn("BOT_REVISION", json.dumps(data))
+                    self.assertEqual(data["comments"][0]["body"], "VISIBLE")
+
+    def test_history_reads_preserve_caller_transaction_and_release_own_on_error(self):
+        conn, source = _new_store()
+        self.addCleanup(conn.close)
+        _ingest(conn, source, START)
+        for read, args in ((item_history, ()), (item_as_of, (AT,))):
+            with self.subTest(read=read.__name__):
+                conn.execute("UPDATE items SET title = 'pending'")
+                self.assertTrue(conn.in_transaction)
+                read(conn, 1, *args, repo=REPO, exclude_bots=True)
+                self.assertTrue(conn.in_transaction)
+                conn.rollback()
+                self.assertNotEqual(conn.execute("SELECT title FROM items").fetchone()[0], "pending")
+                with patch.object(query, "_revision_rows", side_effect=sqlite3.OperationalError("read")):
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "read"):
+                        read(conn, 1, *args, repo=REPO, exclude_bots=True)
+                self.assertFalse(conn.in_transaction)
+
     def test_pc1_mixed_offset_exact_close_boundary_preserves_closed_state(self):
         conn, source = _new_store()
         self.addCleanup(conn.close)
