@@ -104,7 +104,9 @@ from zaxbygraph.query import (
     UnknownFilePathError,
     what_closed,
 )
-from zaxbygraph.repo import DEFAULT_HOST, RepoError, _clean_host, remote_info, validate_slug
+from zaxbygraph.repo import (
+    DEFAULT_HOST, GitDiscoveryTimeout, RepoError, _clean_host, remote_info, validate_slug,
+)
 from zaxbygraph.schema_notes import describe_schema
 from zaxbygraph.sync import acquire_sync_lock, read_lock_observer, sync_repo
 
@@ -616,10 +618,17 @@ def _root_paths(roots: list) -> list[Path]:
         uri = entry.get("uri")
         if not isinstance(uri, str):
             continue
-        parsed = urllib.parse.urlparse(uri)
-        if parsed.scheme != "file":
+        try:
+            parsed = urllib.parse.urlparse(uri)
+            if parsed.scheme != "file" or parsed.netloc.lower() not in ("", "localhost"):
+                continue
+            path = urllib.request.url2pathname(parsed.path)
+            # An empty or relative path would resolve against the server cwd.
+            if "\x00" in path or not Path(path).is_absolute():
+                continue
+            out.append(Path(path))
+        except (ValueError, OSError):
             continue
-        out.append(Path(urllib.request.url2pathname(parsed.path)))
     return out
 
 
@@ -627,8 +636,8 @@ def _roots_slugs(ctx) -> list[tuple[str, str]]:
     """Distinct (host, slug) pairs from the client's roots, in reply order.
 
     Sends one roots/list request and reads lines until the matching reply
-    arrives; a result error, empty roots, unresolvable roots, or EOF all
-    degrade to no roots (the caller falls through to the server cwd)."""
+    arrives. An error reply or an empty list keeps the cwd fallback. Never
+    substitute the server checkout for a nonempty set of failed roots."""
     ctx.server_seq += 1
     req_id = f"srv-{ctx.server_seq}"
     _send(ctx.stdout, {"jsonrpc": "2.0", "id": req_id, "method": "roots/list"})
@@ -660,15 +669,28 @@ def _roots_slugs(ctx) -> list[tuple[str, str]]:
         result = msg.get("result")
         if not isinstance(result, dict):
             return []  # client answered with an error: no roots
+        roots = result.get("roots", [])
         pairs: list[tuple[str, str]] = []
-        for path in _root_paths(result.get("roots") or []):
+        hint = "pass an explicit repo argument as OWNER/REPO"
+        if not isinstance(roots, list):
+            raise ToolError("bad_request", "invalid client roots list", hint=hint)
+        for path in _root_paths(roots):
             try:
                 host, slug = remote_info(path)
+            except GitDiscoveryTimeout as exc:
+                raise ToolError(
+                    "bad_request", f"git lookup timed out for client root {path}",
+                    hint=hint,
+                ) from exc
             except RepoError:
-                continue  # a root that is not a git checkout is not fatal
+                continue  # another root may have a valid origin
             pair = (host, slug)
             if pair not in pairs:
                 pairs.append(pair)
+        if roots and not pairs:
+            raise ToolError(
+                "bad_request", "no client root resolved to a repository", hint=hint,
+            )
         return pairs
 
 
@@ -896,6 +918,7 @@ _CALL_STATE = threading.local()
 
 def _reset_call_state() -> None:
     _CALL_STATE.host = None
+    _CALL_STATE.host_defaulted = False
     _CALL_STATE.slug = None
     _CALL_STATE.db_path = None
     _CALL_STATE.freshness = None
@@ -2243,16 +2266,17 @@ def _claims_schema_defaults(tool: str) -> dict:
     return defaults
 
 
-def _live_claims_envelope(slug: str, db_path: Path, flow, *, tool: str) -> dict:
+def _live_claims_envelope(slug: str, db_path: Path, flow, *, tool: str, cfg=None) -> dict:
     """Run one live claims flow and answer the outcome envelope (data
     preserved on nonzero outcomes -- isError: true comes from the error
     object the envelope carries)."""
     from zaxbygraph.cli import claims_command_envelope
 
-    try:
-        cfg = _claims_cfg_for(db_path)
-    except Exception as exc:
-        raise _claims_tool_error(exc, slug=slug, db_path=db_path) from exc
+    if cfg is None:
+        try:
+            cfg = _claims_cfg_for(db_path)
+        except Exception as exc:
+            raise _claims_tool_error(exc, slug=slug, db_path=db_path) from exc
     env, _exit_code = claims_command_envelope(slug, db_path, cfg, flow)
     if env.get("ok") is False:
         data = env.get("data")
@@ -2268,7 +2292,13 @@ def _live_claims_envelope(slug: str, db_path: Path, flow, *, tool: str) -> dict:
     return env
 
 
-def _tool_claim(arguments: dict, ctx) -> dict:
+_MCP_MAX_SETTLE_SECONDS = 30
+
+
+def _prepare_claim(arguments: dict, ctx):
+    """Resolve on the reader. Live work must never perform a roots handshake."""
+    from zaxbygraph import claims as claims_mod
+
     numbers = _claim_numbers(arguments, "claim")
     # Resolve the identity BEFORE the settle pre-check (FB-011 + the closeout
     # critic): the pre-check raises a coded bad_request, and a refusal that
@@ -2280,11 +2310,9 @@ def _tool_claim(arguments: dict, ctx) -> dict:
         # FB-001: the ONE shared validator (finite, non-negative, <=300) the
         # config chain and the CLI flag apply. Its ConfigError becomes a
         # coded bad_request that CARRIES the resolved identity.
-        from zaxbygraph import claims as _claims_mod
-
         try:
-            _claims_mod._coerce_settle(settle, "the settle_seconds argument")
-        except _claims_mod.ConfigError as exc:
+            settle = claims_mod._coerce_settle(settle, "the settle_seconds argument")
+        except claims_mod.ConfigError as exc:
             raise ToolError(
                 "bad_request",
                 str(exc),
@@ -2305,14 +2333,33 @@ def _tool_claim(arguments: dict, ctx) -> dict:
                 db_path=db_path,
             ) from exc
 
-    def _flow(repo: str, cfg: dict):
-        from zaxbygraph import claims as claims_mod
-
-        return claims_mod.take_claims(
-            repo, numbers, cfg, settle_seconds=float(settle) if settle is not None else None
+    try:
+        cfg = _claims_cfg_for(db_path)
+    except Exception as exc:
+        raise _claims_tool_error(exc, slug=slug, db_path=db_path) from exc
+    effective = cfg.get("settle_seconds", 2.0) if settle is None else settle
+    if effective > _MCP_MAX_SETTLE_SECONDS:
+        raise ToolError(
+            "bad_request",
+            f"MCP settle_seconds must be at most {_MCP_MAX_SETTLE_SECONDS} seconds",
+            hint="pass settle_seconds between 0 and 30 or lower [claims] settle_seconds",
+            slug=slug,
+            db_path=db_path,
         )
 
-    return _live_claims_envelope(slug, db_path, _flow, tool="claim")
+    def run(cancellation=None):
+        def flow(repo: str, config: dict):
+            return claims_mod.take_claims(
+                repo, numbers, config, settle_seconds=settle, cancellation=cancellation,
+            )
+
+        return _live_claims_envelope(slug, db_path, flow, tool="claim", cfg=cfg)
+
+    return run
+
+
+def _tool_claim(arguments: dict, ctx) -> dict:
+    return _prepare_claim(arguments, ctx)()
 
 
 def _tool_release(arguments: dict, ctx) -> dict:
@@ -3936,7 +3983,8 @@ _TOOLS: list[dict] = [
                 "settle_seconds": {
                     "type": "number",
                     "minimum": 0,
-                    "description": "Override the post-settle read delay (default: [claims] settle_seconds, 2s)",
+                    "maximum": _MCP_MAX_SETTLE_SECONDS,
+                    "description": "Delay per wave in seconds (MCP maximum 30, default from [claims])",
                 },
                 **_REPO_DB,
             },
@@ -4057,6 +4105,9 @@ _TOOL_HANDLERS = {
 
 
 def _send(stdout, obj: dict) -> None:
+    if isinstance(stdout, _SessionOutput):
+        stdout.send(obj)
+        return
     try:
         stdout.write(json.dumps(obj, ensure_ascii=False))
         stdout.write("\n")
@@ -4079,6 +4130,119 @@ def _error(stdout, req_id, code: int, message: str) -> None:
     _send(stdout, {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
 
 
+class _SessionOutput:
+    """Serialize whole frames. The same lock commits claim delivery or cancellation."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.lock = threading.RLock()
+        self.failure: Exception | None = None
+
+    def check(self):
+        if self.failure is not None:
+            raise BrokenPipeError("MCP response delivery failed") from self.failure
+
+    def send(self, obj):
+        with self.lock:
+            self.check()
+            try:
+                _send(self.stream, obj)
+            except Exception as exc:
+                self.failure = exc
+                raise
+
+
+def _cancels_claim(msg: dict, req_id) -> bool:
+    """A JSON-RPC notification, with an exact string or integer request id."""
+    if (msg.get("method") != "notifications/cancelled" or msg.get("jsonrpc") != "2.0"
+            or "id" in msg or "result" in msg or "error" in msg):
+        return False
+    params = msg.get("params")
+    if not isinstance(params, dict) or not isinstance(params.get("reason", ""), str):
+        return False
+    other = params.get("requestId")
+    if type(req_id) not in (str, int) or type(other) is not type(req_id) or other != req_id:
+        return False
+    # A deferred notification has not yet passed _dispatch's era checks.
+    era, _ = _era_of(params)
+    return era == "legacy" or (
+        era == "modern" and isinstance(_modern_capabilities(params), dict)
+    )
+
+
+class _ClaimRequest:
+    """One resolved call. Only its worker owns the ledger of posted comments."""
+
+    def __init__(self, ctx, req_id, operation):
+        from zaxbygraph.claims import ClaimCancellation
+
+        self.ctx = ctx
+        self.req_id = req_id
+        self.operation = operation
+        self.cancellation = ClaimCancellation()
+        self.modern = ctx.modern
+        self.state = _call_state()
+        self.state["host_defaulted"] = getattr(_CALL_STATE, "host_defaulted", False)
+
+    def start(self):
+        ctx = self.ctx
+        # The inline roots handshake may have read the cancel already. Never
+        # start live work and then race that buffered notification.
+        if any(_cancels_claim(msg, self.req_id) for msg in ctx.deferred):
+            return
+        worker = threading.Thread(target=self.run, name="mcp-claim", daemon=False)
+        with ctx.stdout.lock:
+            ctx.stdout.check()
+            ctx.active_claim = self
+            try:
+                worker.start()
+            except Exception:
+                ctx.active_claim = None
+                raise
+            ctx.claim_worker = worker
+
+    def run(self):
+        from zaxbygraph.claims import ClaimCancelled
+
+        ctx = self.ctx
+        delivered = False
+        try:
+            vars(_CALL_STATE).update(self.state)
+            try:
+                env = self.operation(self.cancellation)
+            except ClaimCancelled:
+                return
+            except Exception:
+                # Even a runner fault after a successful POST must release
+                # the wave. Keep the refusal independent of raw gh output.
+                self.cancellation.cleanup()
+                _log("claim worker failed while handling a live request")
+                env = _error_envelope(
+                    "runtime", "claim failed", "check the claim state and retry", None, None
+                )
+            with ctx.stdout.lock:
+                if self.cancellation.cancelled:
+                    return
+                try:
+                    _tool_result(ctx.stdout, self.req_id, env, self.modern)
+                except Exception as exc:
+                    # Don't reply a second time on a failed stream. The reader
+                    # observes this state before processing any further input.
+                    ctx.stdout.failure = exc
+                    return
+                delivered = True
+                ctx.active_claim = None
+        finally:
+            try:
+                if not delivered:
+                    self.cancellation.cleanup()
+            finally:
+                with ctx.stdout.lock:
+                    if ctx.active_claim is self:
+                        ctx.active_claim = None
+                _reset_call_state()
+
+
 class _Context:
     """Per-serve state: resolution inputs, the sync seam, the id counter
     for server-originated requests, and the deferred-message buffer used
@@ -4096,6 +4260,8 @@ class _Context:
         "default_db",
         "modern",
         "roots_declared",
+        "active_claim",
+        "claim_worker",
     )
 
     def __init__(
@@ -4109,7 +4275,9 @@ class _Context:
         default_db: str | None = None,
     ) -> None:
         self.stdin = stdin
-        self.stdout = stdout
+        self.stdout = _SessionOutput(stdout)
+        self.active_claim: _ClaimRequest | None = None
+        self.claim_worker: threading.Thread | None = None
         self.root = root
         self.stale_after_s = stale_after_s
         self.sync_runner = sync_runner
@@ -4165,8 +4333,24 @@ def serve(
         default_db=db,
     )
 
+    try:
+        _read_messages(ctx)
+    finally:
+        with ctx.stdout.lock:
+            if ctx.active_claim is not None:
+                ctx.active_claim.cancellation.cancel()
+        # Only the per-session claim worker is ours to join. Never join a
+        # process-wide background sync job or hold the output lock here.
+        if ctx.claim_worker is not None:
+            ctx.claim_worker.join()
+
+
+def _read_messages(ctx: _Context) -> None:
+    stdout = ctx.stdout
     while True:
-        line = stdin.readline()
+        stdout.check()
+        line = ctx.stdin.readline()
+        stdout.check()
         if line == "":
             return
         line = line.strip()
@@ -4184,8 +4368,9 @@ def serve(
             continue
         _process(msg, ctx)
         # Messages that arrived while a roots handshake held the read
-        # loop: every identified request gets exactly one response.
+        # loop. An accepted cancellation suppresses its claim response.
         while ctx.deferred:
+            stdout.check()
             _process(ctx.deferred.pop(0), ctx)
 
 
@@ -4355,6 +4540,12 @@ def _dispatch(msg: dict, method: str, has_id: bool, req_id, ctx: _Context) -> No
     # (pr49 review PRR-003 follow-up: assign-era-last is what makes the
     # stale-era residue unreachable).
     ctx.modern = modern
+    if method == "notifications/cancelled" and not has_id:
+        with stdout.lock:
+            active = ctx.active_claim
+            if active is not None and _cancels_claim(msg, active.req_id):
+                active.cancellation.cancel()
+        return
     if method == "initialize":
         if not has_id:
             return
@@ -4434,12 +4625,22 @@ def _dispatch(msg: dict, method: str, has_id: bool, req_id, ctx: _Context) -> No
         # and consumed by the failure arms below.
         _reset_call_state()
         try:
+            with stdout.lock:
+                if ctx.active_claim is not None:
+                    raise ToolError(
+                        "bad_request", "a claim is already running on this session",
+                        hint="retry this tool after the claim or its cleanup finishes",
+                    )
             budget_tokens = _request_packet_budget(name, arguments, params, modern)
             if budget_tokens is not None:
                 # Keep request arguments isolated: a later call on this
                 # session cannot inherit an earlier metadata budget.
                 arguments = dict(arguments)
                 arguments["budget_tokens"] = budget_tokens
+            if handler is _tool_claim:
+                operation = _prepare_claim(arguments, ctx)
+                _ClaimRequest(ctx, req_id, operation).start()
+                return
             env = handler(arguments, ctx)
         except _InputRequired as required:
             # The modern era resolves without Roots: a repo-less, un-pinned
@@ -4535,7 +4736,7 @@ def _dispatch(msg: dict, method: str, has_id: bool, req_id, ctx: _Context) -> No
             _cacheable(result, _RESOURCE_READ_TTL_MS, "private")
         _result(stdout, req_id, result)
         return
-    # notifications/initialized, notifications/cancelled, unknown methods
+    # notifications/initialized and unknown methods
     if has_id:
         _error(stdout, req_id, _JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}")
 

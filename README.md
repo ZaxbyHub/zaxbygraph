@@ -1321,12 +1321,28 @@ to a competing writer.
   naming `repo` instead of round-tripping Roots. An unsupported declared
   version answers `-32022` with the supported list; malformed modern
   metadata answers `-32602`.
+- **Claim cancellation**. Send `notifications/cancelled` with the original
+  `requestId` while a claim is running. The server stops waiting, lets any
+  pending GitHub call finish and attempts to release each comment posted by
+  that request using its own token. An accepted cancellation has no tool reply.
+  Closing the session or losing the response stream also triggers cleanup.
+  Check live claims and retry any release reported as failed on stderr.
+  A delivered claim stays active until released or expired. Other tools get a
+  retryable refusal during a claim. Legacy `ping` remains responsive.
+  Background sync jobs are independent of claim cancellation.
+  MCP accepts `settle_seconds` from 0 to 30 per wave, including the configured
+  default. If the CLI configuration uses a longer wait (up to 300 seconds),
+  pass an explicit MCP override of 30 or less.
 - **Resource**: `zaxbygraph://schema` serves the same DDL and column notes as
   the `schema` command.
 - **Repo resolution**: explicit `repo` argument, then a server pin
   (`zaxbygraph mcp --repo OWNER/REPO`; `--db PATH` pins the database file, not the repo), then — legacy clients
-  only — the client's MCP roots, then (still legacy-only) the server cwd's git origin;
-  modern (2026-07-28) requests resolve without Roots and answer
+  only — the client's MCP roots. The server uses its own checkout when the
+  client declares no roots capability, returns an empty list or replies to
+  `roots/list` with an error. A nonempty list must resolve to one distinct
+  repository. A Git timeout on any root returns `bad_request` and identifies
+  the path, even if another root worked. Pass `repo` explicitly to select one.
+  Modern (2026-07-28) requests resolve without Roots and answer
   `input_required` when nothing pins a repo. All paths resolve to the one
   slug-keyed store the CLI uses, so a worktree and its main checkout share one
   graph.

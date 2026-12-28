@@ -29,6 +29,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -1617,6 +1618,55 @@ def _retry_wait_seconds() -> float:
     return _RNG.uniform(_RETRY_WAIT_MIN_S, _RETRY_WAIT_MAX_S)
 
 
+class ClaimCancelled(Exception):
+    """A cooperative claim cancellation observed by the claim worker."""
+
+
+class ClaimCancellation:
+    """Signal from the reader; ledger and cleanup belong to the worker."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._pending: list[tuple[Callable, str, int, str, dict]] = []
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def _check(self) -> None:
+        if self.cancelled:
+            raise ClaimCancelled()
+
+    def _wait(self, seconds: float) -> None:
+        if self._event.wait(seconds):
+            raise ClaimCancelled()
+
+    def _record(self, runner: Callable, repo: str, number: int,
+                token: str, cfg: dict) -> None:
+        self._pending.append((runner, repo, number, token, cfg))
+
+    def _released(self, repo: str, number: int, token: str) -> None:
+        for entry in self._pending:
+            if entry[1:4] == (repo, number, token):
+                self._pending.remove(entry)
+                break
+
+    def cleanup(self) -> None:
+        """Attempt all outstanding token-qualified releases; retry failures."""
+        for entry in self._pending[:]:
+            runner, repo, number, token, cfg = entry
+            try:
+                _post_comment(runner, repo, number, _release_body(token, cfg))
+            except Exception:
+                print(f"claim cleanup failed for issue #{number}; retry release",
+                      file=sys.stderr)
+            else:
+                self._pending.remove(entry)
+
+
 def take_claims(
     repo: str,
     numbers: list[int],
@@ -1624,13 +1674,23 @@ def take_claims(
     run_gh: Callable | None = None,
     *,
     settle_seconds: float | None = None,
+    cancellation: ClaimCancellation | None = None,
 ) -> tuple[str, dict, str | None]:
     """The live ``claim`` flow. Returns ``(outcome, data, message)`` where
     ``data`` is the envelope payload (outcome + details + claims_config +
     config_source echo) and ``message`` is the failure text for nonzero
     outcomes (None on success). Posts at most two waves (one retry), each
     wave released atomically when it loses."""
-    runner = _runner(run_gh)
+    raw_runner = _runner(run_gh)
+    runner = raw_runner
+    if cancellation is not None:
+        def checked_runner(argv: list[str]):
+            cancellation._check()
+            result = raw_runner(argv)
+            cancellation._check()
+            return result
+        runner = checked_runner
+        cancellation._check()
     ordered = sorted({int(n) for n in numbers})
     settle = _coerce_settle(cfg.get("settle_seconds", 2.0), "config")
     if settle_seconds is not None:
@@ -1671,6 +1731,7 @@ def take_claims(
 
     posted: list[dict] = []  # this command's posts, for rollback
     token = _mint_token()
+    wave_start = 0
 
     def _release_wave(wave: list[dict]) -> list[dict]:
         """Release every comment the wave posted; returns unreleased ones."""
@@ -1678,9 +1739,11 @@ def take_claims(
         for entry in wave:
             try:
                 _post_comment(
-                    runner, repo, entry["number"],
+                    raw_runner, repo, entry["number"],
                     _release_body(token, cfg),
                 )
+                if cancellation is not None:
+                    cancellation._released(repo, entry["number"], token)
             except _GhFailure:
                 unreleased.append(entry)
         return unreleased
@@ -1690,7 +1753,7 @@ def take_claims(
 
     def _recover_unknown_post(number: int, own_token: str) -> str | None:
         """Release a timed-out post only after proving its own claim landed."""
-        comments = _issue_comments(runner, repo, number)
+        comments = _issue_comments(raw_runner, repo, number)
         own_claims: list[tuple[tuple[str, int], dict]] = []
         matching_releases: list[tuple[str, int]] = []
         for comment in comments:
@@ -1719,7 +1782,7 @@ def take_claims(
             # masking it as released.
             return None
         url = claim.get("html_url") or f"https://github.com/{repo}/issues/{number}"
-        _post_comment(runner, repo, number, _release_body(own_token, cfg))
+        _post_comment(raw_runner, repo, number, _release_body(own_token, cfg))
         return url
 
     try:
@@ -1773,11 +1836,31 @@ def take_claims(
         def _post_wave() -> tuple[str, dict, str | None]:
             wave: list[dict] = []
             for number in ordered:
+                if cancellation is not None:
+                    cancellation._check()
+                recorded = False
+                def posting_runner(argv: list[str]):
+                    nonlocal recorded
+                    result = raw_runner(argv)
+                    if cancellation is not None and result[0] == 0:
+                        cancellation._record(raw_runner, repo, number, token, cfg)
+                        recorded = True
+                    return result
+
                 try:
                     created = _post_comment(
-                        runner, repo, number, _claim_body(token, ordered, cfg)
+                        posting_runner if cancellation is not None else raw_runner,
+                        repo, number, _claim_body(token, ordered, cfg)
                     )
+                    if cancellation is not None and not recorded:
+                        # Preserve the injectable _post_comment test seam.
+                        cancellation._record(raw_runner, repo, number, token, cfg)
+                        recorded = True
                 except _GhFailure as exc:
+                    if recorded:
+                        # A successful POST with an invalid response still landed.
+                        wave.append({"number": number,
+                                     "url": f"https://github.com/{repo}/issues/{number}"})
                     details: dict = {
                         "failed_issue": number,
                         "failure": exc.message,
@@ -1792,6 +1875,8 @@ def take_claims(
                                 details["released"].append(recovered_url)
                         except _GhFailure:
                             details["unknown_result_issues"] = [number]
+                        if cancellation is not None and cancellation.cancelled and details.get("unknown_result_issues"):
+                            print(f"claim post outcome unknown for issue #{number}; inspect claim before retry", file=sys.stderr)
                     unreleased = _release_wave(wave)
                     unreleased_ids = {id(entry) for entry in unreleased}
                     details["released"].extend(
@@ -1809,6 +1894,8 @@ def take_claims(
                         },
                         f"a comment post failed on issue #{number}: {exc.message}",
                     )
+                if cancellation is not None:
+                    cancellation._check()
                 wave.append(
                     {
                         "number": number,
@@ -1827,7 +1914,10 @@ def take_claims(
 
         # Settle (Design 2/AC13): give GitHub's read path a moment before
         # the post-settle verification read.
-        sleep(settle)
+        if cancellation is None:
+            sleep(settle)
+        else:
+            cancellation._wait(settle)
 
         def _claim_key(entry: dict) -> tuple[str, int]:
             return (
@@ -1977,11 +2067,17 @@ def take_claims(
                     },
                     race_message,
                 )
+            if cancellation is not None:
+                # The first wave is fully compensated, including on a later read error.
+                wave_start = len(posted)
             # Random pre-retry wait (Design 3): give the competitor a
             # moment to vanish before the fresh read that gates the ONE
             # retry wave.
             wait = _retry_wait_seconds()
-            sleep(wait)
+            if cancellation is None:
+                sleep(wait)
+            else:
+                cancellation._wait(wait)
             details["retry_wait_seconds"] = round(wait, 3)
             still = _still_taken()
             if still:
@@ -2002,7 +2098,10 @@ def take_claims(
             outcome, data, message = _post_wave()
             if outcome:
                 return outcome, data, message
-            sleep(settle)
+            if cancellation is None:
+                sleep(settle)
+            else:
+                cancellation._wait(settle)
             losers = _settle_read()
 
         return (
@@ -2027,11 +2126,14 @@ def take_claims(
             # comments were released and which could not be.
             released_ok: list[str] = []
             unreleased: list[str] = []
-            for entry in posted[:]:
+            rollback_posts = posted[wave_start:] if cancellation is not None else posted[:]
+            for entry in rollback_posts:
                 try:
                     _post_comment(
-                        runner, repo, entry["number"], _release_body(token, cfg)
+                        raw_runner, repo, entry["number"], _release_body(token, cfg)
                     )
+                    if cancellation is not None:
+                        cancellation._released(repo, entry["number"], token)
                     released_ok.append(entry["url"])
                 except _GhFailure:
                     unreleased.append(entry["url"])
