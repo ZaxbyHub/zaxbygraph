@@ -996,6 +996,19 @@ with `code: bad_as_of`. On pre-v8 stores neither flag fabricates history:
 current text unevaluated by any window — both carry `history_note` (and the
 pre-v8 `--as-of` payload has no `absent_entities` key).
 
+`--as-of T` also undoes a closure or merge dated after T. A timestamp equal
+to T still counts. If a later reopen erased `closed_at`, the item can appear
+open even if it was closed at T. Check `as_of_basis` for these limits and the
+fields that still describe the current item, including labels, milestone and
+files.
+
+With `--no-bots`, both history views filter comment and review versions
+using the live author. A deleted child has no live row to establish its
+author, so its text is withheld. `deleted_histories_omitted` counts distinct
+deleted comments and reviews, once each across all versions for `--history`
+or only when a version covers T for `--as-of`. `bots_omitted` continues to
+count excluded live rows. A live row with a null author stays visible.
+
 ### `related` — neighborhood
 
 ```bash
