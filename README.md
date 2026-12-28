@@ -1326,6 +1326,9 @@ to a competing writer.
   pending GitHub call finish and attempts to release each comment posted by
   that request using its own token. An accepted cancellation has no tool reply.
   Closing the session or losing the response stream also triggers cleanup.
+  If a claim reply fails, the server wakes an idle stdio pipe reader even
+  when the client leaves its input open. Custom blocking streams passed to
+  `serve` can provide `interrupt_read()` to wake their `readline()` call.
   Check live claims and retry any release reported as failed on stderr.
   A delivered claim stays active until released or expired. Other tools get a
   retryable refusal during a claim. Legacy `ping` remains responsive.

@@ -4241,6 +4241,10 @@ class _ClaimRequest:
                     if ctx.active_claim is self:
                         ctx.active_claim = None
                 _reset_call_state()
+                if ctx.stdout.failure is not None and ctx.interrupt_read is not None:
+                    # The client can leave stdin open after losing its output.
+                    # Wake only our reader, outside the response lock.
+                    ctx.interrupt_read()
 
 
 class _Context:
@@ -4262,6 +4266,7 @@ class _Context:
         "roots_declared",
         "active_claim",
         "claim_worker",
+        "interrupt_read",
     )
 
     def __init__(
@@ -4278,6 +4283,7 @@ class _Context:
         self.stdout = _SessionOutput(stdout)
         self.active_claim: _ClaimRequest | None = None
         self.claim_worker: threading.Thread | None = None
+        self.interrupt_read = None
         self.root = root
         self.stale_after_s = stale_after_s
         self.sync_runner = sync_runner
@@ -4315,7 +4321,9 @@ def serve(
     resolution for a server started with --repo/--db (the per-call tool
     arguments still win); sync_runner(db_path, repo) replaces the
     background sync body (tests inject; the default runs the real locked
-    incremental sync)."""
+    incremental sync). Fresh stdio pipes support interruption on a failed
+    worker reply. A custom blocking text stream should provide a thread-safe
+    interrupt_read() that wakes readline() without closing the caller's stream."""
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
     root = Path(cwd) if cwd is not None else Path.cwd()
@@ -4333,23 +4341,32 @@ def serve(
         default_db=db,
     )
 
-    try:
-        _read_messages(ctx)
-    finally:
-        with ctx.stdout.lock:
-            if ctx.active_claim is not None:
-                ctx.active_claim.cancellation.cancel()
-        # Only the per-session claim worker is ours to join. Never join a
-        # process-wide background sync job or hold the output lock here.
-        if ctx.claim_worker is not None:
-            ctx.claim_worker.join()
+    from .mcp_input import session_input
+
+    with session_input(stdin) as (ctx.stdin, ctx.interrupt_read):
+        try:
+            _read_messages(ctx)
+        finally:
+            with ctx.stdout.lock:
+                if ctx.active_claim is not None:
+                    ctx.active_claim.cancellation.cancel()
+            # The input wake handle must outlive our claim worker. Do not
+            # join process-wide sync jobs or hold the response lock here.
+            if ctx.claim_worker is not None:
+                ctx.claim_worker.join()
 
 
 def _read_messages(ctx: _Context) -> None:
     stdout = ctx.stdout
     while True:
         stdout.check()
-        line = ctx.stdin.readline()
+        try:
+            line = ctx.stdin.readline()
+        except (OSError, UnicodeError):
+            # A cancelled Windows read or incomplete UTF-8 at the wakeup
+            # boundary must not hide the original failed response.
+            stdout.check()
+            raise
         stdout.check()
         if line == "":
             return

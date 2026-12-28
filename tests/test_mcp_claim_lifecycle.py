@@ -241,6 +241,138 @@ class ClaimLifecycleTests(unittest.TestCase):
         self.ping(session)
         self.assertFalse(session.unexpected)
 
+    @contextmanager
+    def pipe_session(self):
+        # Keep the client end of a real OS pipe open until after each assertion.
+        # A second frame or early EOF would mask a blocked server reader.
+        read_fd, write_fd = os.pipe()
+        with (os.fdopen(read_fd, "r", encoding="utf-8") as incoming,
+              os.fdopen(write_fd, "wb", buffering=0) as outgoing):
+            def send_line(line):
+                frame = (line + "\n").encode("utf-8")
+                self.assertEqual(outgoing.write(frame), len(frame))
+
+            incoming.send_line = send_line
+            with patch("test_mcp._QueueInput", return_value=incoming):
+                session = McpSession(self, cwd=self.root, repo=REPO, db=self.db,
+                                     sync_runner=lambda *_: None)
+            try:
+                session.initialize()
+                yield session, outgoing
+            finally:
+                outgoing.close()
+                session._thread.join(5)
+                self.assertFalse(session._thread.is_alive(), "server did not stop at EOF")
+
+    def failed_claim_with_open_input(self, fragment):
+        other = self.open()
+        with self.pipe_session() as (session, outgoing), _hold_result() as (ready, resume):
+            _begin(session, "broken", settle=0)
+            self.assertTrue(ready.wait(5))
+            # The worker is parked. Have the reader handle a complete frame and
+            # return to its read loop before we let the worker attempt delivery.
+            self.ping(session)
+            if fragment:
+                self.assertEqual(outgoing.write(fragment), len(fragment))
+            failed = threading.Event()
+
+            def fail_worker():
+                if threading.current_thread() is not session._thread:
+                    failed.set()
+                    raise OSError(errno.EINVAL, "closed response pipe")
+
+            with patch.object(session.stdout, "flush", side_effect=fail_worker):
+                resume.set()
+                self.assertTrue(failed.wait(5), "worker never attempted delivery")
+                self.assertTrue(self.fake.wait_for(_released))
+                self.assertTrue(session.finished.wait(3), "worker left the pipe reader blocked")
+            self.assertFalse(outgoing.closed)
+            self.assertFalse(session.stdin.closed, "serve closed its caller's input")
+            self.assertIn("BrokenPipeError", session.error or "")
+            self.assertEqual(len(self.fake.posts), 2)
+            self.ping(other)
+
+    def test_worker_failure_stops_idle_pipe_without_more_input(self):
+        self.failed_claim_with_open_input(b"")
+
+    def test_worker_failure_stops_pipe_with_unfinished_frame(self):
+        self.failed_claim_with_open_input(b'{"jsonrpc":"2.0","id":"partial')
+
+    def test_pipe_preserves_buffered_frames_and_multibyte_input(self):
+        with self.pipe_session() as (session, outgoing):
+            def frame(req_id):
+                return (json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "ping"},
+                                   ensure_ascii=False) + "\r\n").encode("utf-8")
+
+            data = frame("first") + frame("second") + frame("café")
+            split = data.index("é".encode("utf-8")) + 1
+            self.assertEqual(outgoing.write(data[:split]), split)
+            for req_id in ("first", "second"):
+                self.assertEqual(session.wait_response(req_id, timeout=5)["result"], {})
+            self.assertEqual(outgoing.write(data[split:]), len(data) - split)
+            self.assertEqual(session.wait_response("café", timeout=5)["result"], {})
+        self.assertIsNone(session.error)
+
+    def test_custom_input_can_interrupt_its_own_readline(self):
+        from test_mcp import _QueueInput
+
+        class Interruptible(_QueueInput):
+            def interrupt_read(self):
+                self.send_eof()
+
+        with patch("test_mcp._QueueInput", Interruptible):
+            session = self.open(cleanup=False)
+        try:
+            with _hold_result() as (ready, resume):
+                _begin(session, "broken", settle=0)
+                self.assertTrue(ready.wait(5))
+                with patch.object(session.stdout, "flush", side_effect=BrokenPipeError()):
+                    resume.set()
+                    self.assertTrue(session.finished.wait(5), "input hook was not called")
+            self.assertIn("BrokenPipeError", session.error or "")
+            self.assertTrue(_released(self.fake.posts))
+        finally:
+            session.stdin.send_eof()
+            session._thread.join(5)
+            self.assertFalse(session._thread.is_alive())
+
+    def test_windows_cancellation_before_kernel_read_is_retried_only_while_armed(self):
+        from zaxbygraph.mcp_input import _WindowsPipe
+
+        started = threading.Event()
+        interrupted = threading.Event()
+        calls = []
+        result = []
+
+        class Input:
+            def readline(self):
+                started.set()
+                if not interrupted.wait(3):
+                    return "missed cancellation"
+                raise OSError("read cancelled")
+
+        def cancel():
+            calls.append(1)
+            if len(calls) >= 2:
+                interrupted.set()
+
+        reader = _WindowsPipe(Input(), cancel)
+        thread = threading.Thread(target=lambda: result.append(reader.readline()))
+        thread.start()
+        try:
+            self.assertTrue(started.wait(3))
+            reader.interrupt_read()
+        finally:
+            interrupted.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result, [""])
+        self.assertGreaterEqual(len(calls), 2)
+        count = len(calls)
+        reader.interrupt_read()
+        self.assertEqual(reader.readline(), "")
+        self.assertEqual(len(calls), count)
+
     def test_worker_delivery_failure_rolls_back_and_rejects_further_input(self):
         session = self.open(cleanup=False)
         try:
