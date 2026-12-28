@@ -351,6 +351,23 @@ then reruns the case in reverse route order to check uninstrumented triage.
 Candidate capture can still be expensive on dense snapshots. Use `--sample`
 to limit the number of cases for a diagnostic run.
 
+With `eval triage --sample 2 --pair-replay`, the
+[scaling probe](tests/test_eval_resource_scaling_probe.py) measured the
+following on synthetic stores in separate Linux processes.
+
+| Merged fix cases | Truth identities | Visibility cases | Snapshots | Context builds | Peak RSS |
+|---:|---:|---:|---:|---:|---:|
+| 4 | 4 | 2 | 10 | 14 | 52.5 MiB |
+| 16 | 16 | 2 | 10 | 14 | 52.5 MiB |
+| 64 | 64 | 2 | 10 | 14 | 74.2 MiB |
+
+Sampling limits how many cases are replayed. Reconciliation still enumerates
+every truth identity so it can account for held-out cases. A single context
+can grow with the store even when the number of builds stays flat. Peak RSS
+includes fixture setup and varies by platform. These measurements do not set
+a memory limit. Run `python -m pytest tests/test_eval_resource_scaling_probe.py -q -s`
+to see the counts and peak bytes on another machine.
+
 Scale: everything here is computed at query time from the local store — a
 `similar` read measured ~0.93 s at ~4k items and extrapolates to ~2.3 s at
 10k; `eval` scales with eligible targets × items, so run it on demand, not
