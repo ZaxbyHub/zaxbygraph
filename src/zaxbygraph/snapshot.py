@@ -37,9 +37,9 @@ import subprocess
 import sys
 import tempfile
 import zlib
-from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 
 from .db import CURRENT_USER_VERSION, _readonly_uri, connect, init_schema
@@ -988,6 +988,22 @@ def _revision_keys(conn: sqlite3.Connection):
         yield hashlib.sha256(repr(tuple(row)).encode("utf-8")).digest()
 
 
+def _local_revision_keys(destination: Path):
+    """Keep local inspection errors distinct from temporary storage failures."""
+    try:
+        with closing(_open_readonly(destination)) as local:
+            try:
+                if not _has_revisions(local):
+                    return
+            except sqlite3.Error as exc:
+                # Keep the existing recovery for a readable non-store.
+                _reject_unless_not_a_store(exc, destination)
+                return
+            yield from _revision_keys(local)
+    except sqlite3.Error as exc:
+        raise _dest_uninspectable(destination) from exc
+
+
 def _revisions_dropped(destination: Path, staged: Path) -> int:
     """Count local versions absent from the incoming store, including repeats."""
     try:
@@ -997,29 +1013,44 @@ def _revisions_dropped(destination: Path, staged: Path) -> int:
         return 0
     except (OSError, ValueError) as exc:
         raise _dest_uninspectable(destination) from exc
-    try:
-        with closing(_open_readonly(destination)) as local:
-            try:
-                if not _has_revisions(local):
-                    return 0
-            except sqlite3.Error as exc:
-                # Keep the existing recovery for a readable non-store.
-                _reject_unless_not_a_store(exc, destination)
-                return 0
-            remaining = Counter(_revision_keys(local))
-    except sqlite3.Error as exc:
-        raise _dest_uninspectable(destination) from exc
-    if not remaining:
-        return 0
-    with closing(_open_readonly(staged)) as incoming:
-        for key in _revision_keys(incoming):
-            if key in remaining:
-                remaining[key] -= 1
-                if remaining[key] == 0:
-                    del remaining[key]
-                    if not remaining:
-                        break
-    return sum(remaining.values())
+    with closing(_local_revision_keys(destination)) as keys:
+        first = next(keys, None)
+        if first is None:
+            return 0
+        # Unlike the downloaded snapshot, local history has no transport
+        # ceiling. Spill the multiset beside the staging file. Only digests
+        # and multiplicities leave the two read-only input connections.
+        try:
+            with tempfile.TemporaryDirectory(dir=staged.parent) as scratch, closing(
+                sqlite3.connect(Path(scratch) / "counts.db")
+            ) as counts:
+                counts.execute("PRAGMA cache_size = -1024")
+                counts.execute(
+                    "CREATE TABLE copies (digest BLOB PRIMARY KEY, n INTEGER NOT NULL)"
+                    " WITHOUT ROWID"
+                )
+                counts.executemany(
+                    "INSERT INTO copies VALUES (?, 1)"
+                    " ON CONFLICT(digest) DO UPDATE SET n = n + 1",
+                    ((key,) for key in chain((first,), keys)),
+                )
+                # Each upsert counts one local version, including duplicates.
+                remaining = counts.total_changes
+                with closing(_open_readonly(staged)) as incoming:
+                    for key in _revision_keys(incoming):
+                        remaining -= counts.execute(
+                            "UPDATE copies SET n = n - 1 WHERE digest = ? AND n > 0",
+                            (key,),
+                        ).rowcount
+                        if remaining == 0:
+                            break
+                return remaining
+        except (sqlite3.Error, OSError) as exc:
+            raise SnapshotError(
+                "revision_comparison_failed",
+                "could not compare revision histories before installation",
+                hint="check available temporary storage before pulling again",
+            ) from exc
 
 
 def pull(db_path: Path, source: str, force: bool = False,

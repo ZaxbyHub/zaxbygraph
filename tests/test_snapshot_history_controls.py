@@ -2,19 +2,110 @@
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 
 from fixtures import REPO
 from test_mcp import run_cli
 from test_snapshot import _bare, _git, _ls_remote
-from test_snapshot_history import _contents, _run_restore, _store
+from test_snapshot_history import _contents, _restore_step, _run_restore, _shell, _store
 from zaxbygraph import snapshot as snap
 
 
 PRIMARY = snap.SNAPSHOT_REF
 FALLBACK = "refs/heads/" + snap.SNAPSHOT_BRANCH
+
+
+def test_restore_passes_complete_pull_arguments(tmp_path):
+    """Execute the example and capture every word after shell expansion."""
+    stub = r"""
+zaxbygraph() {
+    printf '%s\n' "$#" "$@" >> argv
+    if [ "$#" -ne 7 ] || [ "$1" != snapshot ] || [ "$2" != pull ] ||
+       [ "$3" != "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" ] ||
+       [ "$4" != --repo ] || [ "$5" != OWNER/REPO ] ||
+       [ "$6" != --format ] || [ "$7" != json ]; then exit 97; fi
+    printf '%s\n' '{"ok":true}'
+}
+"""
+    run = subprocess.run(
+        [_shell(), "-e", "-o", "pipefail", "-c", stub + _restore_step()],
+        cwd=tmp_path, timeout=30,
+        env=dict(os.environ, GITHUB_SERVER_URL="https://example.invalid/source",
+                 GITHUB_REPOSITORY="some/source"),
+    )
+    assert run.returncode == 0
+    assert (tmp_path / "argv").read_text(encoding="utf-8").splitlines() == [
+        "7", "snapshot", "pull", "https://example.invalid/source/some/source",
+        "--repo", "OWNER/REPO", "--format", "json",
+    ]
+
+
+def test_loss_count_does_not_retain_distinct_revision_keys(tmp_path):
+    """Measure just the comparison, apart from fixture creation and pytest."""
+    local = _store(tmp_path, "reader", "shared", "shared")
+    incoming = _store(tmp_path, "writer", "shared", "unrelated")
+    with closing(sqlite3.connect(local)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO revisions(repo, number, entity, origin, content,"
+            " valid_from, valid_to) VALUES (?, 201, 'item_body', 'edit', ?,"
+            " '2027-05-30T00:00:00Z', '2027-05-31T00:00:00Z')",
+            ((REPO, str(i)) for i in range(50_000)),
+        )
+    probe = """
+from pathlib import Path
+import sys, tracemalloc
+sys.path.insert(0, sys.argv[1])
+from zaxbygraph import snapshot
+tracemalloc.start()
+lost = snapshot._revisions_dropped(Path(sys.argv[2]), Path(sys.argv[3]))
+print(lost, tracemalloc.get_traced_memory()[1])
+"""
+    # A dictionary of the 50,001 keys alone needs several MiB. The ceiling
+    # leaves ample room for streaming one small row and SQLite's Python glue.
+    run = subprocess.run(
+        [sys.executable, "-c", probe, str(Path(snap.__file__).resolve().parents[1]),
+         str(local), str(incoming)],
+        stdout=subprocess.PIPE, check=True, timeout=60,
+    )
+    dropped, peak = map(int, run.stdout.split())
+    assert dropped == 50_001
+    assert peak < 2 * 1024 * 1024, f"retained revision keys used {peak} bytes"
+    assert _contents(incoming) == ["shared", "unrelated"]
+    with closing(sqlite3.connect(local)) as conn:
+        assert conn.execute("SELECT count(*) FROM revisions").fetchone()[0] == 50_002
+
+
+def test_history_comparison_failure_preserves_destination(tmp_path, monkeypatch):
+    import pytest
+
+    remote = _bare(tmp_path)
+    writer = _store(tmp_path, "writer", "incoming")
+    snap.publish(writer, str(remote), "writer")
+    local = _store(tmp_path, "local", "local version")
+    connect = sqlite3.connect
+    scratch = []
+
+    def refuse_counts(path, *args, **kwargs):
+        if isinstance(path, Path) and path.name == "counts.db":
+            scratch.append(path.parent)
+            raise sqlite3.OperationalError("cannot open comparison database")
+        return connect(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", refuse_counts)
+        with pytest.raises(snap.SnapshotError) as exc:
+            snap.pull(local, str(remote))
+    assert exc.value.code == "revision_comparison_failed"
+    assert exc.value.exit_code == 2
+    assert len(scratch) == 1 and not scratch[0].exists()
+    assert _contents(local) == ["local version"]
+    # The pull lock and stage were both released after the refusal.
+    assert snap.pull(local, str(remote))["revisions_dropped"] == 1
+    assert _contents(local) == ["incoming"]
 
 
 def _commit(root, remote, manifest=None):
