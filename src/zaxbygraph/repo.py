@@ -52,7 +52,7 @@ def _repository_in_url(value: object, *, repository: bool = False) -> str | None
         if len(parts) != 2 or not rest:
             return None
     elif (len(parts) != 4 or parts[2] not in ("issues", "pull", "pulls")
-          or not parts[3].isascii() or not parts[3].isdecimal()):
+          or not parts[3].isascii() or not parts[3].isdecimal() or not parts[3].strip("0")):
         return None
     return validate_slug(f"{parts[0]}/{parts[1]}")
 
@@ -63,25 +63,38 @@ def item_repository(raw: dict) -> str | None:
     Older snapshots and offline sources can omit repository metadata. When
     GitHub supplies multiple identities they must agree before we use them.
     """
-    names = {
-        _repository_in_url(raw.get("html_url")),
-        _repository_in_url(raw.get("url")),
-        _repository_in_url(raw.get("repository_url"), repository=True),
-    }
-    record = raw.get("repository")
-    if isinstance(record, dict):
+    names: set[str] = set()
+    for field in ("html_url", "url", "repository_url"):
+        if field not in raw:
+            continue
+        slug = _repository_in_url(raw[field], repository=field == "repository_url")
+        if slug is None:
+            raise RepoError(f"malformed {field} in GitHub payload")
+        names.add(slug)
+
+    if "repository" in raw:
+        record = raw["repository"]
+        if not isinstance(record, dict):
+            raise RepoError("malformed repository in GitHub payload")
         owner = record.get("owner")
         login = owner.get("login") if isinstance(owner, dict) else record.get("login")
         name = record.get("name")
         full = record.get("full_name")
-        if isinstance(full, str) and full:
+        if "full_name" in record:
+            if not isinstance(full, str):
+                raise RepoError("malformed repository full_name in GitHub payload")
             names.add(validate_slug(full))
-        if isinstance(name, str) and name:
+        if "name" in record:
+            if not isinstance(name, str) or not name:
+                raise RepoError("malformed repository name in GitHub payload")
             if "/" in name:
                 names.add(validate_slug(name))
             elif isinstance(login, str) and login:
                 names.add(validate_slug(f"{login}/{name}"))
-    names.discard(None)
+            elif not full or full.rsplit("/", 1)[-1].lower() != name.lower():
+                raise RepoError("incomplete repository owner in GitHub payload")
+        elif not full:
+            raise RepoError("missing repository name in GitHub payload")
     if len(names) > 1:
         raise RepoError("conflicting repository names in GitHub payload")
     return next(iter(names), None)

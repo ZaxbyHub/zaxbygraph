@@ -115,6 +115,53 @@ class RepositoryIdentityControls(TempDBTest):
                 self.assertEqual([r["number"] for r in invalid], [1])
                 self.assertIn(reason, invalid[0]["problem"])
 
+    def test_invalid_reported_owner_cannot_authorize_a_claim(self):
+        for fields in (
+            {"html_url": "https://github.com/other/repo/issues/not-a-number"},
+            {"html_url": f"https://github.com/{REPO}/issues/0"},
+            {"url": f"https://api.github.com/repos/{REPO}/issues/000"},
+            {"repository_url": "https://api.github.com/repos/missing"},
+            {"html_url": f"https://github.com/{REPO}/issues/1", "url": 42},
+            {"repository": {"full_name": 42}},
+        ):
+            with self.subTest(fields=fields):
+                row = {"number": 1, "state": "open", **fields}
+                run, posts = fake_claim_runner(repo_full_name=REPO, issue_record=row)
+                outcome, data, _ = claims.take_claims(
+                    REPO, [1], claims.load_claims_config(), run_gh=run, settle_seconds=0,
+                )
+                self.assertEqual(posts, [], "malformed identity permitted a claim post")
+                self.assertEqual(outcome, "taken")
+                invalid = data["details"]["invalid_issues"]
+                self.assertEqual([r["number"] for r in invalid], [1])
+                self.assertIn("invalid issue repository", invalid[0]["problem"])
+
+    def test_invalid_reported_owner_preserves_exact_refresh_evidence(self):
+        self.src.add_issue(issue(1, title="retained"))
+        self.sync()
+        for path in ("other/repo/issues/not-a-number", f"{REPO}/issues/0"):
+            row = issue(1, title="must not replace local evidence")
+            row.pop("url")
+            row["html_url"] = "https://github.com/" + path
+            with self.subTest(path=path), patch.object(
+                self.src, "get_issues", create=True, return_value={1: (row, 200)},
+            ):
+                with self.assertRaisesRegex(SyncError, "ambiguous repository for #1"):
+                    self.sync(numbers=[1])
+                saved = self.conn.execute(
+                    "SELECT title, state FROM items WHERE repo=? AND number=1", (REPO,),
+                ).fetchone()
+                self.assertEqual(tuple(saved), ("retained", "open"))
+
+    def test_absent_reported_owner_still_allows_number_only_sources(self):
+        row = {"number": 1, "state": "open"}
+        run, posts = fake_claim_runner(repo_full_name=REPO, issue_record=row)
+        outcome, _, _ = claims.take_claims(
+            REPO, [1], claims.load_claims_config(), run_gh=run, settle_seconds=0,
+        )
+        self.assertEqual(outcome, "claimed")
+        self.assertEqual(len(posts), 1)
+
     def test_transfer_preserves_local_evidence_and_sidecar(self):
         self.src.add_issue(issue(1, title="original", labels=[{"name": "keep"}]))
         self.src.comment_on(1, "mentions #42")
