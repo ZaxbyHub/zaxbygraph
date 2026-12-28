@@ -1,0 +1,170 @@
+"""Extra coverage for partial GitHub responses and bounded live briefs."""
+
+import json
+import subprocess
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from fixtures import REPO
+from test_brief_live_checks import PR, Rest, check, live_packet, live_pr, plain
+from zaxbygraph import derive
+
+
+class Checks(Rest):
+    def __init__(self, runs=(), *, status="pending", contexts=(), fault=None):
+        super().__init__(runs, status, [{"state": "COMMENTED", "body": "review"}])
+        self.contexts = list(contexts)
+        self.pages = []
+        self.fault = fault
+
+    def __call__(self, argv, *args, **kwargs):
+        path = urlsplit(argv[2])
+        result = super().__call__(argv, *args, **kwargs)
+        if path.path.endswith("/status"):
+            result.stdout = json.dumps({
+                "state": self.status, "statuses": self.contexts,
+                "total_count": len(self.contexts),
+            }).encode()
+        if path.path.endswith("/check-runs"):
+            query = parse_qs(path.query)
+            page = int(query.get("page", ["1"])[0])
+            size = int(query.get("per_page", ["30"])[0])
+            assert 0 < size <= 100
+            assert 0 < kwargs["timeout"] <= 30
+            self.pages.append((page, size))
+            if self.fault:
+                return self.fault(page, result)
+        return result
+
+
+def _read(rest):
+    with patch("subprocess.run", side_effect=rest):
+        live, error = derive._brief_live(REPO, [PR], "offline-gh")
+    assert error is None
+    row = live["prs"][0]
+    assert row["live_review"][0]["body"] == {"untrusted_text": "review"}
+    ci = row["live_ci"]
+    assert set(ci) == {"sha", "state", "contexts"}
+    assert set(ci["state"]) == {"untrusted_text"}
+    return plain(ci["state"]), row
+
+
+class LiveCheckControls(unittest.TestCase):
+    def test_pending_and_non_failing_outcomes(self):
+        success = check(1, "success")
+        active = dict(check(2, None), status="in_progress")
+        for runs, status, contexts, expected in [
+            ([success, active], "pending", [], "pending"),
+            ([success], "pending", [{"state": "pending", "context": "build"}], "pending"),
+            ([], "pending", [], "pending"),
+            ([check(1, "neutral"), check(2, "skipped")], "pending", [], "success"),
+            ([check(1, "timed_out")], "success", [], "failure"),
+            ([check(1, "cancelled")], "success", [], "failure"),
+            ([active, check(3, "failure")], "success", [], "failure"),
+        ]:
+            with self.subTest(runs=runs, status=status, contexts=contexts):
+                state, row = _read(Checks(runs, status=status, contexts=contexts))
+                self.assertEqual(state, expected)
+                self.assertNotIn("ci_incomplete", row)
+                self.assertNotIn("reviews_truncated", row)
+
+    def test_real_page_limit_and_failure_in_final_run(self):
+        rest = Checks([check(i, "success") for i in range(101)] + [check(101, "failure")])
+        state, row = _read(rest)
+        self.assertEqual(state, "failure")
+        self.assertGreaterEqual(len(rest.pages), 2)
+        self.assertNotIn("ci_incomplete", row)
+
+    def test_oversized_page_is_retried_without_losing_coverage(self):
+        runs = [dict(check(i, "success"), output={"text": "x" * 60000}) for i in range(6)]
+        runs[-1]["conclusion"] = "failure"
+        rest = Checks(runs)
+        state, row = _read(rest)
+        self.assertEqual(state, "failure")
+        self.assertGreater(len({size for _, size in rest.pages}), 1)
+        self.assertNotIn("ci_incomplete", row)
+
+    def test_single_oversized_or_unavailable_run_is_incomplete(self):
+        def unavailable(page, result):
+            raise subprocess.TimeoutExpired(result.args, 30)
+
+        for fault in (
+            unavailable,
+            lambda p, r: subprocess.CompletedProcess(r.args, 0, stdout=b"x" * 262145),
+            lambda p, r: subprocess.CompletedProcess(r.args, 0, stdout=b"{}"),
+            lambda p, r: subprocess.CompletedProcess(
+                r.args, 0, stdout=b'{"total_count": 1, "check_runs": []}'
+            ),
+        ):
+            with self.subTest(fault=fault):
+                rest = Checks([check(1, "success")], status="success", fault=fault)
+                state, row = _read(rest)
+                self.assertEqual(state, "pending")
+                self.assertIs(row.get("ci_incomplete"), True)
+                self.assertLessEqual(len(rest.pages), 4)
+                state, row = _read(Checks(status="failure", fault=fault))
+                self.assertEqual(state, "failure")
+                self.assertIs(row.get("ci_incomplete"), True)
+
+    def test_partial_page_preserves_observed_failure(self):
+        def fail_next(page, result):
+            if page > 1:
+                return subprocess.CompletedProcess(result.args, 1, stdout=b"")
+            return result
+
+        runs = [check(1, "failure")] + [check(i, "success") for i in range(2, 104)]
+        state, row = _read(Checks(runs, fault=fail_next))
+        self.assertEqual(state, "failure")
+        self.assertIs(row.get("ci_incomplete"), True)
+
+    def test_coverage_requires_stable_pages_and_an_unexpired_budget(self):
+        def changed_total(page, result):
+            if page > 1:
+                payload = json.loads(result.stdout)
+                payload["total_count"] += 1
+                result.stdout = json.dumps(payload).encode()
+            return result
+
+        runs = [check(i, "success") for i in range(105)]
+        for rest in (Checks(runs, fault=changed_total), Checks(runs + [runs[0]])):
+            state, row = _read(rest)
+            self.assertEqual(state, "pending")
+            self.assertIs(row.get("ci_incomplete"), True)
+
+        rest = Checks(runs)
+        with patch.object(derive, "_BRIEF_CHECK_MAX_PAGES", 1):
+            state, row = _read(rest)
+        self.assertEqual(len(rest.pages), 1)
+        self.assertEqual(state, "pending")
+        self.assertIs(row.get("ci_incomplete"), True)
+
+        rest = Checks(runs)
+        with patch.object(derive, "monotonic", side_effect=[0.0, 0.5, 30.0]):
+            state, row = _read(rest)
+        self.assertEqual(len(rest.pages), 1)
+        self.assertEqual(state, "pending")
+        self.assertIs(row.get("ci_incomplete"), True)
+
+    def test_oversized_second_page_resumes_at_the_prior_offset(self):
+        def oversized_once(page, result):
+            if len(rest.pages) == 2:
+                result.stdout = b"x" * 262145
+            return result
+
+        rest = Checks([check(i, "success") for i in range(105)], fault=oversized_once)
+        state, row = _read(rest)
+        self.assertEqual(state, "success")
+        self.assertNotIn("ci_incomplete", row)
+        before, after = rest.pages[1:3]
+        self.assertLess(after[1], before[1])
+        self.assertEqual((before[0] - 1) * before[1], (after[0] - 1) * after[1])
+
+    def test_budget_and_coverage_flags(self):
+        reviews = [{"state": "COMMENTED", "body": str(i)} for i in range(31)]
+        packet = live_packet(reviews=reviews)
+        entry = live_pr(packet)
+        self.assertIs(entry.get("reviews_truncated"), True)
+        self.assertEqual(len(entry["live_review"]), 30)
+        self.assertIs(packet["truncated"], True)
+        self.assertNotIn("reviews_truncated", live_pr(live_packet(reviews=[])))

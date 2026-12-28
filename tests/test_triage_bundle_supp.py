@@ -21,8 +21,8 @@ with the fix are reached via getattr inside test bodies or through the
 subprocess CLI); every check fails at the new-surface boundary at base and
 must pass after the fix.
 
-Hermetic: FakeGitHubSource-derived bulk source only; the one --live leg
-points gh_path at a local stub script (no network, no real gh). Stdlib only;
+Hermetic: FakeGitHubSource-derived bulk source only. The --live legs
+use a local Python gh fixture (no network, no real gh). Stdlib only,
 unittest (no pytest).
 """
 
@@ -33,7 +33,6 @@ import json
 import atexit
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -41,6 +40,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
+from brief_gh_stub import brief_gh
 from fixtures import (
     REPO,
     FakeGitHubSource,
@@ -481,12 +481,10 @@ class BriefLiveGhTests(_StoreTestCase):
     """Issue 961 with an open linked PR 962 (links open_prs), so brief's
     --live leg has a PR to ask gh about. The gh stub dispatches on its own
     argv and serves each endpoint canned JSON in the REAL GitHub shape
-    (the PR record, its head sha's combined status, the reviews)
-    carrying LIVEMARK strings; it also logs its argv. It is passed via the
-    spec's gh_path seam as an ABSOLUTE path — a bare "gh" name on PATH
-    cannot execute a script shim on Windows (CreateProcess appends .exe
-    only), so the check drives the same argv-list subprocess path the
-    CLI's --live flag uses, deterministically on every platform."""
+    (the PR record, combined status, check runs and reviews), including
+    LIVEMARK strings. The fixture checks the gh executable and argument list
+    and launches the same Python child on Windows and Linux. The child logs
+    the actual API requests before serving canned data."""
 
     @classmethod
     def _build(cls, conn) -> None:
@@ -562,59 +560,27 @@ class BriefLiveGhTests(_StoreTestCase):
             canned_reviews = (
                 '[{"state": "APPROVED", "body": "LIVEMARK-review attached note"}]'
             )
-            if os.name == "posix":
-                stub = shim / "gh"
-                stub.write_text(
-                    "#!/bin/sh\n"
-                    'printf \'"%s"\\n\' "$*" >> "$0.log"\n'
-                    'case "$*" in\n'
-                    f"  *pulls/962/reviews) printf '%s\\n' '{canned_reviews}' ;;\n"
-                    f"  *commits/deadbeef/status) printf '%s\\n' '{canned_status}' ;;\n"
-                    f"  *pulls/962) printf '%s\\n' '{canned_pr_record}' ;;\n"
-                    "  *) printf '{}\\n' ;;\n"
-                    "esac\n",
-                    encoding="utf-8", newline="\n",
-                )
-                stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-            else:
-                stub = shim / "gh.bat"
-                stub.write_text(
-                    "@echo off\r\n"
-                    'echo %*>>"%~dp0gh.bat.log"\r\n'
-                    'echo %*| findstr /C:"pulls/962/reviews" >nul\r\n'
-                    "if not errorlevel 1 (\r\n"
-                    f"echo {canned_reviews}\r\n"
-                    "exit /b 0\r\n"
-                    ")\r\n"
-                    'echo %*| findstr /C:"commits/deadbeef/status" >nul\r\n'
-                    "if not errorlevel 1 (\r\n"
-                    f"echo {canned_status}\r\n"
-                    "exit /b 0\r\n"
-                    ")\r\n"
-                    'echo %*| findstr /C:"pulls/962" >nul\r\n'
-                    "if not errorlevel 1 (\r\n"
-                    f"echo {canned_pr_record}\r\n"
-                    "exit /b 0\r\n"
-                    ")\r\n"
-                    "echo {}\r\n",
-                    encoding="ascii", newline="",
-                )
-            stub_path = stub
+            for suffix, payload in (
+                ("pr", canned_pr_record), ("status", canned_status),
+                ("reviews", canned_reviews),
+            ):
+                (shim / f"gh.{suffix}").write_text(payload, encoding="utf-8")
 
             import zaxbygraph.derive as derive_mod
 
             brief = getattr(derive_mod, "brief")
             conn = open_existing(self.db_path)
             try:
-                out = brief(
-                    conn, REPO, 961,
-                    budget_tokens=4000, live=True, gh_path=str(stub_path),
-                )
+                with brief_gh(shim, REPO, 962) as stub_path:
+                    out = brief(
+                        conn, REPO, 961,
+                        budget_tokens=4000, live=True, gh_path=stub_path,
+                    )
             finally:
                 conn.close()
 
             # capture the argv log BEFORE the temp dir goes away
-            log = stub_path.with_name(stub_path.name + ".log")
+            log = shim / "gh.log"
             log_text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
 
         self.assertEqual(out["content_trust"], "untrusted: GitHub user content")
@@ -677,8 +643,7 @@ class BriefLiveGhTests(_StoreTestCase):
         )
         # the CI leg's call sequence pins the head-sha source: the PR
         # record (repos/{repo}/pulls/{pr}, single response) supplies the
-        # head sha, ONLY the combined-status call consumes it, and the
-        # paginated commits LIST endpoint is never queried.
+        # head sha for CI, never the paginated commits LIST endpoint.
         self.assertIn(
             "pulls/962", log_text,
             "the CI leg must read the PR record endpoint for its head sha",
@@ -1352,54 +1317,17 @@ class BriefEchoAndLiveBudgetTests(_StoreTestCase):
                 json.dumps([{"state": "COMMENTED", "body": fat_body}]),
                 encoding="ascii", newline="\n",
             )
-            if os.name == "posix":
-                stub = shim / "gh"
-                stub.write_text(
-                    "#!/bin/sh\n"
-                    'case "$*" in\n'
-                    '  *pulls/732) cat "$0.pr" ;;\n'
-                    '  *commits/deadbeef/status) cat "$0.status" ;;\n'
-                    '  *pulls/732/reviews) cat "$0.reviews" ;;\n'
-                    "  *) printf '{}\\n' ;;\n"
-                    "esac\n",
-                    encoding="utf-8", newline="\n",
-                )
-                stub.chmod(
-                    stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
-                )
-            else:
-                stub = shim / "gh.bat"
-                stub.write_text(
-                    "@echo off\r\n"
-                    'echo %*| findstr /C:"commits/deadbeef/status" >nul\r\n'
-                    "if not errorlevel 1 (\r\n"
-                    'type "%~dp0%~n0.status"\r\n'
-                    "exit /b 0\r\n"
-                    ")\r\n"
-                    'echo %*| findstr /C:"pulls/732/reviews" >nul\r\n'
-                    "if not errorlevel 1 (\r\n"
-                    'type "%~dp0%~n0.reviews"\r\n'
-                    "exit /b 0\r\n"
-                    ")\r\n"
-                    'echo %*| findstr /C:"pulls/732" >nul\r\n'
-                    "if not errorlevel 1 (\r\n"
-                    'type "%~dp0%~n0.pr"\r\n'
-                    "exit /b 0\r\n"
-                    ")\r\n"
-                    "echo {}\r\n",
-                    encoding="ascii", newline="",
-                )
-            stub_path = stub
 
             import zaxbygraph.derive as derive_mod
 
             brief = getattr(derive_mod, "brief")
             conn = open_existing(self.db_path)
             try:
-                live_out = brief(
-                    conn, REPO, 731,
-                    budget_tokens=4000, live=True, gh_path=str(stub_path),
-                )
+                with brief_gh(shim, REPO, 732) as stub_path:
+                    live_out = brief(
+                        conn, REPO, 731,
+                        budget_tokens=4000, live=True, gh_path=stub_path,
+                    )
             finally:
                 conn.close()
 

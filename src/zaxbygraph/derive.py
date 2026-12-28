@@ -36,6 +36,7 @@ import json
 import math
 import re
 import sqlite3
+import subprocess
 import threading
 import tomllib
 from collections import Counter
@@ -46,6 +47,7 @@ from functools import wraps
 from itertools import groupby
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
+from time import monotonic
 
 from zaxbygraph import claims as _claims
 from zaxbygraph.extract import _MAX_REF_DIGITS
@@ -4788,18 +4790,102 @@ def _wrap_live_entry(entry: dict, keep: tuple[str, ...]) -> dict:
     return out
 
 
-#: Captured gh stdout is capped at this many bytes BEFORE parsing: time is
-#: already bounded (timeout=30) and this bounds the bytes — a runaway gh
-#: response must not flow into an unbounded packet. A response past the
-#: cap no longer parses and degrades the live block like any gh failure.
+#: Reject an oversized live response before JSON decoding.
 _GH_STDOUT_BYTE_CAP = 262144
 
 
-#: Aggregate bound on the inline gh fan (pr49 review PRR-010): every call
-#: is individually time- and byte-bounded, but 1+3N calls run in the
-#: caller's loop, so the PR list is capped to its last members and the
-#: live block discloses the trim instead of silently dropping PRs.
+#: At most N linked PRs and L check requests per PR, including retries.
+#: Check requests for one head share a single 30-second timeout budget.
 _BRIEF_LIVE_MAX_PRS = 10
+_BRIEF_CHECK_MAX_PAGES = 100
+
+
+class _LivePageTooLarge(ValueError):
+    """An individual REST response exceeded the live packet input limit."""
+
+
+def _live_check_state(gh, path: str, combined: dict) -> tuple[str | None, bool]:
+    """Fold check runs into the head's legacy status, tracking partial reads."""
+    legacy = combined.get("state")
+    failed = legacy in ("failure", "error")
+    # With no status contexts, GitHub reports pending even when Actions
+    # has finished. A real pending context must still block success.
+    empty = combined.get("statuses") == [] and combined.get("total_count", 0) == 0
+    pending = legacy != "success" and not (legacy == "pending" and empty)
+    deadline = monotonic() + 30
+    page, size = 1, 20
+    expected = None
+    seen = 0
+    ids: set[int] = set()
+    complete = False
+    for _ in range(_BRIEF_CHECK_MAX_PAGES):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        try:
+            result = gh(f"{path}?per_page={size}&page={page}", timeout=remaining)
+        except _LivePageTooLarge:
+            # Output fields can be large. Resume at the same offset with
+            # a smaller divisor to avoid skipping or double-counting runs.
+            if size == 1:
+                break
+            offset = (page - 1) * size
+            size = 5 if size == 20 else 1
+            page = offset // size + 1
+            continue
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+            break
+        if not isinstance(result, dict):
+            break
+        runs, total = result.get("check_runs"), result.get("total_count")
+        if not isinstance(runs, list) or type(total) is not int or total < 0:
+            break
+        if expected is None:
+            expected = total
+        inconsistent = expected != total or len(runs) > size
+        for run in runs:
+            if not isinstance(run, dict):
+                inconsistent = True
+                continue
+            run_id = run.get("id")
+            if type(run_id) is int:
+                if run_id in ids:
+                    inconsistent = True
+                ids.add(run_id)
+            conclusion = run.get("conclusion")
+            if conclusion in (
+                "failure", "cancelled", "timed_out", "action_required",
+                "startup_failure", "stale",
+            ):
+                failed = True
+            elif run.get("status") != "completed" or conclusion not in (
+                "success", "neutral", "skipped",
+            ):
+                pending = True
+        seen += len(runs)
+        if inconsistent or seen > total:
+            break
+        if seen == total:
+            complete = True
+            break
+        if not runs:
+            break
+        page += 1
+
+    if failed:
+        return "failure", not complete
+    if not complete:
+        return "pending", True
+    if not seen:
+        return legacy, False
+    return ("pending" if pending else "success"), False
+
+
+def _live_truncated(block: dict | None) -> bool:
+    return bool(block and (block.get("omitted_prs") or any(
+        pr.get("reviews_truncated") or pr.get("ci_incomplete")
+        for pr in block.get("prs", [])
+    )))
 
 
 def _brief_live(
@@ -4808,45 +4894,36 @@ def _brief_live(
     """gh-backed live CI/review reads for the linked PRs (argv list, no
     shell, results never stored). One cheap reachability probe runs first,
     so a broken gh degrades the block even when there are no linked PRs to
-    read. Any failure degrades the whole live block to ``(None, error
-    note)`` — the packet still returns. Each call is bounded in time
-    (timeout=30) and in bytes: stdout is truncated to
-    ``_GH_STDOUT_BYTE_CAP`` (256 KiB) before parsing, so an oversized
-    response degrades rather than bloats the packet.
+    read. An error fetching the PR, status or reviews degrades the live
+    block to (None, error note). A partial check-run read is marked on
+    that PR so a known failure and the reviews remain visible.
 
-    The CI leg costs TWO gh calls per PR (accepted cost, documented
-    here), both single-response surfaces: the PR record itself — whose
-    ``head.sha`` names the head commit CI ran against, read from one
-    un-paginated response — and that sha's combined status, the real CI
-    state surface. The head sha therefore always comes from the PR
-    record, so ``live_ci`` is always the HEAD's CI state, never a
-    mid-PR commit's. It reports real fields only: ``{"sha", "state",
-    "contexts"}``, where contexts are the combined status's per-check
-    entries reduced to ``{"state", "context"}`` and capped at the first
-    10. The reviews leg is one more call per PR (real review objects
-    carry ``state``/``body``)."""
-    import subprocess
+    One probe plus at most N * (3 + L) calls for N <= 10 linked PRs:
+    the PR record supplies head.sha, then its combined status, at most
+    L = 100 check pages including size retries, and one review page.
+    Each call has a 30s timeout. All check requests for one PR share
+    30s, so the total timeout budget is 30 * (1 + 4N) seconds. The
+    256 KiB response limit applies before parsing. Only the first ten
+    legacy contexts and the first 30 reviews are displayed."""
 
-    def _gh(api_path: str):
+    def _gh(api_path: str, timeout: float = 30):
         proc = subprocess.run(
             [gh_path, "api", api_path],
             capture_output=True,
-            timeout=30,
+            timeout=timeout,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"gh api {api_path} exited {proc.returncode}")
-        capped = proc.stdout[:_GH_STDOUT_BYTE_CAP]
-        return json.loads(capped.decode("utf-8", "replace"))
+        if len(proc.stdout) > _GH_STDOUT_BYTE_CAP:
+            raise _LivePageTooLarge(f"gh api {api_path}: response too large")
+        return json.loads(proc.stdout.decode("utf-8", "replace"))
 
     try:
         _gh(f"repos/{repo}")
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
         return None, f"gh probe failed: {exc}"
 
-    # Aggregate bound on the inline gh fan (pr49 review PRR-010): each call
-    # is individually time- and byte-bounded, but 1+3N calls run in the
-    # caller's loop, so the PR list is capped to its last members and the
-    # live block discloses the trim instead of silently dropping PRs.
+    # Keep the latest linked PRs and disclose how many were omitted.
     omitted_prs = 0
     if len(pr_numbers) > _BRIEF_LIVE_MAX_PRS:
         omitted_prs = len(pr_numbers) - _BRIEF_LIVE_MAX_PRS
@@ -4886,9 +4963,14 @@ def _brief_live(
             if not isinstance(combined, dict):
                 return None, f"gh api {status_path}: unexpected payload shape"
             raw_statuses = combined.get("statuses")
+            state, incomplete = _live_check_state(
+                _gh, f"repos/{repo}/commits/{head}/check-runs", combined
+            )
+            if incomplete:
+                entry["ci_incomplete"] = True
             entry["live_ci"] = {
                 "sha": _untrusted(head),
-                "state": _wrap_live_entry(combined, ("state",)).get("state"),
+                "state": _untrusted(state) if isinstance(state, str) else None,
                 "contexts": [
                     _wrap_live_entry(s, ("state", "context"))
                     for s in (
@@ -4897,16 +4979,20 @@ def _brief_live(
                     if isinstance(s, dict)
                 ],
             }
-        reviews_path = f"repos/{repo}/pulls/{pr}/reviews"
+        # Reviews are oldest first. The extra row proves truncation
+        # without marking a full but complete page of 30.
+        reviews_path = f"repos/{repo}/pulls/{pr}/reviews?per_page=31"
         try:
             reviews = _gh(reviews_path)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
             return None, f"gh api {reviews_path} failed: {exc}"
         if not isinstance(reviews, list):
             return None, f"gh api {reviews_path}: unexpected payload shape"
+        if len(reviews) > 30:
+            entry["reviews_truncated"] = True
         entry["live_review"] = [
             _wrap_live_entry(e, ("state", "body"))
-            for e in reviews
+            for e in reviews[:30]
             if isinstance(e, dict)
         ]
         prs.append(entry)
@@ -5377,10 +5463,7 @@ def _brief(
         else:
             live_block, live_error = _brief_live(repo, sorted(live_prs), gh_path)
             packet["live"] = live_block
-            if live_block is not None and live_block.get("omitted_prs"):
-                # The live fan is aggregate-capped (pr49 review PRR-010); the
-                # packet must not look complete when linked PRs were trimmed
-                # (cubic r2, comment 4434043108).
+            if _live_truncated(live_block):
                 packet["truncated"] = True
             if live_error is not None:
                 packet["live_error"] = live_error
@@ -5507,7 +5590,7 @@ def brief(
 
     live_block, live_error = _brief_live(repo, live_prs, gh_path)
     packet["live"] = live_block
-    if live_block is not None and live_block.get("omitted_prs"):
+    if _live_truncated(live_block):
         packet["truncated"] = True
     if live_error is not None:
         packet["live_error"] = live_error
