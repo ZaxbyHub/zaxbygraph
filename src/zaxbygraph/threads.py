@@ -269,6 +269,10 @@ def read_threads(repo: str, number: int, host: str) -> dict:
 
     if head is None:
         raise ThreadReadError()
+    # A thread may appear in both forms, so a mixed read cannot establish
+    # unique coverage even when the observed count matches the reported total.
+    if ids and anonymous_threads:
+        incomplete = True
     if not finished or not totals_valid or declared is None or declared != observed:
         incomplete = True
     if not totals_valid or declared is None or declared < observed:

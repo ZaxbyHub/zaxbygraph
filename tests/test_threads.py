@@ -302,6 +302,51 @@ def test_unresolved_only() -> None:
     assert "cursor-page-1" in json.dumps(page_requests[1][1])
 
 
+def test_mixed_thread_id_presence_marks_snapshot_incomplete() -> None:
+    """A repeated anonymous row must not balance an omitted page row."""
+    identified = _thread(
+        "src/overlap.py",
+        23,
+        "alice",
+        "The same thread appears on both pages.",
+    )
+    identified["id"] = "PRRT_known-thread"
+    anonymous = _thread(
+        "src/overlap.py",
+        23,
+        "alice",
+        "The same thread appears on both pages.",
+    )
+    first = _page(
+        [identified],
+        total=2,
+        has_next=True,
+        end_cursor="cursor-page-1",
+    )
+    second = _page(
+        [anonymous],
+        total=2,
+        has_next=False,
+        end_cursor=None,
+    )
+
+    exit_code, stdout, stderr, _ = _invoke_threads(
+        [(first, 0, ""), (second, 0, "")]
+    )
+    _raise_for_published_base_usage_failure(exit_code, stdout)
+    context = _run_failure_context(stdout, stderr)
+    assert exit_code == 0, f"mixed-ID partial result should be reportable: {context}"
+
+    result = _data(_payload(stdout, stderr))
+    assert result["total"] == 2
+    assert result["incomplete"] is True
+    assert len(result["threads"]) == 2
+    assert [thread["path"] for thread in result["threads"]] == [
+        "src/overlap.py",
+        "src/overlap.py",
+    ]
+
+
 def test_incomplete() -> None:
     """RED at base, GREEN after the fix: a missing continuation cursor is explicit."""
     partial = _page(
