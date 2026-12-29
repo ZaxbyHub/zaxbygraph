@@ -4811,7 +4811,8 @@ def _live_check_state(gh, path: str, combined: dict) -> tuple[str | None, bool]:
     failed = legacy in ("failure", "error")
     # With no status contexts, GitHub reports pending even when Actions
     # has finished. A real pending context must still block success.
-    empty = combined.get("statuses") == [] and combined.get("total_count", 0) == 0
+    legacy_count = combined.get("total_count")
+    empty = combined.get("statuses") == [] and type(legacy_count) is int and legacy_count == 0
     pending = legacy != "success" and not (legacy == "pending" and empty)
     # Compute elapsed time first. On a coarse clock, adding a deadline and
     # subtracting the same tick can round the first timeout above 30 seconds.
