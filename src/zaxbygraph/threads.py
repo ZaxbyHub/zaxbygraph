@@ -173,7 +173,7 @@ def read_threads(repo: str, number: int, host: str) -> dict:
     cursor = None
     cursors: set[str] = set()
     ids: set[str] = set()
-    anonymous_pages: set[str] = set()
+    anonymous_threads: set[str] = set()
     rows: list[dict] = []
     head = None
     declared: int | None = None
@@ -223,14 +223,6 @@ def read_threads(repo: str, number: int, host: str) -> dict:
         if not isinstance(nodes, list):
             incomplete = True
             nodes = []
-        anonymous = [node for node in nodes if isinstance(node, dict) and "id" not in node]
-        if anonymous:
-            fingerprint = json.dumps(nodes, sort_keys=True, ensure_ascii=True)
-            if fingerprint in anonymous_pages:
-                incomplete = True
-                nodes = []
-            else:
-                anonymous_pages.add(fingerprint)
         for node in nodes:
             key = node.get("id") if isinstance(node, dict) else None
             if isinstance(key, str) and key:
@@ -238,12 +230,21 @@ def read_threads(repo: str, number: int, host: str) -> dict:
                     incomplete = True
                     continue
                 ids.add(key)
-            observed += 1
             item = _item(node)
             if item is None:
+                observed += 1
                 incomplete = True
                 continue
             row, resolved, _ = item
+            if key is None:
+                # Older payloads can omit IDs. A repeated anonymous row
+                # cannot establish coverage even if the rest of the page differs.
+                fingerprint = json.dumps((row, resolved), sort_keys=True, ensure_ascii=True)
+                if fingerprint in anonymous_threads:
+                    incomplete = True
+                    continue
+                anonymous_threads.add(fingerprint)
+            observed += 1
             if not resolved:
                 rows.append(row)
 

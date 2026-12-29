@@ -108,6 +108,20 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(len(data["threads"]), 1)
                 self.assertEqual(calls.call_count, 2)
 
+    def test_partial_anonymous_page_repeat_cannot_claim_complete_coverage(self):
+        repeated = _row(None, path="src/repeated.py")
+        data, calls = self.read(
+            _page(repeated, _row("B", path="src/other.py"), total=4, cursor="c"),
+            _page(repeated, _row("C", path="src/new.py"), total=4),
+        )
+        self.assertTrue(data["incomplete"])
+        self.assertEqual(
+            {row["path"] for row in data["threads"]},
+            {"src/repeated.py", "src/other.py", "src/new.py"},
+        )
+        self.assertEqual(len(data["threads"]), 3)
+        self.assertEqual(calls.call_count, 2)
+
     def test_cursor_cycle(self):
         data, calls = self.read(
             _page(_row(), total=4, cursor="c"),
