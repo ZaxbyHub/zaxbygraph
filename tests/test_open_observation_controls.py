@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from fixtures import REPO, FakeGitHubSource, issue, sync_repo
+from fixtures import REPO, FakeGitHubSource, issue, pull, sync_repo
 from test_issue_status_as_of import (
     _AS_OF,
     _OLDER_STATUS_CATEGORY,
@@ -24,6 +25,7 @@ from test_open_pr_rows import _build_open_pr_store
 from zaxbygraph.cli import main
 from zaxbygraph.db import connect
 from zaxbygraph.mcp_server import serve
+from zaxbygraph.query import open_items
 
 
 _OTHER_REPO = "acme/forgegate-other"
@@ -500,6 +502,52 @@ class OpenObservationControls(unittest.TestCase):
             current_row = _row_for_number(current, 401, "current item after historical reads")
             self.assertEqual(current_row["issue_status"]["name"], _OLDER_STATUS_NAME)
             self.assertEqual(current_row["issue_status"]["category"], _OLDER_STATUS_CATEGORY)
+
+    def test_open_pr_enrichment_reads_only_each_returned_page_in_batches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "history.db"
+            _build_open_pr_store(db_path)
+            conn = connect(db_path)
+            try:
+                extra = FakeGitHubSource()
+                for number in (904, 905, 906, 907):
+                    extra.add_pr(issue(number, kind="pr"), pull(number))
+                sync_repo(conn, extra, REPO)
+                # All timestamps tie, so the item-number tiebreaker fixes page boundaries.
+                conn.execute(
+                    "UPDATE items SET updated_at = ? WHERE repo = ? AND kind = 'pr'",
+                    ("2026-08-01T00:00:00Z", REPO),
+                )
+                conn.commit()
+
+                for offset, expected in ((0, [907, 906]), (2, [905, 904]), (4, [901])):
+                    with self.subTest(offset=offset):
+                        statements = []
+                        conn.set_trace_callback(statements.append)
+                        try:
+                            rows = open_items(conn, limit=2, offset=offset, kind="pr", repo=REPO)
+                        finally:
+                            conn.set_trace_callback(None)
+                        self.assertEqual([row["number"] for row in rows], expected)
+                        for table, column in (("reviews", "number"), ("edges", "src_id")):
+                            reads = [
+                                sql.casefold() for sql in statements
+                                if f"from {table} " in sql.casefold()
+                            ]
+                            # The existing linked-PR pass also reads edges. It does
+                            # not select both closure relations into PR row fields.
+                            if table == "edges":
+                                reads = [sql for sql in reads if "src_id, rel, dst_id, source" in sql]
+                            self.assertEqual(len(reads), 1, f"{table} must read one batch per page")
+                            match = re.search(rf"\b{column}\s+in\s*\(([^)]*)\)", reads[0])
+                            if match is None:
+                                self.fail(f"{table} enrichment must bind page IDs: {reads[0]}")
+                            requested = {
+                                int(part.strip().strip("'")) for part in match.group(1).split(",")
+                            }
+                            self.assertEqual(requested, set(expected), f"{table} read outside the page")
+            finally:
+                conn.close()
 
     def test_mixed_open_page_uses_exact_relation_ids_and_latest_review_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
