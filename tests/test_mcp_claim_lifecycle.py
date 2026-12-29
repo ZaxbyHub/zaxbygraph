@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from test_claim_cmd import REPO
+from test_claim_cmd import REPO, claim_body
 from test_mcp import McpSession, tool_envelope
 from test_mcp_claim_cancel import _ObservedGh, _matching_releases, _posted
 from zaxbygraph import claims, mcp_server as server
@@ -39,6 +39,61 @@ def _cancel(session, req_id):
 def _released(posts):
     posted, releases = _matching_releases(posts)
     return bool(posted) and set(posted) == releases
+
+
+_FOREIGN_TOKEN = "FOREIGN-TOKEN-1234567890"
+
+
+class _UnknownPostFailReleaseGh(_ObservedGh):
+    """Land one claim, time out its post, then fail its first recovery release."""
+
+    def __init__(self):
+        super().__init__()
+        self.claim_timed_out = False
+        self.release_attempts = []
+        self.first_release_started = threading.Event()
+        self.resume_first_release = threading.Event()
+        self.retry_release_done = threading.Event()
+
+    def __call__(self, command):
+        cmd = [str(arg) for arg in command]
+        body = self._post_body(cmd)
+        joined = " ".join(cmd)
+
+        claim = claims.parse_claim(body, claims.CLAIMS_DEFAULTS) if body is not None else None
+        if claim is not None and not self.claim_timed_out:
+            super().__call__(cmd)  # the comment lands although gh reports a timeout
+            self.claim_timed_out = True
+            return (124, "", "gh timed out after 30s: claim comment post")
+
+        release = claims.parse_release(body, claims.CLAIMS_DEFAULTS) if body is not None else None
+        if release is not None:
+            with self.changed:
+                self.release_attempts.append(release["token"])
+                attempt = len(self.release_attempts)
+                self.changed.notify_all()
+            if attempt == 1:
+                self.first_release_started.set()
+                if not self.resume_first_release.wait(5):
+                    return (124, "", "gh timed out after 5s: blocked release fake")
+                return (1, "", "gh: release post failed HTTP 502")
+            result = super().__call__(cmd)
+            self.retry_release_done.set()
+            return result
+
+        if body is None and "issues/101/comments" in joined and self.claim_timed_out:
+            visible = self._visible(101)
+            foreign = {
+                "id": 882_001,
+                "body": claim_body(_FOREIGN_TOKEN),
+                "user": {"login": "alice"},
+                "author_association": "MEMBER",
+                "created_at": visible[0]["created_at"] if visible else "2026-12-27T00:00:00Z",
+                "html_url": f"https://github.com/{self.repo}/issues/101#issuecomment-882001",
+            }
+            return (0, json.dumps([*visible, foreign]), "")
+
+        return super().__call__(cmd)
 
 
 @contextmanager
@@ -162,6 +217,56 @@ class ClaimLifecycleTests(unittest.TestCase):
         self.ping(original)
         self.assertFalse(original.unexpected)
         self.assertFalse(other.unexpected)
+
+    def test_cancel_retries_exact_token_after_unknown_post_release_failure(self):
+        fake = _UnknownPostFailReleaseGh()
+        started = []
+        started_lock = threading.Lock()
+        original_start = threading.Thread.start
+
+        def track_start(thread):
+            original_start(thread)
+            with started_lock:
+                started.append(thread)
+
+        with patch.object(threading.Thread, "start", track_start), \
+             patch.object(claims, "run_gh", fake):
+            session = self.open()
+            try:
+                _begin(session, "unknown-release", settle=12)
+                self.assertTrue(fake.first_release_started.wait(5))
+                _cancel(session, "unknown-release")
+                self.ping(session)  # the reader accepted cancellation before release fails
+
+                fake.resume_first_release.set()
+                self.assertTrue(fake.retry_release_done.wait(5))
+                with started_lock:
+                    workers = [thread for thread in started if thread is not session._thread]
+                for thread in workers:
+                    thread.join(5)
+                self.assertFalse([thread.name for thread in workers if thread.is_alive()])
+
+                with self.assertRaises(AssertionError):
+                    session.wait_response("unknown-release", timeout=0.05)
+
+                claimed, released = _matching_releases(fake.posts)
+                self.assertEqual(len(claimed), 1, claimed)
+                number, token = claimed[0]
+                self.assertEqual(number, 101)
+                self.assertEqual(fake.release_attempts, [token, token])
+                self.assertEqual(released, {(number, token)})
+                self.assertNotIn(_FOREIGN_TOKEN, fake.release_attempts)
+            finally:
+                fake.resume_first_release.set()
+                _cancel(session, "unknown-release")
+                session.stop()
+                with started_lock:
+                    threads = list(started)
+                for thread in threads:
+                    thread.join(5)
+                alive = [thread.name for thread in threads if thread.is_alive()]
+                self.assertFalse(alive, f"server threads did not stop: {alive}")
+                self.assertIsNone(session.error, session.error)
 
     def test_era_is_frozen_and_late_cancel_cannot_release_delivered_claim(self):
         session = self.open()

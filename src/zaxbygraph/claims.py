@@ -1751,7 +1751,7 @@ def take_claims(
     def _outcome_taken(details: dict, message: str) -> tuple[str, dict, str]:
         return "taken", {**base_data, "outcome": "taken", "details": details}, message
 
-    def _recover_unknown_post(number: int, own_token: str) -> str | None:
+    def _recover_unknown_post(number: int, own_token: str, *, recorded: bool) -> str | None:
         """Release a timed-out post only after proving its own claim landed."""
         comments = _issue_comments(raw_runner, repo, number)
         own_claims: list[tuple[tuple[str, int], dict]] = []
@@ -1782,7 +1782,13 @@ def take_claims(
             # masking it as released.
             return None
         url = claim.get("html_url") or f"https://github.com/{repo}/issues/{number}"
+        # Recovery proved this token landed. Keep it available to the
+        # cancellation cleanup until the compensating release succeeds.
+        if cancellation is not None and not recorded:
+            cancellation._record(raw_runner, repo, number, own_token, cfg)
         _post_comment(raw_runner, repo, number, _release_body(own_token, cfg))
+        if cancellation is not None:
+            cancellation._released(repo, number, own_token)
         return url
 
     try:
@@ -1868,7 +1874,7 @@ def take_claims(
                     }
                     if exc.kind == "timeout":
                         try:
-                            recovered_url = _recover_unknown_post(number, token)
+                            recovered_url = _recover_unknown_post(number, token, recorded=recorded)
                             if recovered_url is None:
                                 details["unknown_result_issues"] = [number]
                             else:
