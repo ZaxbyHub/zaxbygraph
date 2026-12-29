@@ -468,6 +468,13 @@ command's `claims`/`stale_claims` listings — a live read that fails keeps its 
 payload and never fabricates an empty listing) are not listed; only
 always-present keys are.
 
+On an `open` PR row, use `draft`, `created_at` and `latest_reviews` for
+review context. `closes` lists GitHub-reported references and
+`closes_keyword` lists keyword matches. Current issue rows may include
+`issue_status`. Its `observed_at` dates the fetch, when known. An explicit
+null means “no status”. An absent or malformed value means “not observed”.
+Historical reads omit this field.
+
 | command | data keys |
 | --- | --- |
 | brief | analog, author, body, comments, config_source, content_trust, created_at, derived, features, files, formula_version, html_url, labels, linked_prs, number, repo, updated_at, weights |

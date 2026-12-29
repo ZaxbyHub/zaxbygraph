@@ -49,6 +49,7 @@ from zaxbygraph.query import (
     item,
     item_as_of,
     item_history,
+    issue_statuses,
     open_items,
     path_between,
     pr_overlap,
@@ -1736,12 +1737,12 @@ def cmd_item(args: argparse.Namespace) -> int:
             # Single number: the historical object payload, byte-identical to
             # the pre-v8 shape when neither evidence-history flag is passed.
             number = numbers[0] if numbers else None
-            data = item(conn, number, repo=repo, exclude_bots=exclude_bots)
-            if data is not None:
-                if at is not None:
-                    data = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
-                elif getattr(args, "history", False):
-                    data = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
+            if at is not None:
+                data = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
+            elif getattr(args, "history", False):
+                data = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
+            else:
+                data = item(conn, number, repo=repo, exclude_bots=exclude_bots)
             if data is not None:
                 # --max-body-chars keeps its explicit semantics (issue #25
                 # AC6; 0 = the explicit uncapped override, 08b review Q2);
@@ -1765,11 +1766,12 @@ def cmd_item(args: argparse.Namespace) -> int:
             rows: list[dict] = []
             truncated = False
             for number in numbers:
-                row = item(conn, number, repo=repo, exclude_bots=exclude_bots)
-                if row is not None and at is not None:
+                if at is not None:
                     row = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
-                elif row is not None and getattr(args, "history", False):
+                elif getattr(args, "history", False):
                     row = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
+                else:
+                    row = item(conn, number, repo=repo, exclude_bots=exclude_bots, _include_status=False)
                 if row is None:
                     rows.append(_item_not_found_row(number))
                     continue
@@ -1782,6 +1784,16 @@ def cmd_item(args: argparse.Namespace) -> int:
                 ) or row_cut
                 truncated = truncated or row_cut
                 rows.append(row)
+            if at is None and not getattr(args, "history", False):
+                by_repo: dict[str, list[dict]] = {}
+                for row in rows:
+                    if row.get("kind") == "issue":
+                        by_repo.setdefault(row["repo"], []).append(row)
+                for row_repo, issues in by_repo.items():
+                    statuses = issue_statuses(conn, row_repo, (r["number"] for r in issues))
+                    for row in issues:
+                        if row["number"] in statuses:
+                            row["issue_status"] = statuses[row["number"]]
             data = rows
             fresh = _freshness(conn, repo)
             line = _identity_line(conn, repo, db_path)
@@ -4247,14 +4259,31 @@ def _full_envelope_schema(command: str) -> dict:
         # data.items (typed rows: labels/assignees arrays of string,
         # linked_open_prs array of integer).
         row_props: dict = {}
-        for field in _TOOL_SHAPES["open_items"]["row_fields"]["items"]:
+        open_shape = _TOOL_SHAPES["open_items"]
+        for field in (
+            open_shape["row_fields"]["items"]
+            + open_shape["conditional_row_fields"]["items"]
+        ):
             if field == "number":
                 row_props[field] = {"type": "integer"}
             elif field in ("labels", "assignees"):
                 row_props[field] = {"type": "array", "items": {"type": "string"}}
-            elif field == "linked_open_prs":
+            elif field in ("linked_open_prs", "closes", "closes_keyword"):
                 row_props[field] = {"type": "array", "items": {"type": "integer"}}
-            elif field in ("author", "html_url", "updated_at"):
+            elif field == "draft":
+                row_props[field] = {"type": ["boolean", "null"]}
+            elif field == "latest_reviews":
+                row_props[field] = {"type": "array", "items": {
+                    "type": "object", "properties": {
+                        key: {"type": ["string", "null"]}
+                        for key in ("author", "state", "submitted_at")
+                    },
+                }}
+            elif field == "issue_status":
+                row_props[field] = copy.deepcopy(
+                    _TOOL_SHAPES["get_item"]["data"]["properties"]["issue_status"]
+                )
+            elif field in ("author", "html_url", "updated_at", "created_at"):
                 # PR #98 review P7: genuinely nullable columns (schema.sql
                 # leaves them without NOT NULL) — a ghost/legacy row with
                 # NULL identity fields must still validate.

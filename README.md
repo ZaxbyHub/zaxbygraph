@@ -1058,6 +1058,24 @@ enriched with `labels` (ordered by name), `assignees` (logins) and
 `linked_open_prs` (open PRs linked via `linked_pr` edges or open-PR
 `closes`/`closes_keyword` references; numbers only).
 
+PR rows also include `draft`, `created_at`, `latest_reviews` and two lists
+of issue numbers. `closes` records links reported by GitHub’s timeline and
+closing references. `closes_keyword` records keyword matches from the
+PR description or retained commit messages. A keyword match alone does
+not establish that an issue closed. Reviews show the latest stored
+submission for each login, ignoring case. Reviews without a login stay
+separate.
+
+For current issues, `item`, `open`, `triage` and `brief` expose
+`issue_status`. A reported status includes its name and category. An
+explicit null gets the label `no status`. Missing or malformed evidence
+gets `not observed`. The newest successful item fetch in ingestion order
+supplies `observed_at` for a reported value or explicit null. Without a
+usable observation time the field says `unknown`. This timestamp dates
+the fetch. GitHub’s issue update time cannot tell us when a status
+changed. Status has no effect on ranking or gates, and historical reads
+omit it.
+
 ### `path` — how two things connect
 
 ```bash
