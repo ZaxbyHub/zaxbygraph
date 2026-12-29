@@ -44,6 +44,24 @@ zaxbygraph() {
     ]
 
 
+def test_loss_count_distinguishes_null_revision_content(tmp_path):
+    local = _store(tmp_path, "local", "placeholder")
+    with closing(sqlite3.connect(local)) as conn, conn:
+        conn.execute("UPDATE revisions SET content = NULL")
+
+    incoming_text_none = _store(tmp_path, "text-none", "None")
+    incoming_empty = _store(tmp_path, "empty-content", "")
+    incoming_zero = _store(tmp_path, "zero-revisions")
+    incoming_null = _store(tmp_path, "null-content", "placeholder")
+    with closing(sqlite3.connect(incoming_null)) as conn, conn:
+        conn.execute("UPDATE revisions SET content = NULL")
+
+    assert snap._revisions_dropped(local, incoming_text_none) == 1
+    assert snap._revisions_dropped(local, incoming_empty) == 1
+    assert snap._revisions_dropped(local, incoming_zero) == 1
+    assert snap._revisions_dropped(local, incoming_null) == 0
+
+
 def test_loss_count_does_not_retain_distinct_revision_keys(tmp_path):
     """Measure just the comparison, apart from fixture creation and pytest."""
     local = _store(tmp_path, "reader", "shared", "shared")
