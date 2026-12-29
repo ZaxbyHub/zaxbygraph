@@ -561,6 +561,9 @@ completed checks. The first ten legacy contexts appear in `live_ci`.
 The first 30 reviews appear in `live_review`. An additional review sets
 `reviews_truncated: true` on that PR. An incomplete check read sets
 `ci_incomplete: true` there and cannot produce a successful state.
+The reader checks observed counts and run IDs across pages.
+The check pages form a live view.
+Changes to the check set during pagination can go undetected.
 Either flag also marks the packet truncated. A failed PR, status or
 review request, or a live block that exceeds the packet budget, yields
 `live: null` and `live_error`.
