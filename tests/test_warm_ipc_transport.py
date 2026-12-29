@@ -160,10 +160,19 @@ class TransportTests(unittest.TestCase):
     def test_full_write_with_small_buffers(self):
         payload = bytes(range(256)) * 1024
         errors = []
+        written = 0
         with ipc.listener() as endpoint:
             def server():
+                nonlocal written
                 try:
                     with endpoint.accept(time.monotonic() + 5) as conn:
+                        write = conn.stream.write
+                        def tracked_write(data, deadline):
+                            nonlocal written
+                            count = write(data, deadline)
+                            written += count
+                            return count
+                        conn.stream.write = tracked_write
                         ipc.write_all(conn.stream, payload, time.monotonic() + 4)
                         ipc.read_exact(conn.stream, 1, time.monotonic() + 4)
                 except Exception as exc:
@@ -179,13 +188,19 @@ class TransportTests(unittest.TestCase):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
                 sock.connect(ipc.check_socket(endpoint.session))
                 stream, cleanup = ipc.SocketStream(sock), sock.close
+            failure = None
             try:
                 data = ipc.read_exact(stream, len(payload), time.monotonic() + 4)
                 self.assertEqual(data, payload)
                 ipc.write_all(stream, b"x", time.monotonic() + 2)
+            except (OSError, EOFError) as exc:
+                failure = exc
             finally:
                 cleanup()
                 thread.join(5)
+            if failure is not None:
+                failure.add_note(f"{written} bytes written, server errors: {errors!r}")
+                raise failure
             self.assertFalse(thread.is_alive())
             self.assertEqual(errors, [])
 

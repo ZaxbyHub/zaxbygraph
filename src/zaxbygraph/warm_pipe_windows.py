@@ -12,6 +12,7 @@ H = w.HANDLE
 D = w.DWORD
 P = c.c_void_p
 INVALID = c.c_void_p(-1).value
+_PIPE_BUFFER = 4096
 
 def proto(lib, name, result, *args):
     f = getattr(lib, name)
@@ -96,8 +97,10 @@ class Stream:
     def write(self, data, deadline):
         while True:
             ipc.remaining(deadline)
-            # PIPE_NOWAIT may write fewer bytes than requested.
-            chunk = bytes(data[:65536])
+            # A nonblocking write may make no progress when it cannot fit.
+            # Request at most one pipe buffer, then let write_all advance
+            # by the actual count under the original absolute deadline.
+            chunk = bytes(data[:_PIPE_BUFFER])
             buf = c.create_string_buffer(chunk)
             count = D()
             if write_file(self.handle, buf, len(chunk), c.byref(count), None):
@@ -120,7 +123,7 @@ class Listener:
         try:
             attrs = SecurityAttributes(c.sizeof(SecurityAttributes), sd, False)
             handle = create_pipe(path(self.session), 3 | 0x80000, 1 | 8,
-                                 1, 4096, 4096, 0, c.byref(attrs))
+                                 1, _PIPE_BUFFER, _PIPE_BUFFER, 0, c.byref(attrs))
             if handle == INVALID:
                 raise error()
             self.handle = handle
