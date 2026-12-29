@@ -457,6 +457,13 @@ def _readonly_freshness(db_path: Path, slug: str) -> dict:
         conn.close()
 
 
+def _remember_lock_failure_target(db_path: Path, slug: str) -> None:
+    """Keep the resolved store visible to the CLI catch-all."""
+    _INVOCATION["repo"] = slug
+    _INVOCATION["db"] = str(db_path)
+    _INVOCATION["freshness"] = _readonly_freshness(db_path, slug)
+
+
 def _joined_sync_freshness(db_path: Path, slug: str) -> dict:
     """Validate an existing store before reporting that sync joined it.
 
@@ -1473,9 +1480,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     except Exception:
         # Preserve the resolved target for main()'s catch-all without
         # flattening an unexpected lock-preflight exception into a result.
-        _INVOCATION["repo"] = slug
-        _INVOCATION["db"] = str(db_path)
-        _INVOCATION["freshness"] = _readonly_freshness(db_path, slug)
+        _remember_lock_failure_target(db_path, slug)
         raise
 
     if lock is None:
@@ -3226,6 +3231,9 @@ def cmd_init(args: argparse.Namespace) -> int:
             freshness=_readonly_freshness(db_path, slug),
         )
         return 1
+    except Exception:
+        _remember_lock_failure_target(db_path, slug)
+        raise
     if lock is None:
         try:
             fresh = _joined_sync_freshness(db_path, slug)
