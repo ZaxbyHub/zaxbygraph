@@ -192,11 +192,12 @@ overrides it.
 
 For GitHub Enterprise, run `zaxbygraph sync` **without `--repo`** from a
 checkout whose origin uses the fully qualified Enterprise hostname.
-`sync --repo OWNER/REPO` uses `github.com` as the host key even inside that
-checkout and leaves network host selection to `gh`. The resolution order
-above still determines the database path. Mixing the two forms can split
-one repository across two stores. A hostless read can use the matching
-checkout’s origin. Outside a matching checkout it defaults to `github.com`.
+An explicit `--repo OWNER/REPO` or MCP `repo` argument uses `github.com` as
+the store host key, even in an Enterprise checkout. The resolution order
+above still determines the database path, and live calls on this public
+route leave network host selection to `gh`. Commands that infer the
+repository from a checkout use its origin host. Use the same selection
+when syncing and reading so both commands resolve to the intended store.
 
 - Public GitHub URLs, `www.github.com` and the public SSH endpoint
   `ssh.github.com` (SSH port 443 or no explicit port) share the `github.com`
