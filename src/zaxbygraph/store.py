@@ -31,7 +31,9 @@ from zaxbygraph.extract import (
     normalize_incomplete_connections,
     parse_error_signatures,
     parse_path_refs,
+    reconcile_dependency_counts,
     revert_title_variants,
+    stored_item_payload,
 )
 
 ISO_Z = "%Y-%m-%dT%H:%M:%SZ"
@@ -704,22 +706,26 @@ def upsert_item_row(
         )
     else:
         extracted.update(extract_pull_owned(pull_raw))
+    columns = _V7_MERGEABLE_COLUMNS
+    if extracted["dependencies_blocked_by"] is ABSENT and kind == "issue":
+        # Check older values before an omitted summary replaces the only
+        # payload that can still distinguish e.g. true from INTEGER 1.
+        columns += ("raw_json",)
     existing = conn.execute(
         "SELECT {} FROM items WHERE repo = ? AND number = ?".format(
-            ", ".join(_V7_MERGEABLE_COLUMNS)
+            ", ".join(columns)
         ),
         (repo, int(raw["number"])),
     ).fetchone()
     if existing is None:
         existing = conn.execute(
-            "SELECT {} FROM items WHERE id = ?".format(
-                ", ".join(_V7_MERGEABLE_COLUMNS)
-            ),
+            "SELECT {} FROM items WHERE id = ?".format(", ".join(columns)),
             (int(raw["id"]),),
         ).fetchone()
-    v7_values = merge_absent(
-        extracted, dict(zip(_V7_MERGEABLE_COLUMNS, tuple(existing))) if existing else {}
-    )
+    prior = dict(zip(columns, existing)) if existing is not None else {}
+    if "raw_json" in prior:
+        reconcile_dependency_counts(prior, stored_item_payload(prior.pop("raw_json")))
+    v7_values = merge_absent(extracted, prior)
     # The branch token (issue #67 AC5): the exactly-one-numeric-token rule
     # over the PR's head_ref, stored so the issue-ingest branch lookup is an
     # indexed equality seek instead of a whole-corpus scan. The column

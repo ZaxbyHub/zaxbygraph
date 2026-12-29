@@ -1,4 +1,5 @@
 """Cross-surface checks for #204 and #205."""
+import json
 import unittest
 
 from tests import test_foreign_blocker_gate as gates
@@ -134,6 +135,90 @@ class CollisionAndGateControls(unittest.TestCase):
             raw["issue_dependencies_summary"] = None
             self.assertEqual(ingest(), (None,) * 4)
             self.assertNotIn("blocked", gates._triage(path)["gates"])
+
+    def test_legacy_counts_require_valid_original_types(self):
+        for original, stored, target in ((True, 1, "outside/project#501"),
+                                         ("2", 2, 503), (2.0, 2, 503)):
+            with self.subTest(original=original), gates._store() as (conn, path):
+                gates._remove_local_edge(conn)
+                if target == 503:
+                    conn.execute("UPDATE items SET state = 'closed' WHERE number = 503")
+                gates._edge(conn, 502, target)
+                self._legacy_count(conn, original, stored)
+                self.assertTrue(gates._triage(path)["ranked"])
+                self.assertIn({501, 502}, gates._bundle_members(path))
+                decision = derive.brief(conn, fixtures.REPO, 502, view="decision")
+                self.assertNotIn("blocked", decision["gates"])
+                self.assertNotIn("unresolved", decision["blocking"])
+
+                # The same stored integer with faithful raw evidence still gates.
+                self._legacy_count(conn, stored, stored)
+                gates._assert_held(path)
+
+    def _legacy_count(self, conn, original, stored):
+        raw = issue(502)
+        raw["id"] = conn.execute(
+            "SELECT id FROM items WHERE repo = ? AND number = 502", (fixtures.REPO,),
+        ).fetchone()[0]
+        raw["issue_dependencies_summary"] = {"blocked_by": original}
+        conn.execute(
+            "UPDATE items SET raw_json = ?, dependencies_blocked_by = ?"
+            " WHERE repo = ? AND number = 502", (json.dumps(raw), stored, fixtures.REPO),
+        )
+        conn.commit()
+        return raw
+
+    def test_legacy_summary_only_discards_contradicted_fields(self):
+        with gates._store() as (conn, path):
+            gates._remove_local_edge(conn)
+            gates._edge(conn, 502, 503)
+            conn.execute("UPDATE items SET state = 'closed' WHERE number = 503")
+            raw = self._legacy_count(conn, 1, 1)
+            raw["issue_dependencies_summary"].update(
+                total_blocked_by="2", blocking=True, total_blocking=4,
+            )
+            conn.execute(
+                "UPDATE items SET raw_json = ?, dependencies_total_blocked_by = 2,"
+                " dependencies_blocking = 1, dependencies_total_blocking = 4"
+                " WHERE repo = ? AND number = 502", (json.dumps(raw), fixtures.REPO),
+            )
+            conn.commit()
+            # An untrustworthy total cannot reopen an accounted local closure.
+            self.assertTrue(gates._triage(path)["ranked"])
+            del raw["issue_dependencies_summary"]
+            upsert_item_row(conn, fixtures.REPO, raw, "issue")
+            conn.commit()
+            self.assertEqual(tuple(conn.execute(
+                "SELECT dependencies_blocked_by, dependencies_total_blocked_by,"
+                " dependencies_blocking, dependencies_total_blocking FROM items"
+                " WHERE repo = ? AND number = 502", (fixtures.REPO,),
+            ).fetchone()), (1, None, None, 4))
+            self.assertTrue(gates._triage(path)["ranked"])
+
+    def test_legacy_no_edges_decision_count(self):
+        with gates._store() as (conn, path):
+            conn.execute("DELETE FROM edges WHERE rel = 'blocked_by'")
+            self._legacy_count(conn, "2", 2)
+            decision = derive.brief(conn, fixtures.REPO, 502, view="decision")
+            self.assertIsNone(decision["blocking"]["count"])
+            self.assertNotIn("blocked", decision["gates"])
+            self.assertTrue(gates._triage(path)["ranked"])
+
+    def test_legacy_count_is_checked_before_losing_the_raw_payload(self):
+        for original, expected in ((True, None), ("2", None), (2, 2)):
+            with self.subTest(original=original), gates._store() as (conn, path):
+                gates._remove_local_edge(conn)
+                gates._edge(conn, 502, "outside/project#501")
+                raw = self._legacy_count(conn, original, int(original))
+                del raw["issue_dependencies_summary"]
+                upsert_item_row(conn, fixtures.REPO, raw, "issue")
+                conn.commit()
+                stored = conn.execute(
+                    "SELECT dependencies_blocked_by FROM items WHERE repo = ? AND number = 502",
+                    (fixtures.REPO,),
+                ).fetchone()[0]
+                self.assertEqual(stored, expected)
+                self.assertEqual("blocked" in gates._triage(path)["gates"], expected is not None)
 
     def test_decision_distinguishes_known_and_unresolved_blockers(self):
         with gates._store() as (conn, _):

@@ -48,7 +48,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 from zaxbygraph import claims as _claims
-from zaxbygraph.extract import _MAX_REF_DIGITS
+from zaxbygraph.extract import (
+    _MAX_REF_DIGITS, reconcile_dependency_counts, stored_item_payload,
+)
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
 from zaxbygraph.query import _clamp_limit, _collision_file_columns, _collision_paths
 from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, snapshot_read
@@ -2360,7 +2362,25 @@ def _triage_features(
         " WHERE repo = ? AND kind = 'issue' AND state = 'open'",
         (repo,),
     ):
-        rows[row["number"]] = dict(row)
+        values = dict(row)
+        raw = stored_item_payload(values.pop("raw_json"))
+        reconcile_dependency_counts(values, raw)
+        # Extract the two other raw signals now and release the payload.
+        reactions = raw.get("reactions")
+        if isinstance(reactions, dict):
+            plus1 = reactions.get("+1", 0)
+            reactions_raw: int | None = plus1 if isinstance(plus1, int) else 0
+        else:
+            reactions_raw = None
+
+        milestone = raw.get("milestone")
+        if isinstance(milestone, dict) and milestone.get("due_on"):
+            milestone_due: str | None = str(milestone["due_on"])
+        else:
+            milestone_due = None
+        values["reactions_plus1"] = reactions_raw
+        values["milestone_due"] = milestone_due
+        rows[values["number"]] = values
 
     # Bot exclusion (issue #69 AC2): participants counts PEOPLE. Bot
     # logins come from actors.is_bot (the [bot]-suffix verdict the real
@@ -2508,12 +2528,15 @@ def _triage_features(
             open_blockers.setdefault(src, set()).add(dst)
 
     unresolved_blocker_counts: dict[int, int] = {}
+    listing_blocker_counts: dict[int, int] = {}
     for number, row in rows.items():
         # Only a usable open count can establish an excess over known IDs.
-        reported_open = _dependency_count(row["dependencies_blocked_by"]) or 0
+        reported_open = _dependency_count(row["dependencies_blocked_by"])
+        if not any_blocked_by and reported_open is not None:
+            listing_blocker_counts[number] = reported_open
         reported_total = _dependency_count(row["dependencies_total_blocked_by"])
         unresolved = _unresolved_open_blockers(
-            reported_open,
+            reported_open or 0,
             len(open_blockers.get(number, set())),
             len(known_blockers.get(number, set())),
             reported_total,
@@ -2764,26 +2787,6 @@ def _triage_features(
 
     out: dict[int, dict] = {}
     for number, row in rows.items():
-        try:
-            raw = json.loads(row["raw_json"])
-        except (TypeError, ValueError):
-            raw = {}
-        if not isinstance(raw, dict):
-            raw = {}
-
-        reactions = raw.get("reactions")
-        if isinstance(reactions, dict):
-            plus1 = reactions.get("+1", 0)
-            reactions_raw: int | None = plus1 if isinstance(plus1, int) else 0
-        else:
-            reactions_raw = None
-
-        milestone = raw.get("milestone")
-        if isinstance(milestone, dict) and milestone.get("due_on"):
-            milestone_due: str | None = str(milestone["due_on"])
-        else:
-            milestone_due = None
-
         participants = set(comment_authors.get(number, set()))
         participants |= review_authors.get(number, set())
         # The item's own author is subject to the same bot exclusion as the
@@ -2824,8 +2827,8 @@ def _triage_features(
             "number": number,
             "title": row["title"],
             "item_type": row["item_type"],
-            "reactions_plus1": reactions_raw,
-            "milestone_due": milestone_due,
+            "reactions_plus1": row["reactions_plus1"],
+            "milestone_due": row["milestone_due"],
             "participants": len(participants),
             "comments": comments,
             "inbound_duplicates": inbound_dups.get(number, 0),
@@ -2862,6 +2865,7 @@ def _triage_features(
             else "absent (pre-v7 store)"
         ),
         "open_blockers": open_blockers,
+        "listing_blocker_counts": listing_blocker_counts,
         "unresolved_blocker_counts": unresolved_blocker_counts,
         "requires_notes": requires_notes,
         "closeable_trackers": sorted(closeable_trackers),
@@ -3255,6 +3259,7 @@ def _triage_compute(
         "asof": asof,
         "blocking_source": base["blocking_source"],
         "open_blockers": base["open_blockers"],
+        "listing_blocker_counts": base["listing_blocker_counts"],
         "unresolved_blocker_counts": base["unresolved_blocker_counts"],
         "closeable_trackers": base["closeable_trackers"],
         "claims_gate": base["claims_gate"],
@@ -5497,11 +5502,7 @@ def _brief(
         blocker_count = len(blockers)
         if blocking_source == "dependencies_blocking":
             blocking_source = "dependencies_blocked_by"
-            reported = conn.execute(
-                "SELECT dependencies_blocked_by FROM items WHERE repo = ? AND number = ?",
-                (repo, number),
-            ).fetchone()[0]
-            blocker_count = _dependency_count(reported)
+            blocker_count = compute["listing_blocker_counts"].get(number)
         elif blocking_source != "edges":
             blocker_count = None
         blocking = {

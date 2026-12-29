@@ -439,7 +439,9 @@ a fully accounted set of closed local blockers. In the decision view,
 `blocking.open_items` lists only known open local IDs. When the edge data
 is partial, `blocking.unresolved` explains the excess reported count. No
 foreign issue is looked up or treated as a local issue. Malformed or negative
-dependency counts are unavailable. Known open blockers still apply.
+dependency counts are unavailable. For older stores, the reader also checks
+counts against the original listing summary when the item still contains it.
+An omitted summary preserves prior counts. Known open blockers still apply.
 
 The payload reports the gated block `{count, by_gate, numbers}` for every
 gated open issue. Order is `total_score DESC, number ASC`; `triage_asof`
