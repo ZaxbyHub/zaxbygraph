@@ -124,6 +124,18 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(len(data["threads"]), 3)
                 self.assertEqual(calls.call_count, 2)
 
+    def test_mixed_thread_id_presence_marks_snapshot_incomplete(self):
+        path = "src/overlap.py"
+        data, calls = self.read(
+            _page(_row("A", path=path), total=2, cursor="c"),
+            _page(_row(None, path=path), total=2),
+        )
+
+        self.assertEqual(data["total"], 2)
+        self.assertTrue(data["incomplete"])
+        self.assertEqual([row["path"] for row in data["threads"]], [path, path])
+        self.assertEqual(calls.call_count, 2)
+
     def test_cursor_cycle(self):
         data, calls = self.read(
             _page(_row(), total=4, cursor="c"),
