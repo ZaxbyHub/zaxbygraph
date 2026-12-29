@@ -19,6 +19,7 @@ REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 HOST_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9._-]*[a-z0-9_])?$")
 
 DEFAULT_HOST = "github.com"
+_GHE_CLOUD_API_HOST_RE = re.compile(r"api\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ghe\.com")
 GIT_DISCOVERY_TIMEOUT_S = 5.0
 
 
@@ -57,9 +58,13 @@ def _repository_in_url(
     if port is not None and port != (443 if url.scheme == "https" else 80):
         host = f"{host}:{port}"
     parts = url.path.strip("/").split("/")
-    if parts[:2] == ["api", "v3"]:
+    server_api = parts[:2] == ["api", "v3"]
+    if server_api:
         parts = parts[2:]
     rest = parts[:1] == ["repos"] and len(parts) in (3, 5)
+    if rest and not server_api and url.scheme == "https" and _GHE_CLOUD_API_HOST_RE.fullmatch(host):
+        # A GHE.com tenant uses its api subdomain for direct REST requests.
+        host = host.removeprefix("api.")
     if rest:
         parts = parts[1:]
     if repository:
