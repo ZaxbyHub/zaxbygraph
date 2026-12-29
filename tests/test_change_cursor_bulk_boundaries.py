@@ -93,7 +93,7 @@ class BulkBoundaryTests(ChangeCursorSupport, unittest.TestCase):
             conn.close()
         old_cursor = self._head()
         new_cursor = self._head(repo=OTHER)
-        moved = issue(2, title="moved")
+        moved = issue(2, repo=OTHER, title="moved")
         moved["id"] = first.issues[1]["id"]
         second.add_issue(moved)
         with patch("zaxbygraph.change_tracking._PREIMAGE_BUDGET", 0), patch.object(second, "get_issues", wraps=second.get_issues) as fetch:

@@ -34,7 +34,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Sequence
 
-from zaxbygraph.repo import RepoError, comparison_repo, item_repository, validate_slug
+from zaxbygraph.repo import RepoError, item_identity, item_repository, validate_slug
 
 try:  # Python 3.11+ stdlib
     import tomllib
@@ -1161,7 +1161,10 @@ def _issue_record(
         raise _GhFailure(f"issue number does not match #{number}", kind="issue_identity")
     return rec
 
-def _same_repo_ref(node: dict, repo: str, current: str | None = None) -> bool:
+
+def _same_repo_ref(
+    node: dict, repo: str, current: str | None = None, *, forge: str | None = None,
+) -> bool:
     """Whether one closingIssuesReferences element names an issue of THIS
     repo. Real gh answers a flat array whose elements carry a
     ``repository`` object and an ``html_url`` (captured 2026-11-15 on
@@ -1171,12 +1174,20 @@ def _same_repo_ref(node: dict, repo: str, current: str | None = None) -> bool:
     that carry NO repository information (the offline fakes' bare
     ``{"number": N}``) are same-repo by construction."""
     try:
-        reported = item_repository(node)
-    except RepoError:
-        return False
-    if reported:
-        return reported in (repo.lower(), current)
-    return not (node.get("url") or node.get("html_url") or node.get("repository"))
+        reported, target_forge = item_identity(node)
+    except RepoError as exc:
+        # Unknown ownership cannot clear a claim or PR collision check.
+        raise _GhFailure(
+            "gh pr list returned an ambiguous closing-reference repository"
+        ) from exc
+    # An owner/name alone cannot identify the installation. In particular,
+    # using the public host by default could hide a real Enterprise closure.
+    if target_forge is not None:
+        if forge is None:
+            raise _GhFailure("gh pr list did not identify the owning repository host")
+        if target_forge != forge:
+            return False
+    return reported is None or reported == (current or repo.lower())
 
 
 def _open_closing_prs(
@@ -1214,9 +1225,15 @@ def _open_closing_prs(
             continue
         if str(entry.get("state") or "open").lower() != "open":
             continue
-        # Prefer the authenticated repository read when available. Standalone
-        # pr-guard can use the owning PR, never the target of the reference.
-        current = current_repo or comparison_repo(repo, entry)
+        # The repository lookup supplies the current name after a rename.
+        # Still validate the owning PR and obtain its host, never the target's.
+        try:
+            owner, forge = item_identity(entry)
+        except RepoError as exc:
+            raise _GhFailure("gh pr list returned an ambiguous repository identity") from exc
+        if current_repo and owner and owner != current_repo:
+            raise _GhFailure("gh pr list returned a conflicting repository identity")
+        current = current_repo or owner or repo.lower()
         closes: set[int] = set()
         refs = entry.get("closingIssueReferences")
         if refs is None:
@@ -1233,7 +1250,7 @@ def _open_closing_prs(
                     number = int(node.get("number"))
                 except (TypeError, ValueError):
                     continue
-                if _same_repo_ref(node, repo, current):
+                if _same_repo_ref(node, repo, current, forge=forge):
                     closes.add(number)
             else:
                 # A bare INTEGER element (the shape the offline fakes use

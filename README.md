@@ -771,7 +771,13 @@ zaxbygraph sync --repo OWNER/REPO [--force] [--numbers N,M] [--include-patches] 
 
 After a repository rename the configured name remains the store key. The
 owning item or PR supplies the current repository name for closing references
-and dependency links. A targeted refresh that follows an issue transfer
+and dependency links. Older records without an owner use the configured name.
+If the reported names conflict or a supplied owner is malformed, ingest
+keeps existing links and records carried connections as partial. It cannot
+add a local closing reference from that record. A standalone `pr-guard`
+reports an incomplete read when it cannot establish the PR's repository.
+
+A targeted refresh that follows an issue transfer
 marks a stored item `transferred`, retains its local evidence and reports
 the number as unavailable. It never imports the destination issue. An
 unstored transfer leaves only a fetch log entry. The live claim and release

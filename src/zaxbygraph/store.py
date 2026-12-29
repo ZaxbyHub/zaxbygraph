@@ -1324,8 +1324,10 @@ def rebuild_edges(
     # GitHub-reported links replace/union per connection BEFORE the keyword
     # edges insert (issue #27): the link stream's own exemption keeps a
     # degraded re-ingest from retracting them.
-    rebuild_links(conn, repo, number, links, links_incomplete,
-                  current_repo=comparison_repo(repo, item_raw))
+    current_repo = comparison_repo(repo, item_raw)
+    if current_repo is not None:
+        rebuild_links(conn, repo, number, links, links_incomplete,
+                      current_repo=current_repo)
     for edge in collapse_edges(collected):
         insert_edge(conn, repo, edge)
     return True
@@ -1966,8 +1968,12 @@ def ingest_item(
         links=links,
         links_incomplete=incomplete_links,
     )
-    malformed_links = malformed_link_connections(
-        repo, number, links, current_repo=comparison_repo(repo, merged),
+    current_repo = comparison_repo(repo, merged)
+    # Without a reliable owner we applied no connection. Mark carried reads
+    # partial, including empty results that would normally retract old links.
+    malformed_links = (
+        set(LINK_CONNECTIONS) if current_repo is None
+        else malformed_link_connections(repo, number, links, current_repo=current_repo)
     )
     observed = {}
     partial = False

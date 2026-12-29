@@ -39,6 +39,7 @@ def ts(offset_s: int = 0) -> str:
 def issue(
     number: int,
     *,
+    repo: str = REPO,
     title: str = "title",
     body: str = "",
     state: str = "open",
@@ -63,12 +64,12 @@ def issue(
         "updated_at": updated_at or ts(number * 10),
         "closed_at": None if state == "open" else ts(number * 10 + 1),
         "locked": False,
-        "html_url": f"https://github.com/{REPO}/issues/{number}",
-        "url": f"https://api.github.com/repos/{REPO}/issues/{number}",
+        "html_url": f"https://github.com/{repo}/issues/{number}",
+        "url": f"https://api.github.com/repos/{repo}/issues/{number}",
     }
     if kind == "pr":
-        rec["pull_request"] = {"url": f"https://api.github.com/repos/{REPO}/pulls/{number}"}
-        rec["html_url"] = f"https://github.com/{REPO}/pull/{number}"
+        rec["pull_request"] = {"url": f"https://api.github.com/repos/{repo}/pulls/{number}"}
+        rec["html_url"] = f"https://github.com/{repo}/pull/{number}"
     return rec
 
 

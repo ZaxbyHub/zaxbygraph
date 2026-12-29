@@ -32,16 +32,30 @@ class GitDiscoveryTimeout(RepoError):
     pass
 
 
-def _repository_in_url(value: object, *, repository: bool = False) -> str | None:
-    """Read an owner/name only from a GitHub web, REST or Enterprise REST path."""
-    if not isinstance(value, str) or not value:
+def _repository_in_url(
+    value: object, *, repository: bool = False, legacy_zero: bool = False,
+) -> tuple[str, str] | None:
+    """Read the repository name and forge from a web, REST or Enterprise URL."""
+    if not isinstance(value, str) or not value or any(c.isspace() for c in value):
         return None
     try:
         url = urlsplit(value)
+        host, port = url.hostname, url.port
     except ValueError:
         return None
-    if url.scheme not in ("http", "https") or not url.hostname:
+    if (url.scheme not in ("http", "https") or not host or url.username is not None
+            or url.netloc.endswith(":") or "\\" in url.netloc):
         return None
+    # REST and web URLs identify the same forge. Enterprise instances on
+    # non-default ports remain distinct, even on a shared hostname.
+    if host == "api.github.com":
+        host = DEFAULT_HOST
+    if ":" in host:
+        host = f"[{host}]"  # Keep an IPv6 address distinct from a port suffix.
+    elif not HOST_RE.fullmatch(host) or ".." in host:
+        return None
+    if port is not None and port != (443 if url.scheme == "https" else 80):
+        host = f"{host}:{port}"
     parts = url.path.strip("/").split("/")
     if parts[:2] == ["api", "v3"]:
         parts = parts[2:]
@@ -52,61 +66,94 @@ def _repository_in_url(value: object, *, repository: bool = False) -> str | None
         if len(parts) != 2 or not rest:
             return None
     elif (len(parts) != 4 or parts[2] not in ("issues", "pull", "pulls")
-          or not parts[3].isascii() or not parts[3].isdecimal() or not parts[3].strip("0")):
+          or not parts[3].isascii() or not parts[3].isdecimal()
+          or (not parts[3].strip("0") and not (legacy_zero and parts[3] == "0"))):
         return None
-    return validate_slug(f"{parts[0]}/{parts[1]}")
+    return validate_slug(f"{parts[0]}/{parts[1]}"), host
 
 
-def item_repository(raw: dict) -> str | None:
+def item_identity(
+    raw: dict, *, legacy_zero: bool = False,
+) -> tuple[str | None, str | None]:
     """The repository reported by an item or reference, never its linked targets.
 
     Older snapshots and offline sources can omit repository metadata. When
     GitHub supplies multiple identities they must agree before we use them.
     """
     names: set[str] = set()
+    forges: set[str] = set()
     for field in ("html_url", "url", "repository_url"):
         if field not in raw:
             continue
-        slug = _repository_in_url(raw[field], repository=field == "repository_url")
-        if slug is None:
+        identity = _repository_in_url(
+            raw[field], repository=field == "repository_url", legacy_zero=legacy_zero,
+        )
+        if identity is None:
             raise RepoError(f"malformed {field} in GitHub payload")
+        slug, forge = identity
         names.add(slug)
+        forges.add(forge)
 
     if "repository" in raw:
         record = raw["repository"]
         if not isinstance(record, dict):
             raise RepoError("malformed repository in GitHub payload")
-        owner = record.get("owner")
-        login = owner.get("login") if isinstance(owner, dict) else record.get("login")
-        name = record.get("name")
-        full = record.get("full_name")
+        # Either spelling can supply a name. Check every supplied owner
+        # against it, even when the short name was omitted.
+        logins = []
+        if "owner" in record:
+            owner = record["owner"]
+            if not isinstance(owner, dict):
+                raise RepoError("malformed repository owner in GitHub payload")
+            logins.append(owner.get("login"))
+        if "login" in record:
+            logins.append(record["login"])
+        if any(not isinstance(login, str) or not login for login in logins):
+            raise RepoError("malformed repository login in GitHub payload")
+        full = None
         if "full_name" in record:
-            if not isinstance(full, str):
+            if not isinstance(record["full_name"], str):
                 raise RepoError("malformed repository full_name in GitHub payload")
-            names.add(validate_slug(full))
+            full = validate_slug(record["full_name"])
+            names.add(full)
         if "name" in record:
+            name = record["name"]
             if not isinstance(name, str) or not name:
                 raise RepoError("malformed repository name in GitHub payload")
             if "/" in name:
-                names.add(validate_slug(name))
-            elif isinstance(login, str) and login:
-                names.add(validate_slug(f"{login}/{name}"))
-            elif not full or full.rsplit("/", 1)[-1].lower() != name.lower():
+                full = validate_slug(name)
+                names.add(full)
+            elif logins:
+                full = validate_slug(f"{logins[0]}/{name}")
+                names.add(full)
+            elif not full or full.split("/")[1] != name.lower():
                 raise RepoError("incomplete repository owner in GitHub payload")
-        elif not full:
+        if not full:
             raise RepoError("missing repository name in GitHub payload")
+        if any(login.lower() != full.split("/")[0] for login in logins):
+            raise RepoError("conflicting repository owner in GitHub payload")
     if len(names) > 1:
         raise RepoError("conflicting repository names in GitHub payload")
-    return next(iter(names), None)
+    if len(forges) > 1:
+        raise RepoError("conflicting repository hosts in GitHub payload")
+    return next(iter(names), None), next(iter(forges), None)
 
 
-def comparison_repo(repo: str, item: dict) -> str:
-    """Use the owning item's current slug for GitHub links, never as a store key."""
+def item_repository(raw: dict, *, legacy_zero: bool = False) -> str | None:
+    """Repository name for callers that do not compare two item URLs."""
+    return item_identity(raw, legacy_zero=legacy_zero)[0]
+
+
+def comparison_repo(repo: str, item: dict) -> str | None:
+    """Return a comparison key, or None if the reported identity is unreliable.
+
+    Only an absent owner permits the legacy storage-key fallback. A conflicting
+    name can be the former slug of a renamed repository, now held by another.
+    """
     try:
         return item_repository(item) or repo.lower()
     except RepoError:
-        # Conflicting data cannot establish an alias.
-        return repo.lower()
+        return None
 
 
 def validate_slug(slug: str) -> str:

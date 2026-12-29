@@ -784,7 +784,9 @@ def _link_dst(
     dst_repo = node.get("repo")
     if isinstance(dst_number, bool) or not isinstance(dst_number, int):
         return None
-    if isinstance(dst_repo, str) and dst_repo and dst_repo.lower() not in (repo.lower(), current_repo):
+    # A renamed store keeps its original key. The former name may now
+    # identify a different repository, even for a same-number reference.
+    if isinstance(dst_repo, str) and dst_repo and dst_repo.lower() != (current_repo or repo.lower()):
         return f"{dst_repo}#{dst_number}"
     return None if dst_number == number else str(dst_number)
 
@@ -1041,7 +1043,7 @@ def edges_from_pr_state(
         ref_repo = ref.get("repo")
         if not isinstance(ref_number, int) or not isinstance(ref_repo, str) or not ref_repo:
             continue
-        if ref_repo.lower() not in (repo.lower(), current_repo) or ref_number == number:
+        if current_repo is None or ref_repo.lower() != current_repo or ref_number == number:
             continue
         edges.append(
             ("item", nid, "closes", "item", str(ref_number), "closingIssuesReferences", "closing_ref")

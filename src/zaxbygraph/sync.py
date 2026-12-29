@@ -1235,7 +1235,9 @@ def _transfer_check(conn: sqlite3.Connection, source: GitHubSource, repo: str):
     def transferred(number: int, row: dict) -> bool:
         nonlocal canonical
         try:
-            reported = item_repository(row)
+            # Legacy imports may explicitly request item zero. Only that
+            # exact row may carry /0, and its owner must still be checked.
+            reported = item_repository(row, legacy_zero=number == 0 and _number_of(row) == 0)
         except RepoError as exc:
             raise SyncError(f"ambiguous repository for #{number}: {exc}") from exc
         if reported is None or reported == repo.lower():

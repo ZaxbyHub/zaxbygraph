@@ -1769,7 +1769,7 @@ class VacuousAssertionCorrectivePins(unittest.TestCase):
                     return (
                         0,
                         __import__("json").dumps(
-                            [{"number": 30,
+                            [{"number": 30, "url": f"https://github.com/{REPO}/pull/30",
                               "closingIssuesReferences": [
                                   {"number": 8,
                                    "url": f"https://github.com/{REPO}/issues/8"}]}]
