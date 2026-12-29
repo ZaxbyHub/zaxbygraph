@@ -48,6 +48,10 @@
     "comment_count": 1,
     "paths_text": "",
     "branch_token": null,
+    "issue_status": {
+      "label": "not observed",
+      "observed_at": "unknown"
+    },
     "labels": [
       {
         "name": "bug",
