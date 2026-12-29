@@ -62,6 +62,7 @@ CLI_TO_SURFACE = {
     "release": "release",
     "pr-guard": "pr_guard",
     "claims": "claims",
+    "threads": "documented-gap: live GitHub review-thread coverage is CLI-only (issue #228)",
     # Snapshot transport (issue #34): a human-workflow surface (moves a
     # store between machines), not an agent read - the MCP gap is recorded.
     "snapshot": "documented-gap: snapshot transport (issue #34); MCP surfacing is a future lane",

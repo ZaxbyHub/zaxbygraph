@@ -64,6 +64,21 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(obj["repo"], fixture.REPO)
         return obj["data"], called
 
+    def test_threads_emits_cli_success_envelope(self):
+        status, stdout, stderr, called = _request(_page(_row(), total=1))
+        self.assertEqual(status, 0, (stdout, stderr))
+        self.assertEqual(stderr, "")
+        called.assert_called_once()
+        payload = json.loads(stdout)
+        required = {"ok", "db", "repo", "freshness", "data", "truncated"}
+        self.assertLessEqual(required, payload.keys())
+        self.assertIs(payload["ok"], True)
+        self.assertIsNone(payload["db"])
+        self.assertEqual(payload["repo"], fixture.REPO)
+        self.assertIs(payload["truncated"], False)
+        self.assertIs(payload["data"]["incomplete"], False)
+        self.assertEqual(len(payload["data"]["threads"]), 1)
+
     def test_every_operation_and_cursor(self):
         cursor = 'next "cursor" / 値'
         data, calls = self.read(
