@@ -113,8 +113,8 @@ class CoverageTests(unittest.TestCase):
         for total in (3, 4):
             with self.subTest(total=total):
                 data, calls = self.read(
-                    _page(repeated, _row("B", path="src/other.py"), total=total, cursor="c"),
-                    _page(repeated, _row("C", path="src/new.py"), total=total),
+                    _page(repeated, _row(None, path="src/other.py"), total=total, cursor="c"),
+                    _page(repeated, _row(None, path="src/new.py"), total=total),
                 )
                 self.assertTrue(data["incomplete"])
                 self.assertEqual(
