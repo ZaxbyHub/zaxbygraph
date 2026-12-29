@@ -312,8 +312,9 @@ anchor signal fires (shared resolved path, shared error signature, shared
 item-item adjacency, or co-change between direct files); lexical/title/label
 similarity can only raise an anchored pair's score, so vocabulary-only and
 label-only look-alikes never pair. Weights live in a `[derive]` TOML table —
-defaults, then `<store>/config.toml`, then `.zaxbygraph.toml` in the working
-directory, then an explicit `--config` file (later wins per key; unknown
+defaults, then `<store>/config.toml`, then the project `.zaxbygraph.toml`
+(working directory first, otherwise the Git checkout root), then an
+explicit `--config` file (later wins per key; unknown
 keys, negative/non-finite/over-magnitude (≤ 1e9) values, and out-of-range
 hub parameters are `config_error`s). All four commands require a resolved
 repository: with a resolvable store, `--repo ''` is refused with
@@ -411,8 +412,9 @@ while it supplies the weights. Rows blocked by an open item, assigned,
 `claims`),
 linked to an open PR (the gate value is `linked_pr` for timeline-verified
 links and `linked_pr (append-only evidence; may be stale)` for
-keyword/closing-ref evidence — an OPEN PR only, never a draft and never
-one the store knows merged), locked, or `tracking` (a container whose
+keyword or closing-reference evidence from an open, non-draft, unmerged PR),
+covered by an open draft with closing evidence (`draft_pr`), locked, or
+`tracking` (a container whose
 tracked work is all done: (a) sub-issues complete, (b) every child_of
 child closed, (c) a non-empty task list in the item's own body where every
 box is checked and the referenced items are known closed issues
@@ -561,7 +563,7 @@ failure — or a live block the budget cannot hold — degrades to
 
 Configuration lives in a `[triage]` TOML table resolved through the same
 chain as `[derive]`: defaults, then `<store>/config.toml`, then
-`.zaxbygraph.toml` (cwd), then `--config` (later wins per key; maps merge
+project `.zaxbygraph.toml`, then `--config` (later wins per key; maps merge
 per name; unknown keys are `config_error`s; weights are capped at 1e9 so a
 runaway table can never mint a non-RFC-8259 `Infinity` score). The
 effective table (`weights`), `config_source` and `formula_version` echo in
@@ -574,18 +576,26 @@ while its `features.gates` still names `claimed`).
 carries the effective `[derive]` affinity weights under an `affinity` key
 — `bundle_id`'s config hash folds that whole echo in, so two different
 `[derive]` tables can never mint the same id. Stage-2 analog scans and
-bundle affinity resolve `[derive]` through the same store/cwd/`--config`
+bundle affinity resolve `[derive]` through the same store/project/`--config`
 chain as `similar`. The `[triage]` table's keys are the four group
 weights plus `stage2_weight`, `top_k`, `affinity_floor`,
 `cohesion_fraction`, `max_files`, `test_globs`, `tracking_labels`,
 `formula_version` (a settable non-empty string echoed in every payload)
 and the three per-name maps (`labels`/`types`/`fields`).
 
-Ambient configs are part of the trust boundary: `<store>/config.toml` and a
-cwd `.zaxbygraph.toml` are auto-loaded and treated as trusted operator input — a planted or hostile config reweights results, and its strings
-echo unwrapped into agent-facing payloads. Only point the chain at
-checkouts and stores you control, and treat a cwd `.zaxbygraph.toml`
-the way you treat shell profiles.
+The project file comes from the working directory if present, otherwise
+from the root of the current Git checkout. No intermediate folder is
+searched. If Git cannot identify a checkout, only the working directory
+is considered. The CLI warns when the selected project file belongs to a
+checkout whose known origin differs from an explicit `--repo`. It still
+applies that file. Inspect the envelope’s `warnings` or the text notice.
+Streaming JSONL sends the notice to stderr.
+
+Treat the store and project files as trusted input. Their weights affect
+ranking, and their strings can appear in agent-facing output. Run these
+commands only in checkouts and stores you trust. The `draft_pr` gate uses
+current closing evidence. A mention does not qualify, and `--as-of` does
+not add the gate because the draft flag has no history.
 
 `brief` addresses open issues only: a stored-but-closed issue (or a PR)
 answers `not_found` with "item #N is not an open issue" rather than a
@@ -609,6 +619,7 @@ pattern alone ("Working this issue now ..."), held by no token.
 ```bash
 zaxbygraph claim N... [--settle-seconds S]        # post a claim (live GitHub write)
 zaxbygraph release N... --token TOK | --tokenless # end matching claims
+zaxbygraph release N --token TOK --all-named     # follow a single claim’s issues= list
 zaxbygraph pr-guard N...                          # open PRs closing a named issue
 zaxbygraph claims [--live [--window-only]]         # active + stale claim listing
 ```
@@ -641,14 +652,28 @@ names the issue for manual follow-up. The refusal
 envelope keeps its data:
 `error.code` is the outcome name and `data.details` carries the evidence.
 
+A successful `claim` includes `data.sync_hint`. Run the suggested
+`zaxbygraph sync --numbers 12,13` with the claimed issue numbers to
+refresh the local view. The claim itself does not sync the database.
+
 `release --token TOK` posts `**Claim released:** session=<token> done.` on
-every named issue whose ACTIVE claim carries that token — including
+every explicitly listed issue whose ACTIVE claim carries that token — including
 ANOTHER session's token, which is how work whose session has ended is
 taken over (release by token, then claim afresh). `--tokenless` posts the
 tokenless form (`**Claim released:` with no `session=` segment) and ends
 only tokenless claims: a token release never ends a tokenless claim, and a
 tokenless release never ends a tokened one. No matching active claim is
 `taken` (exit 4), nothing posted.
+
+To release a group from one member, run
+`zaxbygraph release 12 --token TOK --all-named`. This CLI option requires
+one starting issue and a nonempty token. It reads the active, trusted
+claim’s `issues=` list and checks all members before posting. If the
+starting claim is missing, ambiguous or changes during those reads, the
+command refuses to post. It releases only members with active trusted
+claims matching that token. `not_released` lists skipped members and
+failed posts. If a post fails, exit 4 reports the completed releases in
+`details.released` and failed numbers in `details.unreleased`.
 
 `pr-guard` is the required pre-flight before `gh pr create`: it lists
 every open PR whose closing references name one of the given issues

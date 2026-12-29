@@ -17,6 +17,7 @@ from zaxbygraph import __version__
 from zaxbygraph import changes
 from zaxbygraph import claims as claims_mod
 from zaxbygraph import derive
+from zaxbygraph.project_config import project_config_scope, project_file, project_warning
 from zaxbygraph import export
 from zaxbygraph.db import (
     CURRENT_USER_VERSION,
@@ -575,6 +576,21 @@ def _echo_stderr(text: str) -> None:
         _silence_broken_stderr()
 
 
+def _project_notice(env: dict, fmt: str, *, streaming: bool = False) -> None:
+    """Warn without changing projected data or the shape of JSONL rows."""
+    warning = project_warning()
+    if not warning:
+        return
+    env.setdefault("warnings", []).append(warning)
+    if fmt == "text":
+        if env["ok"]:
+            _write_stdout(f"warning: {warning}\n")
+        else:
+            _echo_stderr(f"warning: {warning}")
+    elif fmt == "jsonl" and streaming:
+        _echo_stderr(json.dumps({"warnings": [warning]}, ensure_ascii=False))
+
+
 def emit_result(
     args: argparse.Namespace,
     data: Any,
@@ -696,6 +712,11 @@ def emit_result(
     fmt = _format_of(args)
     global _STDOUT_DEAD
     try:
+        _project_notice(
+            env, fmt, streaming=(
+                fmt == "jsonl" and error is None and _selected_rows(payload, list_key) is not None
+            ),
+        )
         if fmt == "text":
             # Failures answer through the stderr echo; rendering the null payload
             # would print a literal "None" to stdout (4.5 review finding 2).
@@ -2135,18 +2156,14 @@ def _resolve_weight_config(
     db_path: Path | None, explicit: str | None
 ) -> tuple[dict | None, str | None, str | None]:
     """Weight-config discovery per the plan's precedence chain: defaults,
-    then ``<store>/config.toml``, then ``.zaxbygraph.toml`` (cwd), then an
+    then ``<store>/config.toml``, then the project file, then an
     explicit ``--config`` path (highest). Returns the paths that exist."""
     store_cfg: str | None = None
     if db_path is not None:
         store_candidate = db_path.parent / "config.toml"
         if store_candidate.is_file():
             store_cfg = str(store_candidate)
-    cwd_cfg: str | None = None
-    candidate = Path(".zaxbygraph.toml")
-    if candidate.is_file():
-        cwd_cfg = str(candidate)
-    return store_cfg, cwd_cfg, explicit
+    return store_cfg, project_file(), explicit
 
 
 def _git_ls_files() -> tuple[list[str] | None, str | None]:
@@ -2340,7 +2357,7 @@ def _triage_query(
 ) -> dict:
     from zaxbygraph import derive as _derive
 
-    # The [derive] weights ride the same store/cwd/explicit chain as
+    # The [derive] weights use the same store/project/explicit chain as
     # similar's --config: the stage-2 analog scan must score under the
     # caller's effective table, not silently the defaults (pr45 K05).
     store_cfg, cwd_cfg, explicit = _resolve_weight_config(db_path, config)
@@ -2660,6 +2677,12 @@ def _emit_claims_envelope(
     fmt = _format_of(args)
     global _STDOUT_DEAD
     try:
+        _project_notice(
+            env, fmt, streaming=(
+                fmt == "jsonl" and error is None and isinstance(payload, dict)
+                and isinstance(payload.get("claims"), list)
+            ),
+        )
         if fmt == "text":
             if error is None:
                 _emit_text(payload)
@@ -2840,6 +2863,14 @@ def cmd_release(args: argparse.Namespace) -> int:
     numbers = [int(n) for n in args.numbers]
     token = getattr(args, "token", None)
     tokenless = bool(getattr(args, "tokenless", False))
+    all_named = bool(getattr(args, "all_named", False))
+    if all_named and (
+        len(numbers) != 1 or numbers[0] <= 0 or tokenless or not token or not token.strip()
+    ):
+        return emit_failure(
+            args, 2, "--all-named requires one issue and a nonempty --token",
+            slug=getattr(args, "repo", None) or None, code_key="bad_request",
+        )
     if tokenless:
         token = None
     elif not token:
@@ -2854,6 +2885,8 @@ def cmd_release(args: argparse.Namespace) -> int:
         )
 
     def _flow(repo: str, cfg: dict):
+        if all_named:
+            return claims_mod.release_claims(repo, numbers, cfg, token, all_named=True)
         return claims_mod.release_claims(repo, numbers, cfg, token)
 
     return _run_claims_live(args, _flow)
@@ -4772,6 +4805,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Release the TOKENLESS claim form (never ends a tokened claim)",
     )
     sp.add_argument("--config", help="Explicit [claims] TOML (highest precedence)")
+    sp.add_argument(
+        "--all-named", action="store_true",
+        help="Release matching active claims in one issue's named group (requires --token)",
+    )
     sp.set_defaults(func=cmd_release)
 
     sp = sub.add_parser(
@@ -5279,7 +5316,8 @@ def main(argv: list[str] | None = None) -> int:
         # success exit.
         code = 0
         try:
-            code = int(args.func(args))
+            with project_config_scope(getattr(args, "repo", None)):
+                code = int(args.func(args))
         except BrokenPipeError:
             # The reader went away (`| head` exited): the quiet exit.
             # Failures are absorbed at the render AND echo boundaries and

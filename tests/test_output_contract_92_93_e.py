@@ -453,7 +453,8 @@ LIVE_GH_FAILURE_LEGS = frozenset(
 #: schema: sql keeps `warnings` (#71 pass), `hints` (the zero-row
 #: annotation) and `total_rows` (over-budget count); status keeps
 #: `sync_lock`/`jobs` (present only while a sync runs); the live claim
-#: outcomes keep their evidence keys (login_probes/posts/token, released,
+#: outcomes keep their evidence keys (login_probes/posts/token and the
+#: successful claim’s sync_hint, released,
 #: named/open_prs_checked, claims/stale_claims/truncated) — the claims
 #: listings stay ABSENT rather than fabricated. Every other command pins
 #: an EMPTY allowlist: its plain success payload must be declared exactly.
@@ -462,7 +463,7 @@ REAL_MINUS_DECLARED_ALLOWLIST: dict[str, frozenset] = {
     "bundle": frozenset(),
     "churn": frozenset(),
     "claims": frozenset({"claims", "stale_claims", "truncated"}),
-    "claim": frozenset({"login_probes", "posts", "token"}),
+    "claim": frozenset({"login_probes", "posts", "sync_hint", "token"}),
     "file-history": frozenset(),
     "item": frozenset(),  # single-number form exact; multi rows allow ITEM_MULTI_EXTRA
     "open": frozenset(),

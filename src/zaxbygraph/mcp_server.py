@@ -4255,7 +4255,10 @@ def _process(msg: dict, ctx: "_Context") -> None:
     has_id = "id" in msg
     req_id = msg.get("id")
     try:
-        _dispatch(msg, method, has_id, req_id, ctx)
+        from zaxbygraph.project_config import project_config_scope
+
+        with project_config_scope():
+            _dispatch(msg, method, has_id, req_id, ctx)
     except _InputRequired:
         # Escaped _dispatch only if a future handler raises it outside the
         # modern tools/call|resources flow: answer the input-required result

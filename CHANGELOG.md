@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- **#223–225** Current triage names closing drafts under `draft_pr`. Project
+  settings apply in checkout subfolders, with a warning for a different
+  explicit repository. Successful claims include a sync hint. The CLI can
+  release matching claims across a named group with `release --all-named`.
+
 - **#154 / #155** Budgeted bundles retain selected issues and cohort evidence
   ahead of rejected pairs. Bundle and brief results report what a budget
   omitted and the compact minimum. MCP 2026-07-28 clients can send a budget for

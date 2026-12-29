@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.10.0 hash=8774ca150f2f254ea5410d01bc68a1da2840af2b35da05661ea22b4d3f65a546 -->
+<!-- zaxbygraph skill-version: 0.10.0 hash=d20fec09c0db1fa41301a659b756db10fbea7ed34ebf4289db6cc230acd19b3b -->
 
 # ZaxbyGraph
 
@@ -190,7 +190,7 @@ URL only after confirming that this row contains the evidence you need.
 | Which PRs collide with a given PR (shared files) | `overlap` |
 | Which PRs touched a file, and what they closed | `file-history` |
 | What closed an issue (PRs + commits, with provenance) | `what-closed` |
-| Which open issues are worth working next, and why | `triage` — ranked candidates with demand/leverage/risk/priority scores; gates name every exclusion — the vocabulary is exactly `blocked`, `assigned`, `claimed`, `linked_pr`, `linked_pr (append-only evidence; may be stale)`, `locked`, `tracking` (match on the literal strings); the payload reports the `gated` block (`{count, by_gate, numbers, claims}` — the claimed gate's evidence under `claims`), `closeable_trackers` (containers gated by the sub-issues-complete, all-children-closed, or completed-task-list tracking branches — a task list needs at least one checkbox reference in the item's own body, every checkbox line must be checked, and every referenced item must be a known closed issue; unchecked lines, even without a resolvable reference, block completeness, and prose citations never enter the set — their tracked work is observably done, i.e. closeable work; the tracking-label branch gates without closeability evidence and is NOT listed there), and the additive per-ungated-row `hotspot_raw` diagnostic (the unnormalized recency sum behind the relative hotspot) |
+| Which open issues are worth working next, and why | `triage` — ranked candidates with demand/leverage/risk/priority scores; gates name every exclusion — the vocabulary is exactly `blocked`, `assigned`, `claimed`, `draft_pr`, `linked_pr`, `linked_pr (append-only evidence; may be stale)`, `locked`, `tracking` (match on the literal strings); the payload reports the `gated` block (`{count, by_gate, numbers, claims}` — the claimed gate's evidence under `claims`), `closeable_trackers` (containers gated by the sub-issues-complete, all-children-closed, or completed-task-list tracking branches — a task list needs at least one checkbox reference in the item's own body, every checkbox line must be checked, and every referenced item must be a known closed issue; unchecked lines, even without a resolvable reference, block completeness, and prose citations never enter the set — their tracked work is observably done, i.e. closeable work; the tracking-label branch gates without closeability evidence and is NOT listed there), and the additive per-ungated-row `hotspot_raw` diagnostic (the unnormalized recency sum behind the relative hotspot) |
 | Who is working on what right now (work claims) | `claims` — active and stale claim comments, newest first, with parsed evidence; `claims --live` reads GitHub with wall-clock ages instead of the store; add `--window-only` to get a complete live listing of claims within the configured TTL on repositories whose full comment feed exceeds the safety cap |
 | Small independent work packets for parallel agents | `bundle` — greedy bundles over the triage pool (partner choice by mean pair affinity, per-pair floor + anchor admission, cohesion stop, hub files exempt from cross-bundle disjointness): members, per-pair `anchors` (strongest-first), file sets, co-changed tests, open-PR collisions, dependency order; pool members no bundle absorbs are explained in `unbundled: [{number, reason}]` |
 | The same answers at a past instant | `triage --as-of T` / `bundle --as-of T` — answer from a temp-table as-of snapshot view (items created at/before T, text at its revision-current state, undated label/assignee/field rows suppressed); the store file is never written |
@@ -306,13 +306,26 @@ every posted wave was released first and `details.released` names the URLs;
 `details.unreleased_comments` names any release that could not be posted, so exit 6
 does not mean nothing was written).
 
+A successful claim includes a `sync_hint`. Run the suggested `sync --numbers`
+command to refresh the stored comments before relying on local triage. In
+current triage, `draft_pr` excludes an issue with an open draft that closes
+it. A mention alone does not qualify. The draft flag has no historical
+record, so `--as-of` does not add this gate.
+
 A release ends a claim:
 
 ```text
 **Claim released:** session=<token> done.
 ```
 
-`zaxbygraph release 12 --token TOK` posts the release on every named issue
+Use `zaxbygraph release 12 --token TOK --all-named` in the CLI to follow
+one active claim’s `issues=` list. It requires one starting issue and a
+token. Only trusted, active claims with that token qualify. Check
+`not_released` for skipped or failed members. Check `details.unreleased`
+for failed posts. The ordinary command releases only explicitly listed
+issues.
+
+`zaxbygraph release 12 --token TOK` posts the release on every specified issue
 whose ACTIVE claim carries that token — including ANOTHER session's token:
 taking over work whose session has ended is done by releasing that claim by
 its token, then claiming afresh. The tokenless form `release N
@@ -374,9 +387,11 @@ exactly these rules.
 
 The `[claims]` values in effect (`enabled`, `patterns`, `release_prefix`,
 `token_prefix`, `window_hours`, `settle_seconds`) resolve through the same
-3-level chain as `[triage]` (store `config.toml` → cwd
-`.zaxbygraph.toml` → `--config`) and echo in every claim payload as
-`claims_config` + `config_source`.
+chain as `[triage]` (store `config.toml` → project `.zaxbygraph.toml` →
+`--config`) and echo in every claim payload as `claims_config` and
+`config_source`. The working directory wins over the Git checkout root.
+Intermediate directories are ignored. An explicit CLI `--repo` for a
+different origin still uses the project file and emits a warning.
 
 ## Output shapes
 
