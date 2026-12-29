@@ -1392,16 +1392,18 @@ def item_as_of(
     rec["as_of_basis"] = dict(_AS_OF_BASIS)
     # A later reopen can erase the earlier close. Only undo changes that
     # have a usable date, even on stores that predate text revisions.
-    closed = _parse_instant_lenient(rec.get("closed_at"))
-    merged = _parse_instant_lenient(rec.get("merged_at"))
+    closed_at = rec.get("closed_at")
+    merged_at = rec.get("merged_at")
+    closed = _parse_instant_lenient(closed_at)
+    merged = _parse_instant_lenient(merged_at)
     # The listing owns closed_at and the pull owns merged_at. They can
     # describe different instants, so roll back each dated fact separately.
     later_close = closed is not None and closed > at
     later_merge = merged is not None and merged > at
-    if later_close or (closed is None and later_merge):
+    if later_close or (closed_at is None and later_merge):
         rec["closed_at"] = None
         rec["state_reason"] = None
-        if merged is None or later_merge:
+        if merged_at is None or later_merge:
             rec["state"] = "open"
     if later_merge:
         rec["merged_at"] = None

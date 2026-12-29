@@ -138,6 +138,44 @@ class HistoricalItemControlsTests(unittest.TestCase):
         self.assertEqual(data["merged_by"], "octocat")
         self.assertEqual(data["merge_commit"], "0123456789abcdef")
 
+    def test_later_closure_does_not_assume_invalid_merge_time_is_absent(self):
+        conn, source = _new_store()
+        self.addCleanup(conn.close)
+        _ingest(conn, source, START)
+        _set_current_state(
+            conn, state="closed", closed_at=END, state_reason="completed",
+            merged_at="invalid merge date", merged_by="octocat",
+            merge_commit="0123456789abcdef",
+        )
+
+        data = item_as_of(conn, 1, AT, repo=REPO)
+
+        self.assertEqual(data["state"], "closed")
+        self.assertIsNone(data["closed_at"])
+        self.assertIsNone(data["state_reason"])
+        self.assertEqual(data["merged_at"], "invalid merge date")
+        self.assertEqual(data["merged_by"], "octocat")
+        self.assertEqual(data["merge_commit"], "0123456789abcdef")
+
+    def test_later_merge_preserves_a_recorded_invalid_closure_time(self):
+        conn, source = _new_store()
+        self.addCleanup(conn.close)
+        _ingest(conn, source, START)
+        _set_current_state(
+            conn, state="closed", closed_at="invalid closure date",
+            state_reason="completed", merged_at=END, merged_by="octocat",
+            merge_commit="0123456789abcdef",
+        )
+
+        data = item_as_of(conn, 1, AT, repo=REPO)
+
+        self.assertEqual(data["state"], "closed")
+        self.assertEqual(data["closed_at"], "invalid closure date")
+        self.assertEqual(data["state_reason"], "completed")
+        self.assertIsNone(data["merged_at"])
+        self.assertIsNone(data["merged_by"])
+        self.assertIsNone(data["merge_commit"])
+
     def test_merge_at_exact_offset_boundary_keeps_metadata(self):
         conn, source = _new_store()
         self.addCleanup(conn.close)
