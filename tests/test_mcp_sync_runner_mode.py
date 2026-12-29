@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 
@@ -64,17 +63,16 @@ class SyncRunnerModeRegistryTests(unittest.TestCase):
                     )
             finally:
                 release.set()
-                deadline = time.monotonic() + 2
-                while time.monotonic() < deadline:
-                    with mcp_server._JOBS_LOCK:
-                        job = next(
-                            (row for row in mcp_server._JOBS.values()
-                             if row["db_path"] == str(db_path)),
-                            None,
-                        )
-                        if job is None or job["state"] in ("done", "failed"):
-                            break
-                    time.sleep(0.01)
+                with mcp_server._JOBS_LOCK:
+                    owned_names = {
+                        f"zaxbygraph-{job_id}"
+                        for job_id, job in mcp_server._JOBS.items()
+                        if job["db_path"] == str(db_path)
+                    }
+                for worker in threading.enumerate():
+                    if worker.name in owned_names:
+                        worker.join(timeout=5)
+                        self.assertFalse(worker.is_alive(), f"{worker.name} did not exit")
 
 
 if __name__ == "__main__":

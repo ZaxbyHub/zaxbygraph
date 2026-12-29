@@ -309,7 +309,7 @@ def _start_job(
     key = str(db_path)
     # Isolated refreshes restore state after certain failures. Explicit syncs
     # need their own failure result, even when the remaining options match.
-    isolated = getattr(sync_runner, "_isolates_refresh_failure", False)
+    isolated = getattr(sync_runner, "_isolates_refresh_failure", False) is True
     request = (host, slug, force, include_patches, tuple(numbers or ()), source, isolated)
 
     def busy() -> ToolError:
