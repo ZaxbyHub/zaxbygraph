@@ -619,7 +619,7 @@ pattern alone ("Working this issue now ..."), held by no token.
 ```bash
 zaxbygraph claim N... [--settle-seconds S]        # post a claim (live GitHub write)
 zaxbygraph release N... --token TOK | --tokenless # end matching claims
-zaxbygraph release N --token TOK --all-named     # follow a single claim’s issues= list
+zaxbygraph release N --token TOK --all-named     # follow the starting claim’s named issues
 zaxbygraph pr-guard N...                          # open PRs closing a named issue
 zaxbygraph claims [--live [--window-only]]         # active + stale claim listing
 ```
@@ -667,8 +667,9 @@ tokenless release never ends a tokened one. No matching active claim is
 
 To release a group from one member, run
 `zaxbygraph release 12 --token TOK --all-named`. This CLI option requires
-one starting issue and a nonempty token. It reads the active, trusted
-claim’s `issues=` list and checks all members before posting. If the
+one starting issue and a nonempty token. It uses the active, trusted starting
+claim’s named issues, including its `issues=` list and any other local `#N`
+references on the same claim line. It checks all members before posting. If the
 starting claim is missing, ambiguous or changes during those reads, the
 command refuses to post. It releases only members with active trusted
 claims matching that token. The starting claim supplies the group, even when
