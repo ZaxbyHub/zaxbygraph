@@ -307,7 +307,10 @@ def _start_job(
 ) -> tuple[str, bool]:
     """Reserve one writer per path. Only a launched, equivalent job can join."""
     key = str(db_path)
-    request = (host, slug, force, include_patches, tuple(numbers or ()), source)
+    # Isolated refreshes restore state after certain failures. Explicit syncs
+    # need their own failure result, even when the remaining options match.
+    isolated = getattr(sync_runner, "_isolates_refresh_failure", False)
+    request = (host, slug, force, include_patches, tuple(numbers or ()), source, isolated)
 
     def busy() -> ToolError:
         return ToolError(
@@ -556,6 +559,7 @@ def _isolated_refresh_runner(inner):
         with _BACKOFF_LOCK:
             _REFRESH_BACKOFF.pop((str(db_path), slug), None)
 
+    _runner._isolates_refresh_failure = True
     return _runner
 
 
