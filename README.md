@@ -188,10 +188,15 @@ serving a legacy in-repo DB, before `doctor --consolidate`) run
 
 The store root is `%LOCALAPPDATA%\zaxbygraph` on Windows and
 `${XDG_DATA_HOME:-~/.local/share}/zaxbygraph` elsewhere; `ZAXBYGRAPH_HOME`
-overrides it. The origin URL selects the store host. A bare `--repo OWNER/REPO`
-has no host of its own. For GitHub Enterprise, run from a checkout whose origin
-uses the fully qualified forge hostname. A hostless lookup outside a matching
-checkout defaults to `github.com`.
+overrides it.
+
+For GitHub Enterprise, run `zaxbygraph sync` **without `--repo`** from a
+checkout whose origin uses the fully qualified Enterprise hostname.
+`sync --repo OWNER/REPO` uses `github.com` as the host key even inside that
+checkout and leaves network host selection to `gh`. The resolution order
+above still determines the database path. Mixing the two forms can split
+one repository across two stores. A hostless read can use the matching
+checkout’s origin. Outside a matching checkout it defaults to `github.com`.
 
 - Public GitHub URLs, `www.github.com` and the public SSH endpoint
   `ssh.github.com` (SSH port 443 or no explicit port) share the `github.com`
