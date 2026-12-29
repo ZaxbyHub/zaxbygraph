@@ -365,8 +365,14 @@ Sampling limits how many cases are replayed. Reconciliation still enumerates
 every truth identity so it can account for held-out cases. A single context
 can grow with the store even when the number of builds stays flat. Peak RSS
 includes fixture setup and varies by platform. These measurements do not set
-a memory limit. Run `python -m pytest tests/test_eval_resource_scaling_probe.py -q -s`
-to see the counts and peak bytes on another machine.
+a memory limit. From an editable checkout, run the probe with the standard
+library test runner to see the counts and peak bytes on your machine.
+
+```bash
+python -m unittest discover -s tests -p test_eval_resource_scaling_probe.py
+```
+
+The `pytest -s` alternative in the test file requires a separate pytest install.
 
 Scale: everything here is computed at query time from the local store — a
 `similar` read measured ~0.93 s at ~4k items and extrapolates to ~2.3 s at
