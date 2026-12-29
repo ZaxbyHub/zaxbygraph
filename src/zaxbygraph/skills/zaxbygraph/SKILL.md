@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.10.0 hash=d20fec09c0db1fa41301a659b756db10fbea7ed34ebf4289db6cc230acd19b3b -->
+<!-- zaxbygraph skill-version: 0.10.0 hash=857a151e1c8a22372f32aab245426f8d1b6c3d7e77c302ba08dc5f4fc9d06b29 -->
 
 # ZaxbyGraph
 
@@ -319,8 +319,9 @@ A release ends a claim:
 ```
 
 Use `zaxbygraph release 12 --token TOK --all-named` in the CLI to follow
-one active claim’s `issues=` list. It requires one starting issue and a
-token. Only trusted, active claims with that token qualify. Check
+the starting claim’s named issues, including its `issues=` list and any other
+local `#N` references on the same claim line. It requires one starting issue and
+a token. Only trusted, active claims with that token qualify. Check
 `not_released` for skipped or failed members. Check `details.unreleased`
 for failed posts. The ordinary command releases only explicitly listed
 issues.
