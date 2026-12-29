@@ -48,6 +48,7 @@ def test_loss_count_does_not_retain_distinct_revision_keys(tmp_path):
     """Measure just the comparison, apart from fixture creation and pytest."""
     local = _store(tmp_path, "reader", "shared", "shared")
     incoming = _store(tmp_path, "writer", "shared", "unrelated")
+    small = _store(tmp_path, "small", "shared", "missing")
     with closing(sqlite3.connect(local)) as conn, conn:
         conn.executemany(
             "INSERT INTO revisions(repo, number, entity, origin, content,"
@@ -60,18 +61,26 @@ from pathlib import Path
 import sys, tracemalloc
 sys.path.insert(0, sys.argv[1])
 from zaxbygraph import snapshot
+local, incoming, small = map(Path, sys.argv[2:])
+# Exercise a match and a miss before tracing. One-time interpreter and
+# library setup is independent of how many revision keys we compare.
+warmup = snapshot._revisions_dropped(small, incoming)
 tracemalloc.start()
-lost = snapshot._revisions_dropped(Path(sys.argv[2]), Path(sys.argv[3]))
-print(lost, tracemalloc.get_traced_memory()[1])
+control = snapshot._revisions_dropped(small, incoming)
+tracemalloc.reset_peak()
+lost = snapshot._revisions_dropped(local, incoming)
+peak = tracemalloc.get_traced_memory()[1]
+print(warmup, control, lost, peak)
 """
     # A dictionary of the 50,001 keys alone needs several MiB. The ceiling
     # leaves ample room for streaming one small row and SQLite's Python glue.
     run = subprocess.run(
         [sys.executable, "-c", probe, str(Path(snap.__file__).resolve().parents[1]),
-         str(local), str(incoming)],
+         str(local), str(incoming), str(small)],
         stdout=subprocess.PIPE, check=True, timeout=60,
     )
-    dropped, peak = map(int, run.stdout.split())
+    warmup, control, dropped, peak = map(int, run.stdout.split())
+    assert (warmup, control) == (1, 1)
     assert dropped == 50_001
     assert peak < 2 * 1024 * 1024, f"retained revision keys used {peak} bytes"
     assert _contents(incoming) == ["shared", "unrelated"]
