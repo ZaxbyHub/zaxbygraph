@@ -76,6 +76,20 @@ class GitHubError(RuntimeError):
         self.status = status
         self.response_status = response_status
 
+    @property
+    def confirmed_missing_status(self) -> int | None:
+        """Return 404/410 only when classification and HTTP evidence agree.
+
+        A diagnostic can mention an issue number or a reason phrase without
+        reporting a response. Some sources only retain the labeled message.
+        """
+        if self.status not in (404, 410):
+            return None
+        response = self.response_status
+        if response is None:
+            response = _response_status(str(self))
+        return self.status if response == self.status else None
+
 
 class GitHubTransportError(GitHubError):
     """A transport-level failure (the gh subprocess could not be run or did
@@ -111,7 +125,7 @@ def _status_from_stderr(stderr: str) -> int | None:
     text = stderr.lower()
     # Digit matches are anchored: a "404"/"403" inside a larger number (an
     # issue number, a URL, a request id) must not drive classification — the
-    # 404/410 verdicts durably flip items.state. The 429 arm runs FIRST
+    # missing-item decisions require separate HTTP evidence. The 429 arm runs FIRST
     # because GitHub reports primary and secondary rate limits as HTTP 403
     # with a "rate limit" phrase: the phrase must win there or the rate
     # budget/retry machinery never engages (final critic round 1). After it,
@@ -465,7 +479,7 @@ class GhApiSource:
         try:
             data = self._api(f"repos/{self.slug}")
         except GitHubError as exc:
-            if exc.status in (404, 410):
+            if exc.confirmed_missing_status is not None:
                 return False
             raise
         return isinstance(data, dict)
@@ -487,8 +501,9 @@ class GhApiSource:
             try:
                 data = self._api(f"repos/{self.slug}/issues/{int(number)}")
             except GitHubError as exc:
-                if exc.status in (404, 410):
-                    out[int(number)] = (None, exc.status)
+                missing_status = exc.confirmed_missing_status
+                if missing_status is not None:
+                    out[int(number)] = (None, missing_status)
                     continue
                 raise
             out[int(number)] = (data if isinstance(data, dict) else None,
