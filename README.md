@@ -671,7 +671,10 @@ one starting issue and a nonempty token. It reads the active, trusted
 claim’s `issues=` list and checks all members before posting. If the
 starting claim is missing, ambiguous or changes during those reads, the
 command refuses to post. It releases only members with active trusted
-claims matching that token. `not_released` lists skipped members and
+claims matching that token. The starting claim supplies the group, even when
+a member's matching claim names a different list. Like ordinary release, this
+uses the claim window and release history even if the issue has closed or
+a PR now closes it. `not_released` lists skipped members and
 failed posts. If a post fails, exit 4 reports the completed releases in
 `details.released` and failed numbers in `details.unreleased`.
 

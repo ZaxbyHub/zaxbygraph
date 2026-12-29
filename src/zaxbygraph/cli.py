@@ -4807,7 +4807,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--config", help="Explicit [claims] TOML (highest precedence)")
     sp.add_argument(
         "--all-named", action="store_true",
-        help="Release matching active claims in one issue's named group (requires --token)",
+        help="Release active claims matching --token only on issues named by the starting claim",
     )
     sp.set_defaults(func=cmd_release)
 
