@@ -57,7 +57,7 @@ class SyncRunnerModeRegistryTests(unittest.TestCase):
                         runners[second_mode],
                     )
                 except mcp_server.ToolError as exc:
-                    self.assertEqual(exc.code, "sync_busy")
+                    self.assertEqual(exc.code_key, "sync_busy")
                 else:
                     self.fail(
                         f"{second_mode} runner joined in-flight {first_mode} runner"
