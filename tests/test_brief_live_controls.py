@@ -174,6 +174,22 @@ class LiveCheckControls(unittest.TestCase):
                 self.assertNotIn("ci_incomplete", row)
                 self.assertNotIn("reviews_truncated", row)
 
+    def test_unknown_legacy_status_count_remains_pending(self):
+        for status_count in ({}, {"total_count": False}):
+            checks = Checks([check(1, "success")])
+
+            def rest(argv, *args, **kwargs):
+                result = checks(argv, *args, **kwargs)
+                if urlsplit(argv[2]).path.endswith("/status"):
+                    result.stdout = json.dumps({
+                        "state": "pending", "statuses": [], **status_count,
+                    }).encode()
+                return result
+
+            with self.subTest(status_count=status_count):
+                state, _ = _read(rest)
+                self.assertEqual(state, "pending")
+
     def test_real_page_limit_and_failure_in_final_run(self):
         rest = Checks([check(i, "success") for i in range(101)] + [check(101, "failure")])
         state, row = _read(rest)
