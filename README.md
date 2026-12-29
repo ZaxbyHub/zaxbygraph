@@ -1350,9 +1350,10 @@ to a competing writer.
   (`zaxbygraph mcp --repo OWNER/REPO`; `--db PATH` pins the database file, not the repo), then — legacy clients
   only — the client's MCP roots, then (still legacy-only) the server cwd's git origin;
   modern (2026-07-28) requests resolve without Roots and answer
-  `input_required` when nothing pins a repo. All paths resolve to the one
-  slug-keyed store the CLI uses, so a worktree and its main checkout share one
-  graph.
+  `input_required` when nothing pins a repo. Store discovery uses the host
+  and slug. For modern MCP reads of a store synced from an Enterprise checkout,
+  select its database with the server's `--db PATH` option. Worktrees with the
+  same origin use the same host and slug.
 - **Staleness**: when a read answers and `freshness.age_s` exceeds the
   threshold (`--stale-seconds`, default 900, env
   `ZAXBYGRAPH_MCP_STALE_SECONDS`), the answer still comes from current data
