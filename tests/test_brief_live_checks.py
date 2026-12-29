@@ -63,7 +63,7 @@ class Rest:
         elif route == f"repos/{REPO}/pulls/{PR}":
             data = {"head": {"sha": SHA}}
         elif route == f"repos/{REPO}/commits/{SHA}/status":
-            data = {"state": self.status, "statuses": []}
+            data = {"state": self.status, "statuses": [], "total_count": 0}
         elif route == f"repos/{REPO}/commits/{SHA}/check-runs":
             data = {"total_count": len(self.runs), "check_runs": self.page(self.runs, query)}
         elif route == f"repos/{REPO}/pulls/{PR}/reviews":
