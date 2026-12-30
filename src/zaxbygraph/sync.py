@@ -455,6 +455,7 @@ def _details_complete(
     children_complete: dict | None,
     flags: dict | None,
     partial_observation: bool,
+    recorded: bool = False,
 ) -> int:
     """Normalize the skip memory's completeness flag (issue #229 PC-4).
 
@@ -462,7 +463,15 @@ def _details_complete(
     (sync.py marks a successful per-item REST fetch), not by failure, so it
     counts complete. Only a genuine source-flagged truncation / incomplete
     marker, a partial observation, or a non-REST degradation keeps the item
-    incomplete (0), never skipped."""
+    incomplete (0), never skipped.
+
+    `recorded` marks an observation whose children came from a recorded bundle
+    (a replay sidecar carrying a children_complete map). A recorded False is
+    the bundle's recorded completeness — for a pre-#25 legacy bundle that map
+    is the fail-closed all-False sentinel, i.e. completeness is UNKNOWN, not a
+    successful live fetch. So a recorded unflagged False stays incomplete and
+    is re-fetched on resume; only a proven successful direct-REST observation
+    normalizes to complete."""
     if partial_observation:
         return 0
     flags = flags or {}
@@ -476,6 +485,11 @@ def _details_complete(
         if children_complete.get(section):
             continue
         if list_raw.get(section + "_incomplete") or flags.get(section + "_incomplete"):
+            return 0
+        if recorded:
+            # A recorded bundle's False is recorded completeness (unknown for a
+            # legacy all-False sentinel), not a successful live fetch: fail
+            # closed so the observation is re-fetched, never wrongly skipped.
             return 0
         # False without a flag is provenance: a successful per-item fetch.
     # A short, unproven, union-only, or capped file inventory cannot establish
@@ -539,10 +553,12 @@ def _record_attempt_item(
     partial_observation: bool,
     bulk_children: bool,
     include_patches: bool,
+    recorded: bool = False,
 ) -> None:
     """Upsert the skip memory for one observation (issue #229). A NULL attempt
     writes nothing (PC-2): the row never satisfies an attempt match, so it
-    never causes a skip."""
+    never causes a skip. `recorded` marks a replay-bundle observation whose
+    children_complete map is recorded provenance, not a live REST fetch (PC-4)."""
     if attempt is None:
         return
     conn.execute(
@@ -561,7 +577,9 @@ def _record_attempt_item(
         (
             repo, number, attempt, occurrence,
             list_raw.get("updated_at"),
-            _details_complete(list_raw, children_complete, flags, partial_observation),
+            _details_complete(
+                list_raw, children_complete, flags, partial_observation, recorded
+            ),
             1 if bulk_children else 0,
             1 if include_patches else 0,
             utcnow(),
@@ -3036,6 +3054,11 @@ def sync_repo(
                                 bool(partial_observation),
                                 isinstance(provided_map.get(number), dict),
                                 include_patches,
+                                # A replay-bundle observation carries recorded
+                                # children_complete provenance, not a live REST
+                                # fetch, so its False must not normalize to
+                                # complete (issue #229 PC-4).
+                                recorded=is_replay,
                             )
                             conn.commit()
                         except BaseException:

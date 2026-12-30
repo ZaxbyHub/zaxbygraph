@@ -46,6 +46,7 @@ from zaxbygraph.sync import sync_repo
 
 from fixtures import REPO, FakeGitHubSource, issue, pull, pr_file, review, comment, ts
 from fixtures_bulk import PageShapedBulkSource, add_page_prs
+from replay import _RECORDED_COMPLETENESS_KEYS
 
 
 class RecordingDetailSource(FakeGitHubSource):
@@ -222,6 +223,22 @@ class DeletingResumeSource(RecordingDetailSource):
     def check_deleted(self, numbers) -> dict[int, str]:
         self.check_deleted_calls += 1
         return {n: self.deletions[n] for n in numbers if n in self.deletions}
+
+
+class LegacyReplaySource(RecordingDetailSource):
+    """A source whose bulk children call returns a LEGACY recorded bundle: a
+    children_complete map that is all-False (the pre-#25 fail-closed sentinel,
+    completeness UNKNOWN) and NO section payloads. sync marks such an
+    observation is_replay, so the skip memory must treat its False as recorded
+    provenance, not a successful live REST fetch (issue #229 PC-4)."""
+
+    def fetch_children(self, items) -> dict[int, dict]:
+        return {
+            int(rec["number"]): {
+                "children_complete": {k: False for k in _RECORDED_COMPLETENESS_KEYS},
+            }
+            for rec in items
+        }
 
 
 def _open_store():
@@ -463,6 +480,53 @@ def _scenario_occurrence_identity() -> None:
         td.cleanup()
 
 
+def _scenario_occurrence_equal_timestamp() -> None:
+    """PC-5 equal-timestamp control: two observations of the SAME number with
+    the SAME updated_at but different children. The later-timestamp duplicate
+    in _scenario_occurrence_identity cannot kill an occurrence-dropping mutant
+    (a number-only lookup sees the updated_at mismatch and re-fetches anyway).
+    Here the timestamps are EQUAL, so a number-only lookup finds the completed
+    first observation and would wrongly skip the distinct second one. The
+    occurrence-specific skip memory must fetch the second observation."""
+    td, conn = _open_store()
+    try:
+        src = OccurrenceSource()
+        _seed(src, 3)
+        # Duplicate observation of number 2: SAME number AND SAME updated_at,
+        # a distinct comment set, delivered last (a later delivery ordinal).
+        dup = deepcopy(src.issues[2])
+        dup["updated_at"] = src.issues[2]["updated_at"]
+        src.issue_comments[2] = src.issue_comments[2] + [
+            comment(99_002, "equal-timestamp second observation")
+        ]
+        dup["comments"] = len(src.issue_comments[2])
+        src.duplicate = dup
+        # Run 1: interrupt after 4 detail calls (items 1,2,3 ingest; the
+        # duplicate, delivered 5th, is unobserved).
+        src.fail_after_calls = 4
+        _expect_interrupted(conn, src)
+        assert _pending(conn) == 1
+
+        src.fail_after_calls = None
+        src.detail_calls = []
+        src.detail_count = 0
+        sync_repo(conn, src, REPO)
+        calls = src.detail_calls
+        # The first observation of number 2 is persisted complete -> skipped.
+        # The equal-timestamp duplicate is a distinct occurrence and must be
+        # fetched; a number-only (occurrence-dropping) lookup would skip it.
+        assert calls.count(2) == 1, (
+            f"number 2 must be fetched exactly once (the equal-timestamp "
+            f"second observation); got {calls}"
+        )
+        assert 1 not in calls and 3 not in calls, (
+            f"completed items 1 and 3 must be skipped; got {calls}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
 def _scenario_profile_drift() -> None:
     """PC-6: a changed bulk/patch profile re-fetches an item the SAME attempt
     completed under a different profile. Run 1 ingests all items under the
@@ -691,6 +755,57 @@ def _scenario_torn_capped_refetch() -> None:
         td.cleanup()
 
 
+def _scenario_legacy_replay_refetch() -> None:
+    """PC-4: a LEGACY replay bundle (the pre-#25 all-False children_complete
+    sentinel, completeness UNKNOWN) must persist details_complete=0, not be
+    certified complete, so a resume re-ingests it instead of skipping an
+    observation whose completeness is unknown. A live REST observation is the
+    only provenance that normalizes a False to complete."""
+    from zaxbygraph import sync as _sync
+
+    td, conn = _open_store()
+    real_ingest = _sync.ingest_item
+    ingested: list[int] = []
+
+    def counting_ingest(*args, **kwargs):
+        result = real_ingest(*args, **kwargs)
+        row = args[2] if len(args) > 2 else kwargs.get("row")
+        if isinstance(row, dict) and row.get("number") is not None:
+            ingested.append(int(row["number"]))
+        return result
+
+    try:
+        src = LegacyReplaySource()
+        _seed(src, 2)
+        # Run 1: ingest the legacy replay bundle, interrupt BEFORE finish so
+        # the attempt stays live and the skip row persists.
+        src.fail_releases = True
+        _sync.ingest_item = counting_ingest
+        _expect_interrupted(conn, src)
+        assert _pending(conn) == 1
+        row = conn.execute(
+            "SELECT details_complete FROM sync_attempt_items"
+            " WHERE repo = ? AND number = 1",
+            (REPO,),
+        ).fetchone()
+        assert row is not None and row[0] == 0, (
+            f"a legacy replay bundle must persist details_complete=0, not be "
+            f"certified complete; got {row}"
+        )
+        # Resume: the incomplete row must NOT skip the item; it is re-ingested.
+        src.fail_releases = False
+        ingested.clear()
+        sync_repo(conn, src, REPO)
+        assert 1 in ingested, (
+            f"a legacy replay observation must be re-ingested on resume, not "
+            f"skipped; ingested={ingested}"
+        )
+    finally:
+        _sync.ingest_item = real_ingest
+        conn.close()
+        td.cleanup()
+
+
 def _scenario_skip_and_deletion() -> None:
     """PC-8: a resumed attempt skips a completed item AND still derives
     another item's deletion in the same run."""
@@ -815,6 +930,27 @@ def _scenario_upgrade_v15_to_v16() -> None:
             "SELECT number FROM items WHERE repo = ? ORDER BY number", (REPO,)
         ).fetchall()]
         assert after == before, f"upgrade lost rows: {before} -> {after}"
+        # PC-9: the migrated v16 schema must EQUAL a fresh v16 schema for the
+        # three v16 objects (table DDL + ordered column sets), not merely
+        # contain them — a migration that drifted from schema.sql would pass a
+        # presence-only check.
+        td_fresh, conn_fresh = _open_store()
+        try:
+            def _v16_signature(c):
+                return (
+                    c.execute(
+                        "SELECT sql FROM sqlite_master"
+                        " WHERE type = 'table' AND name = 'sync_attempt_items'"
+                    ).fetchone()[0],
+                    tuple(r[1] for r in c.execute("PRAGMA table_info(sync_state)")),
+                    tuple(r[1] for r in c.execute("PRAGMA table_info(sync_pending)")),
+                )
+            assert _v16_signature(conn) == _v16_signature(conn_fresh), (
+                "migrated v16 schema must equal a fresh v16 schema"
+            )
+        finally:
+            conn_fresh.close()
+            td_fresh.cleanup()
         # Safe first resume: the upgraded store has a NULL attempt and a
         # pending obligation, so the next FULL sync starts a fresh attempt
         # and re-fetches once (recording attempt rows), then a second resume
@@ -832,6 +968,47 @@ def _scenario_upgrade_v15_to_v16() -> None:
             (REPO,),
         ).fetchall()
         assert len(rows) == 3, f"v16 full sync must record attempt rows; got {rows}"
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_legacy_ordinal() -> None:
+    """PC-9 legacy ordinal: a torn pending row whose torn_occurrence is NULL
+    (a tear that predated the column) resolves to the RESERVED occurrence 0,
+    which no listing delivery consults, so the item is re-fetched rather than
+    wrongly skipped at a guessed ordinal."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 3)
+        # Tear item 3 normally (pull newer than the listing row).
+        src.issues[3]["pull_request"] = {"url": "x"}
+        src.pulls[3] = pull(3, changed_files=0)
+        src.issues[3]["updated_at"] = ts(10)
+        src.pulls[3]["updated_at"] = ts(900_000)
+        sync_repo(conn, src, REPO)  # item 3 tears -> pending torn
+        # NULL its torn_occurrence to simulate a pre-v16 pending row.
+        conn.execute(
+            "UPDATE sync_pending SET torn_occurrence = NULL"
+            " WHERE repo = ? AND number = 3 AND reason = 'torn'",
+            (REPO,),
+        )
+        conn.commit()
+        # The listing row catches up so the retry resolves the tear; fail the
+        # releases fetch so the attempt stays live for the assertion.
+        src.issues[3]["updated_at"] = ts(900_001)
+        src.fail_releases = True
+        src.detail_calls = []
+        _expect_interrupted(conn, src)
+        row = conn.execute(
+            "SELECT occurrence FROM sync_attempt_items"
+            " WHERE repo = ? AND number = 3 AND occurrence = 0",
+            (REPO,),
+        ).fetchone()
+        assert row is not None, (
+            "a NULL torn ordinal must record at reserved occurrence 0"
+        )
     finally:
         conn.close()
         td.cleanup()
@@ -892,10 +1069,13 @@ def test_skips_completed() -> None:
     _scenario_bulk_mixed_page()
     _scenario_bulk_fully_covered()
     _scenario_occurrence_identity()
+    _scenario_occurrence_equal_timestamp()
     _scenario_profile_drift()
     _scenario_torn_retry()
     _scenario_skip_and_deletion()
     _scenario_upgrade_v15_to_v16()
+    _scenario_legacy_ordinal()
     _scenario_capped_inventory_refetch()
     _scenario_torn_partial_refetch()
     _scenario_torn_capped_refetch()
+    _scenario_legacy_replay_refetch()
