@@ -1795,6 +1795,7 @@ def _retry_torn_pending(
         ):
             continue  # still torn: stays pending
         conn.execute("BEGIN IMMEDIATE")
+        _bundle_offset = None
         try:
             ingest_partial = change_tracking.run_tracked(conn, lambda: ingest_item(
                 conn, repo, row,
@@ -1843,20 +1844,29 @@ def _retry_torn_pending(
                 row, children_complete, flags, bool(ingest_partial),
                 False, include_patches,
             )
+            # The append-mode TextIOWrapper accepts its tell() cookie as a
+            # truncate size, so rollback removes only this flushed bundle.
+            _bundle_offset = jsonl_handle.tell() if jsonl_handle is not None else None
+            _write_item_bundle(
+                jsonl_handle, n, row, pull_raw,
+                issue_comments, review_comments, reviews, files, timeline,
+                links, links_incomplete, pr_commits, children_complete,
+                include_patches=include_patches,
+            )
             conn.commit()
         except BaseException:
             conn.rollback()
+            if jsonl_handle is not None and _bundle_offset is not None:
+                try:
+                    jsonl_handle.truncate(_bundle_offset)
+                    jsonl_handle.flush()
+                except OSError:
+                    pass
             raise
         # A resolved torn item is as stored as any listing-ingested item,
         # so it records the same replayable bundle (PR #76 review PRR-011:
         # without it events.jsonl omits a row the store contains and replay
         # cannot reproduce the corpus).
-        _write_item_bundle(
-            jsonl_handle, n, row, pull_raw,
-            issue_comments, review_comments, reviews, files, timeline,
-            links, links_incomplete, pr_commits, children_complete,
-            include_patches=include_patches,
-        )
         clear_pending(conn, repo, [n], "torn")
         seen_numbers.add(n)
         ingested += 1
@@ -2646,13 +2656,14 @@ def sync_repo(
                             advance_page = getattr(source, "advance_page", None)
                             if callable(advance_page):
                                 advance_page()
-                        if (
-                            uncovered_batch
-                            and not _batch_fully_covered(
-                                uncovered_batch, ingested_versions, ingested_numbers,
-                                prev_pass_counts,
-                            )
+                        if uncovered_batch and _batch_fully_covered(
+                            uncovered_batch, ingested_versions, ingested_numbers,
+                            prev_pass_counts,
                         ):
+                            advance_page = getattr(source, "advance_page", None)
+                            if callable(advance_page):
+                                advance_page()
+                        elif uncovered_batch:
                             try:
                                 provided_map = _retry_required_read(fetch, uncovered_batch) or {}
                             except GitHubError as exc:
@@ -2951,6 +2962,7 @@ def sync_repo(
                                 continue
 
                         conn.execute("BEGIN IMMEDIATE")
+                        _bundle_offset = None
                         try:
                             partial_observation = change_tracking.run_tracked(conn, lambda: ingest_item(
                                 conn,
@@ -3083,6 +3095,7 @@ def sync_repo(
                             # ordinal; an out-of-band targeted refresh keys it
                             # at the reserved occurrence 0, which no listing
                             # delivery consults.
+                            _bundle_offset = None
                             _record_attempt_item(
                                 conn, repo, current_attempt, number,
                                 0 if target_numbers is not None else occurrence,
@@ -3096,6 +3109,9 @@ def sync_repo(
                                 # complete (issue #229 PC-4).
                                 recorded=is_replay,
                             )
+                            # This is the last JSONL write before commit; the
+                            # append-mode TextIOWrapper can truncate to its cookie.
+                            _bundle_offset = jsonl_handle.tell() if jsonl_handle is not None else None
                             _write_item_bundle(
                                 jsonl_handle, number, list_raw, pull_raw,
                                 issue_comments, review_comments, reviews, files,
@@ -3105,6 +3121,12 @@ def sync_repo(
                             conn.commit()
                         except BaseException:
                             conn.rollback()
+                            if jsonl_handle is not None and _bundle_offset is not None:
+                                try:
+                                    jsonl_handle.truncate(_bundle_offset)
+                                    jsonl_handle.flush()
+                                except OSError:
+                                    pass
                             raise
                         if target_numbers is not None:
                             target_observed.add(number)

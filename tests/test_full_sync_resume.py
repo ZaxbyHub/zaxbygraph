@@ -1309,6 +1309,182 @@ def _scenario_bundle_write_failure_recoverable() -> None:
         td.cleanup()
 
 
+def _scenario_torn_bundle_failure_recoverable() -> None:
+    import json
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 3)
+        src.issues[3]["pull_request"] = {"url": "x"}
+        src.pulls[3] = pull(3, changed_files=0)
+        src.issues[3]["updated_at"] = ts(10)
+        src.pulls[3]["updated_at"] = ts(900_000)
+        events_dir = root / "jsonl"
+        sync_repo(conn, src, REPO, jsonl_path=events_dir)
+        assert conn.execute(
+            "SELECT 1 FROM sync_pending WHERE repo = ? AND number = 3 AND reason = 'torn'",
+            (REPO,),
+        ).fetchone() is not None
+
+        src.issues[3]["updated_at"] = ts(900_001)
+        src.fail_releases = True
+        real_writer = sync_mod._write_item_bundle
+        def raising_writer(handle, number, *args, **kwargs):
+            if int(number) == 3:
+                raise RuntimeError("torn bundle write fails")
+            return real_writer(handle, number, *args, **kwargs)
+        sync_mod._write_item_bundle = raising_writer
+        try:
+            try:
+                sync_repo(conn, src, REPO, jsonl_path=events_dir)
+            except RuntimeError as exc:
+                assert "torn bundle" in str(exc)
+            else:
+                raise AssertionError("torn bundle failure must stop run")
+        finally:
+            sync_mod._write_item_bundle = real_writer
+
+        memo = conn.execute(
+            "SELECT 1 FROM sync_attempt_items WHERE repo = ? AND number = 3",
+            (REPO,),
+        ).fetchone()
+        assert memo is None, "failed torn bundle must roll back its skip memo"
+        events = events_dir / "events.jsonl"
+        bundles = [json.loads(line)["payload"]["number"]
+                   for line in events.read_text(encoding="utf-8").splitlines()]
+        assert 3 not in bundles, f"failed torn retry left an orphan bundle: {bundles}"
+
+        src.fail_releases = False
+        src.detail_calls = []
+        sync_repo(conn, src, REPO, jsonl_path=events_dir)
+        assert 3 in src.detail_calls, "rolled-back torn memo must re-fetch item 3"
+        bundles = [json.loads(line)["payload"]["number"]
+                   for line in events.read_text(encoding="utf-8").splitlines()]
+        assert 3 in bundles, f"recovered torn item bundle missing: {bundles}"
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_commit_failure_removes_bundle() -> None:
+    import json
+    from zaxbygraph import sync as sync_mod
+
+    class FailBundleCommit:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.fail_next_commit = False
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        def commit(self):
+            if self.fail_next_commit:
+                self.fail_next_commit = False
+                raise RuntimeError("database commit fails")
+            return self.wrapped.commit()
+
+    td, raw_conn = _open_store()
+    root = Path(td.name)
+    conn = FailBundleCommit(raw_conn)
+    try:
+        src = RecordingDetailSource()
+        src.add_pr(issue(1, title="one", kind="pr"), pull(1))
+        events_dir = root / "jsonl"
+        real_writer = sync_mod._write_item_bundle
+        def arm_commit(handle, number, *args, **kwargs):
+            result = real_writer(handle, number, *args, **kwargs)
+            if int(number) == 1:
+                conn.fail_next_commit = True
+            return result
+        sync_mod._write_item_bundle = arm_commit
+        try:
+            try:
+                sync_repo(conn, src, REPO, jsonl_path=events_dir)
+            except RuntimeError as exc:
+                assert "commit fails" in str(exc)
+            else:
+                raise AssertionError("armed database commit must fail")
+        finally:
+            sync_mod._write_item_bundle = real_writer
+
+        events = events_dir / "events.jsonl"
+        bundles = [json.loads(line)["payload"]["number"]
+                   for line in events.read_text(encoding="utf-8").splitlines()]
+        assert 1 not in bundles, f"failed commit left an orphan bundle: {bundles}"
+        assert raw_conn.execute(
+            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone() is None, "failed item transaction must not remain stored"
+
+        src.detail_calls = []
+        sync_repo(raw_conn, src, REPO, jsonl_path=events_dir)
+        assert 1 in src.detail_calls, "resume must re-fetch the uncommitted item"
+        bundles = [json.loads(line)["payload"]["number"]
+                   for line in events.read_text(encoding="utf-8").splitlines()]
+        assert 1 in bundles, f"resume did not write the committed bundle: {bundles}"
+    finally:
+        raw_conn.close()
+        td.cleanup()
+
+
+def _scenario_replay_fully_covered_cursor() -> None:
+    """A multi-pass replay page suppressed by _batch_fully_covered must not
+    leave its children cursor queued for the next listing page."""
+    import json
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    try:
+        def bundle(number, title, updated_at, body):
+            return {"resource": "item_bundle", "payload": {
+                "number": number,
+                "item": issue(number, title=title, updated_at=updated_at),
+                "pull": None, "issue_comments": [comment(91000 + number, body)],
+                "review_comments": [], "reviews": [], "files": [],
+                "timeline": None, "links": None, "links_incomplete": None,
+                "pr_commits": None,
+                "children_complete": {k: True for k in _RECORDED_COMPLETENESS_KEYS},
+                "gone": False, "gone_status": None}}
+        events = root / "events.jsonl"
+        events.write_text("".join(json.dumps(rec) + "\n" for rec in (
+            bundle(1, "one-page-a", ts(10), "A1"),
+            bundle(1, "one-page-a-later", ts(20), "A2"),
+            bundle(2, "two-page-b", ts(30), "B"),
+        )), encoding="utf-8")
+        replay = JsonlReplaySource(events)
+        covered_calls = []
+        real_covered = sync_mod._batch_fully_covered
+        def observe_covered(batch, *args):
+            result = real_covered(batch, *args)
+            if result:
+                covered_calls.append([row.get("number") for row in batch])
+            return result
+        sync_mod._batch_fully_covered = observe_covered
+        served = []
+        real_fetch = replay.fetch_children
+        def record_fetch(items):
+            response = real_fetch(items)
+            served.append({n: [c.get("body") for c in data.get("issue_comments", [])]
+                           for n, data in response.items()})
+            return response
+        replay.fetch_children = record_fetch
+        try:
+            sync_repo(conn, replay, REPO)
+        finally:
+            sync_mod._batch_fully_covered = real_covered
+        assert covered_calls, "test must drive the _batch_fully_covered no-fetch branch"
+        assert len(served) >= 2 and served[-1].get(2) == ["B"], (
+            f"page cursor must stay aligned after the suppressed page; got {served}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
 def _scenario_dropped_section_refetch() -> None:
     class DropTimelineSource(PageShapedBulkSource):
         def __init__(self):
@@ -1390,4 +1566,7 @@ def test_skips_completed() -> None:
     _scenario_stale_deleted_refetch()
     _scenario_replay_covered_page_cursor()
     _scenario_bundle_write_failure_recoverable()
+    _scenario_torn_bundle_failure_recoverable()
+    _scenario_commit_failure_removes_bundle()
+    _scenario_replay_fully_covered_cursor()
     _scenario_dropped_section_refetch()
