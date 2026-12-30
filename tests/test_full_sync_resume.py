@@ -464,28 +464,72 @@ def _scenario_occurrence_identity() -> None:
 
 
 def _scenario_profile_drift() -> None:
-    """PC-6: a changed bulk/patch profile re-fetches an item the attempt
-    completed under a different profile."""
+    """PC-6: a changed bulk/patch profile re-fetches an item the SAME attempt
+    completed under a different profile. Run 1 ingests all items under the
+    bulk profile and interrupts BEFORE finish (releases failure), so the
+    attempt stays live and its rows persist bulk_children=1. The resume drops
+    the bulk path (bulk_children=0): every persisted row's profile differs, so
+    none may skip and each item is re-fetched through the per-item REST path."""
+
+    class DriftSource(BulkInterruptSource):
+        """Records which numbers the per-item REST fallback actually serves."""
+
+        def __init__(self) -> None:
+            super().__init__(fail_on_call=None, fail_releases=True)
+            self.fallback_numbers: list[int] = []
+
+        def _fb(self, number: int) -> int:
+            self.fallback_numbers.append(int(number))
+            return int(number)
+
+        def get_pull(self, number: int) -> dict:
+            self._fb(number)
+            return super().get_pull(number)
+
+        def list_issue_comments(self, number: int) -> list[dict]:
+            self._fb(number)
+            return super().list_issue_comments(number)
+
+        def list_reviews(self, number: int) -> list[dict]:
+            self._fb(number)
+            return super().list_reviews(number)
+
+        def list_review_comments(self, number: int) -> list[dict]:
+            self._fb(number)
+            return super().list_review_comments(number)
+
+        def list_pr_files(self, number: int) -> list[dict]:
+            self._fb(number)
+            return super().list_pr_files(number)
+
     td, conn = _open_store()
     try:
-        src = PageShapedBulkSource()
+        src = DriftSource()
         add_page_prs(src, 6)
-        sync_repo(conn, src, REPO)  # completes all 6 under the bulk profile
-        conn.execute(
-            "UPDATE sync_state SET full_sync_pending = 1 WHERE repo = ?", (REPO,)
+        _expect_interrupted(conn, src)
+        assert _pending(conn) == 1, "the interrupted full sync must stay pending"
+        rows = conn.execute(
+            "SELECT COUNT(*) FROM sync_attempt_items"
+            " WHERE repo = ? AND bulk_children = 1",
+            (REPO,),
+        ).fetchone()[0]
+        assert rows == 6, (
+            f"run 1 must persist 6 bulk_children=1 attempt rows; got {rows}"
         )
-        conn.commit()
-        src.fetch_children_calls = []
-        # Resume WITHOUT bulk children (shadow fetch_children with None) so the
-        # producing profile differs: the persisted rows were bulk_children=1,
-        # the resume is bulk_children=0, so every row must be re-fetched.
+        # Resume WITHOUT the bulk path: the producing profile (bulk_children=1)
+        # differs from the resume profile (bulk_children=0), so the attempt's
+        # persisted rows must not skip — every item is re-fetched per item.
+        src.fail_releases = False
         src.fetch_children = None  # type: ignore[assignment]
+        src.fallback_calls = 0
+        src.fetch_children_calls = []
+        src.fallback_numbers = []
         sync_repo(conn, src, REPO)
-        # With no bulk path and per-item fallback, each item is re-fetched.
-        assert src.fallback_calls >= 6, (
-            f"a profile-drifted resume must re-fetch all items;"
-            f" got {src.fallback_calls} fallback calls"
+        assert sorted(set(src.fallback_numbers)) == [1, 2, 3, 4, 5, 6], (
+            f"a profile-drifted resume must re-fetch every item;"
+            f" got numbers {sorted(set(src.fallback_numbers))}"
         )
+        assert _pending(conn) == 0, "the resumed run must clear full_sync_pending"
     finally:
         conn.close()
         td.cleanup()
@@ -574,7 +618,10 @@ def _scenario_skip_and_deletion() -> None:
 
 
 def _scenario_upgrade_v15_to_v16() -> None:
-    """PC-9: the schema is v16 and a full sync writes attempt rows."""
+    """PC-9: a genuine v15 store upgrades to v16 (table + columns appear,
+    existing rows intact), and a pre-v16 store keeps current behavior with a
+    safe first resume after upgrade (NULL attempt => fresh attempt =>
+    re-fetch once, then skip)."""
     from zaxbygraph.db import SCHEMA_VERSION, CURRENT_USER_VERSION
 
     assert SCHEMA_VERSION == "16" and CURRENT_USER_VERSION == 16, (
@@ -583,24 +630,134 @@ def _scenario_upgrade_v15_to_v16() -> None:
     )
     td, conn = _open_store()
     try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
-        assert "full_sync_attempt" in cols, "sync_state.full_sync_attempt missing"
-        pend = {r[1] for r in conn.execute("PRAGMA table_info(sync_pending)")}
-        assert "torn_occurrence" in pend, "sync_pending.torn_occurrence missing"
+        # Build a populated v16 store, then roll it back to a genuine v15
+        # shape (drop the three v16 additions, stamp user_version=15) so the
+        # migration below is a real v15->v16 upgrade, not a fresh create.
+        src = RecordingDetailSource()
+        _seed(src, 3)
+        sync_repo(conn, src, REPO)
+        before = [int(r[0]) for r in conn.execute(
+            "SELECT number FROM items WHERE repo = ? ORDER BY number", (REPO,)
+        ).fetchall()]
+        assert before == [1, 2, 3], before
+        conn.execute("DROP TABLE sync_attempt_items")
+        # full_sync_attempt is the LAST column of sync_state, and SQLite's
+        # DROP COLUMN cannot remove a trailing column here ("incomplete
+        # input"), so rebuild the table at its genuine v15 shape (the same
+        # 15 columns the base schema carries) and copy the rows across.
+        conn.execute("ALTER TABLE sync_state RENAME TO _sync_state_v15")
+        conn.execute(
+            "CREATE TABLE sync_state ("
+            " repo TEXT PRIMARY KEY,"
+            " issues_since TEXT, last_full_sync_at TEXT, last_incr_sync_at TEXT,"
+            " last_error TEXT, item_count INTEGER NOT NULL DEFAULT 0,"
+            " comment_count INTEGER NOT NULL DEFAULT 0,"
+            " edge_count INTEGER NOT NULL DEFAULT 0,"
+            " include_patches INTEGER NOT NULL DEFAULT 0,"
+            " full_sync_pending INTEGER NOT NULL DEFAULT 0,"
+            " rate_limit_remaining INTEGER, rate_limit_reset_at TEXT,"
+            " fetch_source TEXT, listing_floor TEXT,"
+            " listing_floor_active INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute(
+            "INSERT INTO sync_state ("
+            " repo, issues_since, last_full_sync_at, last_incr_sync_at,"
+            " last_error, item_count, comment_count, edge_count,"
+            " include_patches, full_sync_pending, rate_limit_remaining,"
+            " rate_limit_reset_at, fetch_source, listing_floor,"
+            " listing_floor_active)"
+            " SELECT repo, issues_since, last_full_sync_at, last_incr_sync_at,"
+            " last_error, item_count, comment_count, edge_count,"
+            " include_patches, full_sync_pending, rate_limit_remaining,"
+            " rate_limit_reset_at, fetch_source, listing_floor,"
+            " listing_floor_active FROM _sync_state_v15"
+        )
+        conn.execute("DROP TABLE _sync_state_v15")
+        conn.execute("ALTER TABLE sync_pending DROP COLUMN torn_occurrence")
+        conn.execute("PRAGMA user_version = 15")
+        conn.commit()
         tables = {
             r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-        assert "sync_attempt_items" in tables, "sync_attempt_items table missing"
-        # A full sync under v16 writes attempt rows.
-        src = RecordingDetailSource()
-        _seed(src, 2)
-        sync_repo(conn, src, REPO)
+        assert "sync_attempt_items" not in tables
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
+        assert "full_sync_attempt" not in cols
+        # Re-open: init_schema migrates the genuine v15 store to v16.
+        init_schema(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
+        tables = {
+            r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "sync_attempt_items" in tables, "upgrade must create the table"
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
+        assert "full_sync_attempt" in cols, "upgrade must add the column"
+        pend = {r[1] for r in conn.execute("PRAGMA table_info(sync_pending)")}
+        assert "torn_occurrence" in pend, "upgrade must add the column"
+        # Existing rows are intact across the upgrade.
+        after = [int(r[0]) for r in conn.execute(
+            "SELECT number FROM items WHERE repo = ? ORDER BY number", (REPO,)
+        ).fetchall()]
+        assert after == before, f"upgrade lost rows: {before} -> {after}"
+        # Safe first resume: the upgraded store has a NULL attempt and a
+        # pending obligation, so the next FULL sync starts a fresh attempt
+        # and re-fetches once (recording attempt rows), then a second resume
+        # skips.
+        conn.execute(
+            "UPDATE sync_state SET full_sync_pending = 1 WHERE repo = ?",
+            (REPO,),
+        )
+        conn.commit()
+        src2 = RecordingDetailSource()
+        _seed(src2, 3)
+        sync_repo(conn, src2, REPO)  # fresh attempt, re-fetches all 3
         rows = conn.execute(
-            "SELECT number, attempt FROM sync_attempt_items WHERE repo = ?", (REPO,)
+            "SELECT number, attempt FROM sync_attempt_items WHERE repo = ?",
+            (REPO,),
         ).fetchall()
-        assert len(rows) == 2, f"v16 full sync must record attempt rows; got {rows}"
+        assert len(rows) == 3, f"v16 full sync must record attempt rows; got {rows}"
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_capped_inventory_refetch() -> None:
+    """R1: a PR whose file inventory hits GitHub's 3000-file cap is a genuine
+    degradation, so the attempt persists it incomplete and a resumed full sync
+    re-fetches it instead of skipping. One PR with 3000 files, interrupted
+    before finish (the attempt stays live), resumed under the SAME profile: the
+    capped row must not skip, so the bulk children call still covers it."""
+    td, conn = _open_store()
+    try:
+        src = BulkInterruptSource(fail_on_call=None, fail_releases=True)
+        src.add_pr(
+            issue(1, title="big", kind="pr", updated_at=ts(100)),
+            pull(1, changed_files=3000),
+            files=[pr_file(f"src/f{i}.py") for i in range(3000)],
+        )
+        _expect_interrupted(conn, src)
+        assert _pending(conn) == 1, "the interrupted full sync must stay pending"
+        row = conn.execute(
+            "SELECT details_complete FROM sync_attempt_items"
+            " WHERE repo = ? AND number = 1",
+            (REPO,),
+        ).fetchone()
+        assert row is not None and row[0] == 0, (
+            f"a capped inventory must persist details_complete=0; got {row}"
+        )
+        # Resume under the SAME profile: the capped row is incomplete, so it
+        # must not skip — the bulk children call still covers it.
+        src.fail_releases = False
+        src.fetch_children_calls = []
+        sync_repo(conn, src, REPO)
+        assert src.fetch_children_calls == [1], (
+            f"a capped-inventory resume must re-fetch the item;"
+            f" got batch sizes {src.fetch_children_calls}"
+        )
+        assert _pending(conn) == 0, "the resumed run must clear full_sync_pending"
     finally:
         conn.close()
         td.cleanup()
@@ -626,3 +783,4 @@ def test_skips_completed() -> None:
     _scenario_torn_retry()
     _scenario_skip_and_deletion()
     _scenario_upgrade_v15_to_v16()
+    _scenario_capped_inventory_refetch()

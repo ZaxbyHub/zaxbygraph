@@ -478,7 +478,14 @@ def _details_complete(
         if list_raw.get(section + "_incomplete") or flags.get(section + "_incomplete"):
             return 0
         # False without a flag is provenance: a successful per-item fetch.
-    if flags.get("files_union_only"):
+    # A short, unproven, union-only, or capped file inventory cannot establish
+    # removal, so it is a genuine degradation and must be re-fetched on resume
+    # (issue #229 R1). The resolver writes files_union_only into the
+    # completeness map (not flags); the 3000-file cap is flagged at the record
+    # point. Either marker keeps the item incomplete.
+    if children_complete.get("files_union_only"):
+        return 0
+    if flags.get("files_capped"):
         return 0
     for flag in ("timeline_incomplete", "pr_commits_incomplete",
                  "closing_refs_incomplete"):
@@ -3004,6 +3011,10 @@ def sync_repo(
                                     str(number),
                                     note="truncated at GitHub 3000-file cap",
                                 )
+                                # Issue #229 R1: a capped inventory is truncated,
+                                # so it must persist as incomplete and be
+                                # re-fetched on resume, never skipped.
+                                flags["files_capped"] = True
                             # Issue #229: record the attempt's skip memory for
                             # this observation, atomically with the ingest. A
                             # listing delivery keys the row at its delivery
