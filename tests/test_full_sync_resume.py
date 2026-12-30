@@ -46,7 +46,7 @@ from zaxbygraph.sync import sync_repo
 
 from fixtures import REPO, FakeGitHubSource, issue, pull, pr_file, review, comment, ts
 from fixtures_bulk import PageShapedBulkSource, add_page_prs
-from replay import _RECORDED_COMPLETENESS_KEYS
+from replay import JsonlReplaySource, _RECORDED_COMPLETENESS_KEYS
 
 
 class RecordingDetailSource(FakeGitHubSource):
@@ -1174,6 +1174,191 @@ def _scenario_force_reset_rotates_atomically() -> None:
         td.cleanup()
 
 
+def _scenario_stale_deleted_refetch() -> None:
+    class GoneSource(RecordingDetailSource):
+        def get_issues(self, numbers):
+            return {int(n): (None, 404) for n in numbers}
+
+        def probe_repository(self) -> bool:
+            return True
+
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 3)
+        src.fail_from = 2
+        _expect_interrupted(conn, src)
+        gone = GoneSource()
+        sync_repo(conn, gone, REPO, numbers=[1])
+        assert conn.execute(
+            "SELECT state FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone()[0] == "deleted"
+        src.fail_from = None
+        src.detail_calls = []
+        sync_repo(conn, src, REPO)
+        assert 1 in src.detail_calls, "live listing item must be re-fetched after targeted 404"
+        assert conn.execute(
+            "SELECT state FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone()[0] != "deleted"
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_replay_covered_page_cursor() -> None:
+    import json
+
+    class FailReleases(PageShapedBulkSource):
+        def __init__(self):
+            super().__init__()
+            self.fail_releases = True
+
+        def list_releases(self):
+            if self.fail_releases:
+                raise GitHubError("transient releases failure", status=500)
+            return super().list_releases()
+
+    td = tempfile.TemporaryDirectory()
+    root = Path(td.name)
+    conn = connect(root / "history.db")
+    init_schema(conn)
+    try:
+        src = FailReleases()
+        src.add_issue(issue(1, title="one-v1", updated_at=ts(10)))
+        src.add_issue(issue(2, title="two", updated_at=ts(20)))
+        src.issue_comments[1] = [comment(91001, "A1-pageA")]
+        src.issue_comments[2] = [comment(92002, "B-pageA")]
+        src.issues[1]["comments"] = src.issues[2]["comments"] = 1
+        _expect_interrupted(conn, src)
+
+        item1v1 = deepcopy(src.issues[1])
+        item2 = deepcopy(src.issues[2])
+        item1v2 = deepcopy(item1v1)
+        item1v2.update(title="one-v2", updated_at=ts(30))
+        def bundle(number, item, comments):
+            return {"resource": "item_bundle", "payload": {
+                "number": number, "item": item, "pull": None,
+                "issue_comments": comments, "review_comments": [], "reviews": [],
+                "files": [], "timeline": None, "links": None,
+                "links_incomplete": None, "pr_commits": None,
+                "children_complete": {k: True for k in _RECORDED_COMPLETENESS_KEYS},
+                "gone": False, "gone_status": None}}
+        events = root / "events.jsonl"
+        events.write_text("".join(json.dumps(rec) + "\n" for rec in (
+            bundle(1, item1v1, [comment(91001, "A1-pageA")]),
+            bundle(2, item2, [comment(92002, "B-pageA")]),
+            bundle(1, item1v2, [comment(91099, "A2-pageB")]),
+        )), encoding="utf-8")
+        replay = JsonlReplaySource(events)
+        served = []
+        original_fetch = replay.fetch_children
+        def record_fetch(items):
+            out = original_fetch(items)
+            served.append({n: [c.get("body") for c in data.get("issue_comments", [])]
+                           for n, data in out.items()})
+            return out
+        replay.fetch_children = record_fetch
+        sync_repo(conn, replay, REPO)
+        assert served and served[0].get(1) == ["A2-pageB"], (
+            f"page B must receive its own replay children, got {served}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_bundle_write_failure_recoverable() -> None:
+    import json
+    from zaxbygraph import sync as sync_mod
+
+    td = tempfile.TemporaryDirectory()
+    root = Path(td.name)
+    conn = connect(root / "history.db")
+    init_schema(conn)
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 3)
+        jsonl_dir = root / "jsonl"
+        real_writer = sync_mod._write_item_bundle
+        def raising_writer(handle, number, *args, **kwargs):
+            if int(number) == 1:
+                raise RuntimeError("bundle write fails")
+            return real_writer(handle, number, *args, **kwargs)
+        sync_mod._write_item_bundle = raising_writer
+        try:
+            try:
+                sync_repo(conn, src, REPO, jsonl_path=jsonl_dir)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("bundle write failure must stop run")
+        finally:
+            sync_mod._write_item_bundle = real_writer
+        memo = conn.execute(
+            "SELECT 1 FROM sync_attempt_items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone()
+        assert memo is None, "failed bundle write must roll back its skip memo"
+        src.detail_calls = []
+        sync_repo(conn, src, REPO, jsonl_path=jsonl_dir)
+        assert 1 in src.detail_calls, "item with rolled-back memo must be re-ingested"
+        events = jsonl_dir / "events.jsonl"
+        bundles = [json.loads(line)["payload"]["number"] for line in events.read_text(encoding="utf-8").splitlines()]
+        assert 1 in bundles, f"item bundle missing after recovery: {bundles}"
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_dropped_section_refetch() -> None:
+    class DropTimelineSource(PageShapedBulkSource):
+        def __init__(self):
+            super().__init__()
+            self.drop_timeline = True
+            self.fail_releases = True
+            self.fetch_children_calls = []
+
+        def list_releases(self):
+            if self.fail_releases:
+                raise GitHubError("transient releases failure", status=500)
+            return super().list_releases()
+
+        def fetch_children(self, items):
+            out = super().fetch_children(items)
+            for raw in items:
+                n = int(raw["number"])
+                out.setdefault(n, {}).pop("timeline", None)
+                self.last_fetch_drops = (
+                    {n: [("timelineItems", "FIELD_ERROR", "timeline unavailable")]}
+                    if self.drop_timeline else {}
+                )
+                if not self.drop_timeline:
+                    out[n]["timeline"] = [{"type": "reopened", "created_at": ts(500)}]
+            return out
+
+    td, conn = _open_store()
+    try:
+        src = DropTimelineSource()
+        src.add_issue(issue(1, title="one", updated_at=ts(10)))
+        _expect_interrupted(conn, src)
+        row = conn.execute(
+            "SELECT details_complete FROM sync_attempt_items WHERE repo = ? AND number = 1",
+            (REPO,),
+        ).fetchone()
+        assert row is not None and row[0] == 0, f"dropped section must remain incomplete: {row}"
+        src.drop_timeline = False
+        src.fail_releases = False
+        src.fetch_children_calls = []
+        sync_repo(conn, src, REPO)
+        assert src.fetch_children_calls, "healthy resume must fetch dropped section again"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM item_events WHERE repo = ? AND number = 1 AND type = 'reopened'",
+            (REPO,),
+        ).fetchone()[0] == 1
+    finally:
+        conn.close()
+        td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -1202,3 +1387,7 @@ def test_skips_completed() -> None:
     _scenario_legacy_replay_refetch()
     _scenario_targeted_refresh_not_skipped()
     _scenario_force_reset_rotates_atomically()
+    _scenario_stale_deleted_refetch()
+    _scenario_replay_covered_page_cursor()
+    _scenario_bundle_write_failure_recoverable()
+    _scenario_dropped_section_refetch()

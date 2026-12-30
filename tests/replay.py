@@ -184,6 +184,11 @@ class JsonlReplaySource:
             self._enqueue(registered)
         return out
 
+    def advance_page(self) -> None:
+        """Discard the cursor entry for a listing page whose children were skipped."""
+        if self._page_cursor:
+            self._page_cursor.popleft()
+
     def fetch_children(self, items) -> dict[int, dict]:
         page = self._page_cursor.popleft() if self._page_cursor else {}
         out: dict[int, dict] = {}

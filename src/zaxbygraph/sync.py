@@ -1215,6 +1215,11 @@ def _mark_gone(
                 (verdict, f"marked {verdict}: {note}", repo, number),
             )
         change_tracking.run_tracked(conn, mark)
+        if _attempt_items_available(conn):
+            conn.execute(
+                "DELETE FROM sync_attempt_items WHERE repo = ? AND number = ?",
+                (repo, number),
+            )
         record_unavailable_connections(conn, repo, number)
         log_fetch(conn, repo, "item", str(number), note=f"marked {verdict}: {note}", status=None)
         conn.commit()
@@ -2637,6 +2642,10 @@ def sync_repo(
                                     bulk_mode, include_patches,
                                 ):
                                     uncovered_batch.append(raw)
+                        if not uncovered_batch and child_batch:
+                            advance_page = getattr(source, "advance_page", None)
+                            if callable(advance_page):
+                                advance_page()
                         if (
                             uncovered_batch
                             and not _batch_fully_covered(
@@ -3078,7 +3087,7 @@ def sync_repo(
                                 conn, repo, current_attempt, number,
                                 0 if target_numbers is not None else occurrence,
                                 list_raw, children_complete, flags,
-                                bool(partial_observation),
+                                bool(partial_observation) or bool(dropped),
                                 isinstance(provided_map.get(number), dict),
                                 include_patches,
                                 # A replay-bundle observation carries recorded
@@ -3086,6 +3095,12 @@ def sync_repo(
                                 # fetch, so its False must not normalize to
                                 # complete (issue #229 PC-4).
                                 recorded=is_replay,
+                            )
+                            _write_item_bundle(
+                                jsonl_handle, number, list_raw, pull_raw,
+                                issue_comments, review_comments, reviews, files,
+                                timeline, links, links_incomplete, pr_commits,
+                                children_complete, include_patches=include_patches,
                             )
                             conn.commit()
                         except BaseException:
@@ -3107,18 +3122,6 @@ def sync_repo(
                             ingested += 1
                         ingested_versions[number] = list_raw.get("updated_at")
                         last_number = number
-                        # One replayable item_bundle per ingested item
-                        # (issue #23): the bundle carries the owning number
-                        # and the exact section lists ingest saw, so a replay
-                        # reproduces the store row for row — the shared
-                        # writer both ingest paths use (PR #76 review
-                        # PRR-011 keeps the torn-pending path on it too).
-                        _write_item_bundle(
-                            jsonl_handle, number, list_raw, pull_raw,
-                            issue_comments, review_comments, reviews, files,
-                            timeline, links, links_incomplete, pr_commits,
-                            children_complete, include_patches=include_patches,
-                        )
                 # Pass-loop control (issue #65 AC1): this pass is done. A
                 # targeted refresh is one walk and never re-drains; otherwise
                 # the loop runs again unless this pass delivered exactly the
