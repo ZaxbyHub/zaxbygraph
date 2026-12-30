@@ -491,7 +491,12 @@ def _scenario_occurrence_equal_timestamp() -> None:
     td, conn = _open_store()
     try:
         src = OccurrenceSource()
-        _seed(src, 3)
+        # Four base items so the armed failure lands on item 4, NOT on the
+        # duplicate. The duplicate is delivered last (5th), after item 4, so run
+        # 1 never reaches it under either implementation — an occurrence-dropping
+        # mutant cannot mask the interrupt in run 1 and is forced to fail at the
+        # post-resume oracle below.
+        _seed(src, 4)
         # Duplicate observation of number 2: SAME number AND SAME updated_at,
         # a distinct comment set, delivered last (a later delivery ordinal).
         dup = deepcopy(src.issues[2])
@@ -501,8 +506,8 @@ def _scenario_occurrence_equal_timestamp() -> None:
         ]
         dup["comments"] = len(src.issue_comments[2])
         src.duplicate = dup
-        # Run 1: interrupt after 4 detail calls (items 1,2,3 ingest; the
-        # duplicate, delivered 5th, is unobserved).
+        # Run 1: interrupt after 4 detail calls (items 1,2,3 ingest; item 4's
+        # call fails; the duplicate, delivered 5th, is never reached).
         src.fail_after_calls = 4
         _expect_interrupted(conn, src)
         assert _pending(conn) == 1
@@ -1025,11 +1030,23 @@ def _scenario_legacy_ordinal() -> None:
         assert row is not None, (
             "a NULL torn ordinal must record at reserved occurrence 0"
         )
-        # The occurrence=0 row is RESERVED and no listing delivery consults it,
-        # so the next walk re-fetches item 3 at its real occurrence rather than
-        # skipping it on the strength of the reserved-ordinal row. Bump its
-        # updated_at past the watermark so the listing re-delivers it.
-        src.issues[3]["updated_at"] = ts(900_002)
+        # Isolate the ORDINAL predicate. Run 2's normal listing walk also
+        # recorded item 3 at its real occurrence; drop that row so the ONLY skip
+        # row for item 3 is the reserved occurrence-0 one. Reset the watermark so
+        # the next walk re-delivers item 3 at the SAME updated_at the retry stored
+        # (ts(900_001)): the only thing distinguishing the reserved row from a
+        # real delivery is then the occurrence, never the timestamp. A correct
+        # implementation re-fetches (no row at the real occurrence); an
+        # occurrence-ignoring one would find the reserved row and wrongly skip.
+        conn.execute(
+            "DELETE FROM sync_attempt_items"
+            " WHERE repo = ? AND number = 3 AND occurrence <> 0",
+            (REPO,),
+        )
+        conn.execute(
+            "UPDATE sync_state SET issues_since = NULL WHERE repo = ?", (REPO,)
+        )
+        conn.commit()
         src.fail_releases = False
         src.detail_calls = []
         sync_repo(conn, src, REPO)
