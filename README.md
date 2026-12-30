@@ -669,9 +669,10 @@ To release a group from one member, run
 `zaxbygraph release 12 --token TOK --all-named`. This CLI option requires
 one starting issue and a nonempty token. It uses the active, trusted starting
 claim’s named issues, including its `issues=` list and any other local `#N`
-references on the same claim line. It checks all members before posting. If the
-starting claim is missing, ambiguous or changes during those reads, the
-command refuses to post. It releases only members with active trusted
+references on the same claim line. It preflights the other members, then
+re-reads the starting claim before posting. If the starting claim is missing or
+ambiguous on the initial read, or differs on that final read, the command
+refuses to post. It releases only members with active trusted
 claims matching that token. The starting claim supplies the group, even when
 a member's matching claim names a different list. Like ordinary release, this
 uses the claim window and release history even if the issue has closed or

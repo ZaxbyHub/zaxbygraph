@@ -2110,7 +2110,8 @@ def _release_named_claims(
         group = next(iter(initial))
         ordered = list(group)
         matching: list[int] = []
-        for number in ordered:
+        preflight_order = [number for number in ordered if number != seed] + [seed]
+        for number in preflight_order:
             entries = entries_for(number)
             if number == seed:
                 current = groups(entries)
@@ -2121,6 +2122,7 @@ def _release_named_claims(
                 matching.append(number)
         if seed not in matching:
             return refused("seed has no active matching claim")
+        matching.sort()
         skipped = set(ordered) - set(matching)
         posts: list[dict] = []
         failed: set[int] = set()
