@@ -1773,7 +1773,7 @@ def _retry_torn_pending(
             continue  # still torn: stays pending
         conn.execute("BEGIN IMMEDIATE")
         try:
-            change_tracking.run_tracked(conn, lambda: ingest_item(
+            ingest_partial = change_tracking.run_tracked(conn, lambda: ingest_item(
                 conn, repo, row,
                 pull_raw=pull_raw,
                 issue_comments=issue_comments,
@@ -1788,13 +1788,21 @@ def _retry_torn_pending(
                 pr_commits=pr_commits,
                 advance_watermark=True,
             ))
+            # Issue #229 R1: a capped inventory is truncated, so it must persist
+            # as incomplete and be re-fetched on resume, never skipped — the
+            # same invariant the ordinary listing record point applies.
+            if len(files) >= 3000:
+                flags["files_capped"] = True
             # Issue #229: record the resolved torn item's skip row at its
             # PRESERVED torn ordinal, so the next walk's matching delivery
             # skips it and a later tear never overwrites an earlier
             # observation's row. NULL (a pre-v16 pending row or a tear that
             # predated the column) means "ordinal unknown": record at the
             # reserved occurrence 0, which no listing delivery consults, so the
-            # item is re-fetched rather than wrongly skipped.
+            # item is re-fetched rather than wrongly skipped. The completeness
+            # flag carries the ACTUAL ingest result (ingest_item returns
+            # partial=True for a malformed or incomplete observation), not a
+            # literal False, so a degraded torn retry is never skipped.
             torn_ord = None
             if "torn_occurrence" in {
                 r[1] for r in conn.execute("PRAGMA table_info(sync_pending)")
@@ -1809,7 +1817,7 @@ def _retry_torn_pending(
             _record_attempt_item(
                 conn, repo, _current_attempt(conn, repo), n,
                 torn_ord if torn_ord is not None else 0,
-                row, children_complete, flags, False,
+                row, children_complete, flags, bool(ingest_partial),
                 False, include_patches,
             )
             conn.commit()

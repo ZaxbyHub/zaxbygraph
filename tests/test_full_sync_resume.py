@@ -578,6 +578,71 @@ def _scenario_torn_retry() -> None:
         td.cleanup()
 
 
+def _scenario_torn_partial_refetch() -> None:
+    """R1 (torn retry): the torn record point must carry the ACTUAL ingest
+    completeness result, not a literal False. A torn item whose ingest reports
+    partial=True (a degraded observation) must persist details_complete=0 and
+    be re-fetched on resume, never skipped. The torn path resolves through
+    plain REST, so ingest_item would naturally return False; this simulates the
+    degraded result the carry must preserve. The pre-fix path passed False, so
+    the same tear would be recorded complete and skipped."""
+    from zaxbygraph import sync as _sync
+
+    td, conn = _open_store()
+    real_ingest = _sync.ingest_item
+
+    def partial_ingest(*args, **kwargs):
+        real_ingest(*args, **kwargs)
+        return True  # simulate a degraded ingest observation
+
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 3)
+        # Item 3 is a PR torn (pull newer than the listing row) so the
+        # torn-refresh path records it pending.
+        src.issues[3]["pull_request"] = {"url": "x"}
+        src.pulls[3] = pull(3, changed_files=0)
+        src.issues[3]["updated_at"] = ts(10)
+        src.pulls[3]["updated_at"] = ts(900_000)
+        _sync.ingest_item = partial_ingest
+        sync_repo(conn, src, REPO)  # item 3 tears -> pending torn
+        pending = conn.execute(
+            "SELECT number FROM sync_pending WHERE repo = ? AND reason = 'torn'",
+            (REPO,),
+        ).fetchall()
+        assert [int(r[0]) for r in pending] == [3], (
+            f"item 3 must be pending torn; got {[int(r[0]) for r in pending]}"
+        )
+        # The listing row catches up so the retry resolves the tear; fail the
+        # releases fetch so run 2 does NOT finish (attempt stays live).
+        src.issues[3]["updated_at"] = ts(900_001)
+        src.fail_releases = True
+        src.detail_calls = []
+        _expect_interrupted(conn, src)  # retry resolves item 3, then fails
+        assert _pending(conn) == 1
+        row = conn.execute(
+            "SELECT details_complete FROM sync_attempt_items"
+            " WHERE repo = ? AND number = 3",
+            (REPO,),
+        ).fetchone()
+        assert row is not None and row[0] == 0, (
+            f"a degraded torn retry must persist details_complete=0; got {row}"
+        )
+        # Resume: the degraded torn row is incomplete, so item 3 must be
+        # re-fetched, not skipped.
+        src.fail_releases = False
+        src.detail_calls = []
+        sync_repo(conn, src, REPO)
+        assert 3 in src.detail_calls, (
+            f"a degraded torn retry must be re-fetched on resume;"
+            f" got {sorted(src.detail_calls)}"
+        )
+    finally:
+        _sync.ingest_item = real_ingest
+        conn.close()
+        td.cleanup()
+
+
 def _scenario_skip_and_deletion() -> None:
     """PC-8: a resumed attempt skips a completed item AND still derives
     another item's deletion in the same run."""
@@ -784,3 +849,4 @@ def test_skips_completed() -> None:
     _scenario_skip_and_deletion()
     _scenario_upgrade_v15_to_v16()
     _scenario_capped_inventory_refetch()
+    _scenario_torn_partial_refetch()
