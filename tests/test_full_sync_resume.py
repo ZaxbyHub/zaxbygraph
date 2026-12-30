@@ -643,6 +643,54 @@ def _scenario_torn_partial_refetch() -> None:
         td.cleanup()
 
 
+def _scenario_torn_capped_refetch() -> None:
+    """R5 (torn cap guard): a torn item whose resolved inventory hits GitHub's
+    3000-file cap must persist details_complete=0 and be re-fetched on resume,
+    never skipped. The torn record point sets flags["files_capped"] for a capped
+    inventory; this pins that a capped torn observation is never certified
+    complete."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 3)
+        src.issues[3]["pull_request"] = {"url": "x"}
+        src.pulls[3] = pull(3, changed_files=3000)
+        src.files[3] = [pr_file(f"src/f{i}.py") for i in range(3000)]
+        src.issues[3]["updated_at"] = ts(10)
+        src.pulls[3]["updated_at"] = ts(900_000)
+        sync_repo(conn, src, REPO)  # item 3 tears -> pending torn
+        pending = conn.execute(
+            "SELECT number FROM sync_pending WHERE repo = ? AND reason = 'torn'",
+            (REPO,),
+        ).fetchall()
+        assert [int(r[0]) for r in pending] == [3], (
+            f"item 3 must be pending torn; got {[int(r[0]) for r in pending]}"
+        )
+        src.issues[3]["updated_at"] = ts(900_001)
+        src.fail_releases = True
+        src.detail_calls = []
+        _expect_interrupted(conn, src)  # retry resolves item 3, then fails
+        assert _pending(conn) == 1
+        row = conn.execute(
+            "SELECT details_complete FROM sync_attempt_items"
+            " WHERE repo = ? AND number = 3",
+            (REPO,),
+        ).fetchone()
+        assert row is not None and row[0] == 0, (
+            f"a capped torn retry must persist details_complete=0; got {row}"
+        )
+        src.fail_releases = False
+        src.detail_calls = []
+        sync_repo(conn, src, REPO)
+        assert 3 in src.detail_calls, (
+            f"a capped torn retry must be re-fetched on resume;"
+            f" got {sorted(src.detail_calls)}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
 def _scenario_skip_and_deletion() -> None:
     """PC-8: a resumed attempt skips a completed item AND still derives
     another item's deletion in the same run."""
@@ -850,3 +898,4 @@ def test_skips_completed() -> None:
     _scenario_upgrade_v15_to_v16()
     _scenario_capped_inventory_refetch()
     _scenario_torn_partial_refetch()
+    _scenario_torn_capped_refetch()
