@@ -1146,7 +1146,7 @@ def _issue_record(
     try:
         reported = item_repository(rec)
     except RepoError as exc:
-        raise _GhFailure(f"invalid issue repository: {exc}", kind="issue_identity") from exc
+        raise _GhFailure(f"invalid issue repository: {exc}") from exc
     # take_claims already resolved the name during the login precheck. A
     # standalone release or listing needs that lookup only on a mismatch.
     if current is None and reported and reported != repo.lower():

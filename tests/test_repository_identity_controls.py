@@ -440,10 +440,9 @@ class RepositoryIdentityControls(TempDBTest):
                     REPO, [1], claims.load_claims_config(), run_gh=run, settle_seconds=0,
                 )
                 self.assertEqual(posts, [], "malformed identity permitted a claim post")
-                self.assertEqual(outcome, "taken")
-                invalid = data["details"]["invalid_issues"]
-                self.assertEqual([r["number"] for r in invalid], [1])
-                self.assertIn("invalid issue repository", invalid[0]["problem"])
+                self.assertEqual(outcome, "github_unreachable")
+                self.assertNotIn("invalid_issues", data["details"])
+                self.assertIn("invalid issue repository", data["details"]["reason"])
 
     def test_invalid_reported_owner_preserves_exact_refresh_evidence(self):
         self.src.add_issue(issue(1, title="retained"))
@@ -595,7 +594,7 @@ class RepositoryIdentityControls(TempDBTest):
         status, _, _ = claims.take_claims(
             REPO, [1], claims.load_claims_config(), run_gh=run, settle_seconds=0,
         )
-        self.assertEqual((status, posts), ("taken", []))
+        self.assertEqual((status, posts), ("github_unreachable", []))
 
     def test_release_cannot_follow_a_later_transfer(self):
         row = issue(1)
