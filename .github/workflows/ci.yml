@@ -52,5 +52,6 @@ jobs:
           tests/test_claim_unknown_post.py
           tests/test_claim_fences.py
           tests/test_claim_unknown_post_recovery.py
+          tests/test_full_sync_resume.py
           -q
 

@@ -9,6 +9,20 @@
 - **#193** Eval adds deterministic `--sample` and `--pair-replay` diagnostics,
   including visibility, attribution, operation costs, and coded refusal details.
 
+## [0.11.0]
+
+Durable full-sync resume on schema v16. The 22-tool registry digest remains
+`eaea70c3f7908cb56ae4b527fdf5f41b26bb10fd2c5d902b2701a46e245c787b`.
+
+- **#229** A resumed full sync no longer re-fetches the details the same
+  attempt already completed. A new `sync_attempt_items` table records one
+  skip-memory row per observation occurrence, scoped to the attempt id in
+  `sync_state.full_sync_attempt`; a resumed run skips an item whose details
+  are already persisted-complete while the deletion oracle still sees the
+  complete listing. `sync_pending.torn_occurrence` preserves the delivery
+  ordinal a torn observation tore at, so the torn retry records at that
+  ordinal. Pre-v16 stores keep current behavior (no skip).
+
 ## [0.10.0]
 
 PR file rename evidence on schema v15. The 22-tool registry digest remains

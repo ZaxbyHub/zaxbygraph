@@ -488,7 +488,7 @@ _REPO_BEARING_TABLES = (
     "items", "labels", "assignees", "issue_field_values", "comments",
     "reviews", "pr_files", "releases", "edges", "fetch_log", "sync_state",
     "revisions", "item_path_refs", "item_signatures", "item_events",
-    "pr_commits", "sync_pending",
+    "pr_commits", "sync_pending", "sync_attempt_items",
 )
 
 

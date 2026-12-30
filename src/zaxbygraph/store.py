@@ -1619,6 +1619,17 @@ def mark_sync_finished(
             "rate_reset_at": rate_limit_reset_at,
         },
     )
+    # Issue #229: a clean, obligation-free finish retires the attempt's skip
+    # memory identity, so a later full sync starts a fresh attempt. A targeted
+    # finish or a finish with an obligation still open keeps it. A pre-v16
+    # store has no column and is a no-op.
+    if not targeted and obligation == 0:
+        state_cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
+        if "full_sync_attempt" in state_cols:
+            conn.execute(
+                "UPDATE sync_state SET full_sync_attempt = NULL WHERE repo = ?",
+                (repo,),
+            )
 
 
 def log_fetch(

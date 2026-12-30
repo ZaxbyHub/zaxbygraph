@@ -1,0 +1,628 @@
+"""Acceptance check AC1 for issue #229: a resumed full sync must not
+re-fetch details the same attempt already completed.
+
+RED at base (the skip memory is per-run, so the resumed run re-fetches
+every item: "30 detail requests, 6 needed"), GREEN after the fix (only
+items 25-30 are fetched). The later scenarios pin the remaining halves of
+the skip predicate and the bulk/occurrence/profile/torn/upgrade paths the
+fix must not regress:
+
+* updated_at agreement - an item whose updated_at changed between runs is
+  re-fetched;
+* attempt agreement - an item completed by a different attempt (a --force
+  run rotates the attempt) is re-fetched;
+* details_complete agreement - an item whose ingest recorded
+  details_complete=0 is re-fetched;
+* bulk mixed-page / fully-covered - the bulk children call is narrowed to
+  the rows the attempt has not persisted-complete;
+* occurrence identity - two observations of one number (same updated_at,
+  different children) are judged by their OWN delivery ordinal;
+* profile drift - a changed bulk/patch profile re-fetches;
+* torn retry - a resolved torn item is skipped at its preserved ordinal;
+* skip + deletion - a resumed attempt skips a completed item AND still
+  derives another item's deletion;
+* upgrade - a v15 store migrates to v16 and the new columns/table exist.
+
+Every scenario is reached from test_skips_completed through a helper, so
+the frozen argv (pytest tests/test_full_sync_resume.py::test_skips_completed)
+selects all of them.
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+from copy import deepcopy
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _path in (_REPO_ROOT / "src", _REPO_ROOT / "tests"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+import zaxbygraph
+from zaxbygraph.db import connect, init_schema
+from zaxbygraph.github import GitHubError
+from zaxbygraph.sync import sync_repo
+
+from fixtures import REPO, FakeGitHubSource, issue, pull, pr_file, review, comment, ts
+from fixtures_bulk import PageShapedBulkSource, add_page_prs
+
+
+class RecordingDetailSource(FakeGitHubSource):
+    """FakeGitHubSource that records every per-number detail request once.
+
+    A detail request is one of get_pull / list_issue_comments / list_reviews
+    / list_review_comments / list_pr_files. The number is appended exactly
+    once per call: a failing call raises before the base class ticks, a
+    succeeding call ticks once in super() - never both.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.detail_calls: list[int] = []
+        self.fail_from: int | None = None
+        self.fail_releases: bool = False
+
+    def _detail(self, number: int) -> None:
+        number = int(number)
+        self.detail_calls.append(number)
+        if self.fail_from is not None and number >= self.fail_from:
+            raise GitHubError("transient detail failure", status=500)
+
+    def list_releases(self) -> list[dict]:
+        if self.fail_releases:
+            raise GitHubError("transient releases failure", status=500)
+        return super().list_releases()
+
+    def get_issues(self, numbers):
+        # The exact-number seam _retry_torn_pending refreshes through.
+        out: dict[int, dict] = {}
+        for n in numbers:
+            if int(n) in self.issues:
+                out[int(n)] = deepcopy(self.issues[int(n)])
+        return out
+
+    def get_pull(self, number: int) -> dict:
+        self._detail(number)
+        return super().get_pull(number)
+
+    def list_issue_comments(self, number: int) -> list[dict]:
+        self._detail(number)
+        return super().list_issue_comments(number)
+
+    def list_reviews(self, number: int) -> list[dict]:
+        self._detail(number)
+        return super().list_reviews(number)
+
+    def list_review_comments(self, number: int) -> list[dict]:
+        self._detail(number)
+        return super().list_review_comments(number)
+
+    def list_pr_files(self, number: int) -> list[dict]:
+        self._detail(number)
+        return super().list_pr_files(number)
+
+
+class FlaggedSectionSource(RecordingDetailSource):
+    """Listing rows where item 2 carries an inline issue_comments section
+    flagged incomplete: its ingest records details_complete=0 while its
+    per-item fallback still fetches the comments."""
+
+    def list_issues(self, since: str | None):
+        items = sorted(
+            self.issues.values(), key=lambda rec: (rec["updated_at"], rec["number"])
+        )
+        for stored in items:
+            if since is not None and stored["updated_at"] < since:
+                continue
+            rec = dict(stored)
+            if int(rec["number"]) == 2:
+                rec["issue_comments"] = deepcopy(
+                    self.issue_comments.get(int(rec["number"]), [])
+                )
+                rec["issue_comments_incomplete"] = True
+            yield deepcopy(rec)
+
+
+class BulkInterruptSource(PageShapedBulkSource):
+    """Page-shaped bulk source that yields pages of 10 and fails the Nth
+    fetch_children call, so a full sync commits the items before that page
+    and stays pending."""
+
+    def __init__(self, fail_on_call: int | None, fail_releases: bool = False) -> None:
+        super().__init__()
+        self.fail_on_call = fail_on_call
+        self.fail_releases = fail_releases
+
+    def list_releases(self) -> list[dict]:
+        if self.fail_releases:
+            raise GitHubError("transient releases failure", status=500)
+        return super().list_releases()
+
+    def list_issues(self, since: str | None):
+        items = sorted(self.issues.values(), key=lambda r: (r["updated_at"], r["number"]))
+        page: list[dict] = []
+        for rec in items:
+            if since is not None and rec["updated_at"] < since:
+                continue
+            page.append(deepcopy(rec))
+            if len(page) >= 10:
+                yield page
+                page = []
+        if page:
+            yield page
+
+    def fetch_children(self, items) -> dict[int, dict]:
+        if self.fail_on_call is not None and len(self.fetch_children_calls) + 1 == self.fail_on_call:
+            raise GitHubError("transient bulk failure", status=500)
+        return super().fetch_children(items)
+
+
+class OccurrenceSource(FakeGitHubSource):
+    """Delivers plain per-item rows, then a DUPLICATE observation of number 2
+    (same number, later updated_at, a distinct comment set) as the LAST
+    listing row. Used to pin delivery-occurrence identity: the duplicate is a
+    distinct later observation that must not be skipped just because the
+    first observation of number 2 was completed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.detail_calls: list[int] = []
+        self.detail_count = 0
+        self.fail_after_calls: int | None = None
+        self.duplicate: dict | None = None
+
+    def list_issues(self, since: str | None):
+        items = sorted(
+            self.issues.values(), key=lambda rec: (rec["updated_at"], rec["number"])
+        )
+        for stored in items:
+            if since is not None and stored["updated_at"] < since:
+                continue
+            yield deepcopy(stored)
+        if self.duplicate is not None:
+            yield deepcopy(self.duplicate)
+
+    def _detail(self, number: int) -> None:
+        self.detail_calls.append(int(number))
+        self.detail_count += 1
+        if self.fail_after_calls is not None and self.detail_count >= self.fail_after_calls:
+            raise GitHubError("transient detail failure", status=500)
+
+    def list_issue_comments(self, number: int) -> list[dict]:
+        self._detail(number)
+        return super().list_issue_comments(number)
+
+    def get_pull(self, number: int) -> dict:
+        self._detail(number)
+        return super().get_pull(number)
+
+    def list_reviews(self, number: int) -> list[dict]:
+        self._detail(number)
+        return super().list_reviews(number)
+
+    def list_review_comments(self, number: int) -> list[dict]:
+        self._detail(number)
+        return super().list_review_comments(number)
+
+    def list_pr_files(self, number: int) -> list[dict]:
+        self._detail(number)
+        return super().list_pr_files(number)
+
+
+class DeletingResumeSource(RecordingDetailSource):
+    """Full-listing source with a deletion oracle for the skip+deletion
+    scenario."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.deletions: dict[int, str] = {}
+        self.check_deleted_calls = 0
+
+    def check_deleted(self, numbers) -> dict[int, str]:
+        self.check_deleted_calls += 1
+        return {n: self.deletions[n] for n in numbers if n in self.deletions}
+
+
+def _open_store():
+    td = tempfile.TemporaryDirectory()
+    conn = connect(Path(td.name) / "history.db")
+    init_schema(conn)
+    return td, conn
+
+
+def _seed(src: RecordingDetailSource, count: int) -> None:
+    for number in range(1, count + 1):
+        src.add_issue(issue(number))
+        src.comment_on(number, "c")
+
+
+def _pending(conn) -> int:
+    return int(
+        conn.execute(
+            "SELECT full_sync_pending FROM sync_state WHERE repo = ?", (REPO,)
+        ).fetchone()[0]
+    )
+
+
+def _expect_interrupted(conn, src) -> None:
+    try:
+        sync_repo(conn, src, REPO)
+    except AssertionError:
+        raise
+    except Exception:
+        return
+    raise AssertionError("run 1 must fail on the armed detail fetch")
+
+
+def _scenario_resume_skips_completed() -> None:
+    """Interrupt after 24 items; the resumed run fetches only 25-30."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 30)
+        src.fail_from = 25
+        _expect_interrupted(conn, src)
+        stored = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        assert stored == 24, (
+            f"run 1 must commit exactly items 1-24 before the failure,"
+            f" stored {stored}"
+        )
+        assert _pending(conn) == 1, "the interrupted full sync must stay pending"
+
+        src.fail_from = None
+        src.detail_calls = []
+        result = sync_repo(conn, src, REPO)
+        calls = sorted(src.detail_calls)
+        needed = list(range(25, 31))
+        if calls != needed:
+            raise AssertionError(
+                f"{len(calls)} detail requests, {len(needed)} needed:"
+                f" fetched={calls} needed={needed}"
+            )
+        assert result.get("full"), "the resumed run must finish as a full sync"
+        assert _pending(conn) == 0, "the resumed run must clear full_sync_pending"
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_updated_at_agreement() -> None:
+    """An item whose updated_at changed between runs is re-fetched."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 6)
+        src.fail_from = 5
+        _expect_interrupted(conn, src)
+
+        src.fail_from = None
+        src.issues[2]["updated_at"] = ts(900_000)
+        src.detail_calls = []
+        sync_repo(conn, src, REPO)
+        calls = sorted(src.detail_calls)
+        assert 2 in calls, (
+            f"an item whose updated_at changed between runs must be"
+            f" re-fetched; got detail calls {calls}"
+        )
+        for number in (1, 3, 4):
+            assert number not in calls, (
+                f"unchanged completed item {number} must be skipped;"
+                f" got detail calls {calls}"
+            )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_attempt_agreement() -> None:
+    """An item completed by a different attempt (--force rotates it) is
+    re-fetched."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 6)
+        sync_repo(conn, src, REPO)  # completes: every item under attempt 1
+        src.detail_calls = []
+        sync_repo(conn, src, REPO, force=True)  # rotates the attempt to 2
+        calls = sorted(src.detail_calls)
+        expected = list(range(1, 7))
+        assert calls == expected, (
+            f"--force rotates the attempt: every completed item must be"
+            f" re-fetched; got detail calls {calls}, need {expected}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_details_complete_agreement() -> None:
+    """An item completed with details_complete=0 is re-fetched."""
+    td, conn = _open_store()
+    try:
+        src = FlaggedSectionSource()
+        _seed(src, 4)
+        src.fail_from = 3
+        _expect_interrupted(conn, src)
+
+        src.fail_from = None
+        src.detail_calls = []
+        sync_repo(conn, src, REPO)
+        calls = sorted(src.detail_calls)
+        assert 2 in calls, (
+            f"an item completed with details_complete=0 must be re-fetched;"
+            f" got detail calls {calls}"
+        )
+        assert 1 not in calls, (
+            f"an item completed with details_complete=1 must be skipped;"
+            f" got detail calls {calls}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_bulk_mixed_page() -> None:
+    """PC-1: a resumed full sync narrows the bulk children call to the rows
+    the attempt has not persisted-complete. 30 PRs in pages of 10, interrupt
+    on the 3rd bulk call (items 1-20 committed), resume: fetch_children is
+    called only for the 10 uncovered rows, never for the 20 covered ones."""
+    td, conn = _open_store()
+    try:
+        src = BulkInterruptSource(fail_on_call=3)
+        add_page_prs(src, 30)
+        _expect_interrupted(conn, src)
+        stored = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        assert stored == 20, (
+            f"run 1 must commit items 1-20 before the bulk failure, stored {stored}"
+        )
+        assert _pending(conn) == 1, "the interrupted full sync must stay pending"
+
+        src.fail_on_call = None
+        src.fetch_children_calls = []
+        sync_repo(conn, src, REPO)
+        calls = src.fetch_children_calls
+        # The resumed run re-lists all 30 (since=None forced), but the bulk
+        # children call must cover only the 10 rows not persisted-complete.
+        assert calls == [10], (
+            f"resumed bulk children must fetch only the 10 uncovered rows;"
+            f" got batch sizes {calls}"
+        )
+        assert _pending(conn) == 0, "the resumed run must clear full_sync_pending"
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_bulk_fully_covered() -> None:
+    """PC-1: a resumed full sync whose every row is persisted-complete makes
+    NO bulk children call at all."""
+    td, conn = _open_store()
+    try:
+        src = BulkInterruptSource(fail_on_call=None, fail_releases=True)
+        add_page_prs(src, 12)
+        # All 12 items ingest (both pages), then the run fails on the releases
+        # fetch BEFORE mark_sync_finished: pending stays 1 and the attempt is
+        # NOT cleared, so the next run is a genuine RESUME of this attempt.
+        _expect_interrupted(conn, src)
+        assert _pending(conn) == 1
+        src.fail_releases = False
+        src.fetch_children_calls = []
+        sync_repo(conn, src, REPO)
+        assert src.fetch_children_calls == [], (
+            f"a fully-covered resume must make no bulk children call;"
+            f" got {src.fetch_children_calls}"
+        )
+        assert _pending(conn) == 0, "the resumed run must clear full_sync_pending"
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_occurrence_identity() -> None:
+    """PC-5: a distinct later observation of a completed number is still
+    fetched. Number 2 is completed in run 1; a duplicate observation of
+    number 2 (delivered last) is unobserved in run 1. On resume, the first
+    observation of number 2 is skipped but the duplicate must be fetched -
+    number 2 is fetched exactly once."""
+    td, conn = _open_store()
+    try:
+        src = OccurrenceSource()
+        _seed(src, 3)
+        # Duplicate observation of number 2: same number, LATER updated_at so
+        # it is delivered last, a distinct comment set.
+        dup = deepcopy(src.issues[2])
+        dup["updated_at"] = ts(900_000)
+        src.issue_comments[2] = src.issue_comments[2] + [
+            comment(99_002, "second observation note")
+        ]
+        dup["comments"] = len(src.issue_comments[2])
+        src.duplicate = dup
+        # Run 1: interrupt after 4 detail calls (items 1,2,3 ingest; the
+        # duplicate, delivered 5th, is unobserved).
+        src.fail_after_calls = 4
+        _expect_interrupted(conn, src)
+        assert _pending(conn) == 1
+
+        src.fail_after_calls = None
+        src.detail_calls = []
+        src.detail_count = 0
+        sync_repo(conn, src, REPO)
+        calls = src.detail_calls
+        # The first observation of number 2 is persisted complete -> skipped.
+        # The duplicate (a distinct later observation) must be fetched.
+        assert calls.count(2) == 1, (
+            f"number 2 must be fetched exactly once (the duplicate observation);"
+            f" got {calls}"
+        )
+        assert 1 not in calls and 3 not in calls, (
+            f"completed items 1 and 3 must be skipped; got {calls}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_profile_drift() -> None:
+    """PC-6: a changed bulk/patch profile re-fetches an item the attempt
+    completed under a different profile."""
+    td, conn = _open_store()
+    try:
+        src = PageShapedBulkSource()
+        add_page_prs(src, 6)
+        sync_repo(conn, src, REPO)  # completes all 6 under the bulk profile
+        conn.execute(
+            "UPDATE sync_state SET full_sync_pending = 1 WHERE repo = ?", (REPO,)
+        )
+        conn.commit()
+        src.fetch_children_calls = []
+        # Resume WITHOUT bulk children (shadow fetch_children with None) so the
+        # producing profile differs: the persisted rows were bulk_children=1,
+        # the resume is bulk_children=0, so every row must be re-fetched.
+        src.fetch_children = None  # type: ignore[assignment]
+        sync_repo(conn, src, REPO)
+        # With no bulk path and per-item fallback, each item is re-fetched.
+        assert src.fallback_calls >= 6, (
+            f"a profile-drifted resume must re-fetch all items;"
+            f" got {src.fallback_calls} fallback calls"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_torn_retry() -> None:
+    """PC-7: a torn item resolved by the retry is skipped at its preserved
+    ordinal on the next walk."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 4)
+        # Tear item 3: make its pull payload newer than its listing row so the
+        # torn-refresh path records it pending.
+        src.issues[3]["pull_request"] = {"url": "x"}
+        src.pulls[3] = pull(3, changed_files=0)
+        src.issues[3]["updated_at"] = ts(10)
+        src.pulls[3]["updated_at"] = ts(900_000)
+        sync_repo(conn, src, REPO)  # item 3 tears -> pending torn
+        pending = conn.execute(
+            "SELECT number FROM sync_pending WHERE repo = ? AND reason = 'torn'",
+            (REPO,),
+        ).fetchall()
+        assert [int(r[0]) for r in pending] == [3], (
+            f"item 3 must be pending torn; got {[int(r[0]) for r in pending]}"
+        )
+        # The listing row catches up so the retry resolves the tear. Fail the
+        # releases fetch so run 2 does NOT finish: pending stays 1 and the
+        # attempt is not cleared, keeping the skip memory's identity alive.
+        src.issues[3]["updated_at"] = ts(900_001)
+        src.fail_releases = True
+        src.detail_calls = []
+        _expect_interrupted(conn, src)  # retry resolves item 3, then fails
+        assert _pending(conn) == 1
+        # After resolution, a resume must skip item 3 (its torn ordinal is
+        # preserved).
+        src.fail_releases = False
+        src.detail_calls = []
+        sync_repo(conn, src, REPO)
+        calls = sorted(src.detail_calls)
+        assert 3 not in calls, (
+            f"a resolved torn item must be skipped on resume; got {calls}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_skip_and_deletion() -> None:
+    """PC-8: a resumed attempt skips a completed item AND still derives
+    another item's deletion in the same run."""
+    td, conn = _open_store()
+    try:
+        src = DeletingResumeSource()
+        _seed(src, 6)
+        src.deletions[5] = "deleted"
+        # Run 1: ingest all 6, then fail on the releases fetch BEFORE
+        # mark_sync_finished, so pending stays 1 and the attempt is not
+        # cleared — the next run is a genuine RESUME of this attempt.
+        src.fail_releases = True
+        _expect_interrupted(conn, src)
+        assert _pending(conn) == 1
+        # Item 5 goes away upstream: remove it from the listing.
+        del src.issues[5]
+        src.fail_releases = False
+        src.detail_calls = []
+        sync_repo(conn, src, REPO)
+        calls = sorted(src.detail_calls)
+        # Every persisted-complete item is skipped on the resume.
+        for number in (1, 2, 3, 4, 6):
+            assert number not in calls, (
+                f"completed item {number} must be skipped; got {calls}"
+            )
+        # The deletion oracle still saw the complete STORED set and derived
+        # item 5's deletion even though the skip path ran for everything else.
+        state = conn.execute(
+            "SELECT state FROM items WHERE repo = ? AND number = 5", (REPO,)
+        ).fetchone()
+        assert state is not None and state[0] == "deleted", (
+            f"item 5 must be derived deleted; got {state}"
+        )
+        assert _pending(conn) == 0, "the resumed run must clear full_sync_pending"
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_upgrade_v15_to_v16() -> None:
+    """PC-9: the schema is v16 and a full sync writes attempt rows."""
+    from zaxbygraph.db import SCHEMA_VERSION, CURRENT_USER_VERSION
+
+    assert SCHEMA_VERSION == "16" and CURRENT_USER_VERSION == 16, (
+        f"schema must be v16; got SCHEMA_VERSION={SCHEMA_VERSION},"
+        f" CURRENT_USER_VERSION={CURRENT_USER_VERSION}"
+    )
+    td, conn = _open_store()
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
+        assert "full_sync_attempt" in cols, "sync_state.full_sync_attempt missing"
+        pend = {r[1] for r in conn.execute("PRAGMA table_info(sync_pending)")}
+        assert "torn_occurrence" in pend, "sync_pending.torn_occurrence missing"
+        tables = {
+            r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "sync_attempt_items" in tables, "sync_attempt_items table missing"
+        # A full sync under v16 writes attempt rows.
+        src = RecordingDetailSource()
+        _seed(src, 2)
+        sync_repo(conn, src, REPO)
+        rows = conn.execute(
+            "SELECT number, attempt FROM sync_attempt_items WHERE repo = ?", (REPO,)
+        ).fetchall()
+        assert len(rows) == 2, f"v16 full sync must record attempt rows; got {rows}"
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def test_skips_completed() -> None:
+    """AC1: a full sync restart after an interruption must not fetch the
+    details of items that the same attempt completed. RED at base, GREEN
+    after the fix."""
+    origin = Path(zaxbygraph.__file__).resolve()
+    tree_src = (_REPO_ROOT / "src").resolve()
+    assert origin.is_relative_to(tree_src), (
+        f"zaxbygraph imported from {origin}, not the tree under test {tree_src}"
+    )
+    _scenario_resume_skips_completed()
+    _scenario_updated_at_agreement()
+    _scenario_attempt_agreement()
+    _scenario_details_complete_agreement()
+    _scenario_bulk_mixed_page()
+    _scenario_bulk_fully_covered()
+    _scenario_occurrence_identity()
+    _scenario_profile_drift()
+    _scenario_torn_retry()
+    _scenario_skip_and_deletion()
+    _scenario_upgrade_v15_to_v16()

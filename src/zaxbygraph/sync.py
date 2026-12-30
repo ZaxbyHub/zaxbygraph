@@ -9,6 +9,7 @@ import socket
 import sqlite3
 import subprocess
 import time
+import uuid
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -412,6 +413,153 @@ def _already_covered(
     if prior_ts < row_ts:
         return False
     return seen_this_pass <= prev_pass_counts.get(number, 0)
+
+
+#: The sections _resolve_children can serve through a per-item REST call when
+#: the listing/bulk payload does not carry them inline. A False completeness
+#: key for one of these is PROVENANCE (a successful direct per-item fetch),
+#: not a failure, so the skip memory counts it complete (issue #229 PC-4).
+_PER_ITEM_REST_SECTIONS = frozenset(
+    {"issue_comments", "review_comments", "reviews", "files", "pull"}
+)
+
+
+def _attempt_items_available(conn: sqlite3.Connection) -> bool:
+    """True when the v16 per-item skip memory (table + state column) exists.
+    A pre-v16 store keeps current behavior: no skip, no record."""
+    tables = {
+        r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    if "sync_attempt_items" not in tables:
+        return False
+    return "full_sync_attempt" in {
+        r[1] for r in conn.execute("PRAGMA table_info(sync_state)")
+    }
+
+
+def _current_attempt(conn: sqlite3.Connection, repo: str) -> str | None:
+    """The attempt id whose skip memory this run reads/writes, or None on a
+    pre-v16 store or before the first full sync."""
+    if not _attempt_items_available(conn):
+        return None
+    row = conn.execute(
+        "SELECT full_sync_attempt FROM sync_state WHERE repo = ?", (repo,)
+    ).fetchone()
+    return row["full_sync_attempt"] if row is not None else None
+
+
+def _details_complete(
+    list_raw: dict,
+    children_complete: dict | None,
+    flags: dict | None,
+    partial_observation: bool,
+) -> int:
+    """Normalize the skip memory's completeness flag (issue #229 PC-4).
+
+    A plain-REST item carries children_complete[section]=False by PROVENANCE
+    (sync.py marks a successful per-item REST fetch), not by failure, so it
+    counts complete. Only a genuine source-flagged truncation / incomplete
+    marker, a partial observation, or a non-REST degradation keeps the item
+    incomplete (0), never skipped."""
+    if partial_observation:
+        return 0
+    flags = flags or {}
+    children_complete = children_complete or {}
+    # Only the per-item-REST-served sections decide completeness. The
+    # GraphQL-only sections (timeline, links_*, pr_commits) are False when
+    # they were never carried, which is NOT a degradation (a plain REST source
+    # simply answers nothing for them); a carried-but-truncated one is caught
+    # by its own flag below.
+    for section in _PER_ITEM_REST_SECTIONS:
+        if children_complete.get(section):
+            continue
+        if list_raw.get(section + "_incomplete") or flags.get(section + "_incomplete"):
+            return 0
+        # False without a flag is provenance: a successful per-item fetch.
+    if flags.get("files_union_only"):
+        return 0
+    for flag in ("timeline_incomplete", "pr_commits_incomplete",
+                 "closing_refs_incomplete"):
+        if flags.get(flag):
+            return 0
+    for key in flags:
+        if key.startswith("links_overflow_"):
+            return 0
+    return 1
+
+
+def _persisted_covered(
+    conn: sqlite3.Connection,
+    repo: str,
+    attempt: str,
+    number: int,
+    occurrence: int,
+    row_ts: object,
+    bulk_children: bool,
+    include_patches: bool,
+) -> bool:
+    """True when the attempt already completed this observation: the row at
+    (repo, number, attempt, occurrence) matches the listed updated_at, is
+    details-complete, and was produced under the current profile."""
+    row = conn.execute(
+        "SELECT updated_at, details_complete, bulk_children, include_patches"
+        " FROM sync_attempt_items"
+        " WHERE repo = ? AND number = ? AND attempt = ? AND occurrence = ?",
+        (repo, number, attempt, occurrence),
+    ).fetchone()
+    if row is None or row["details_complete"] != 1:
+        return False
+    if row["updated_at"] != row_ts:
+        return False
+    if bool(row["bulk_children"]) != bulk_children:
+        return False
+    if bool(row["include_patches"]) != include_patches:
+        return False
+    return True
+
+
+def _record_attempt_item(
+    conn: sqlite3.Connection,
+    repo: str,
+    attempt: str | None,
+    number: int,
+    occurrence: int,
+    list_raw: dict,
+    children_complete: dict | None,
+    flags: dict | None,
+    partial_observation: bool,
+    bulk_children: bool,
+    include_patches: bool,
+) -> None:
+    """Upsert the skip memory for one observation (issue #229). A NULL attempt
+    writes nothing (PC-2): the row never satisfies an attempt match, so it
+    never causes a skip."""
+    if attempt is None:
+        return
+    conn.execute(
+        """
+        INSERT INTO sync_attempt_items
+            (repo, number, attempt, occurrence, updated_at, details_complete,
+             bulk_children, include_patches, fetched_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(repo, number, attempt, occurrence) DO UPDATE SET
+            updated_at = excluded.updated_at,
+            details_complete = excluded.details_complete,
+            bulk_children = excluded.bulk_children,
+            include_patches = excluded.include_patches,
+            fetched_at = excluded.fetched_at
+        """,
+        (
+            repo, number, attempt, occurrence,
+            list_raw.get("updated_at"),
+            _details_complete(list_raw, children_complete, flags, partial_observation),
+            1 if bulk_children else 0,
+            1 if include_patches else 0,
+            utcnow(),
+        ),
+    )
 
 
 #: Rate-limit windows slept through before giving up (issue #5). The
@@ -1633,6 +1781,30 @@ def _retry_torn_pending(
                 pr_commits=pr_commits,
                 advance_watermark=True,
             ))
+            # Issue #229: record the resolved torn item's skip row at its
+            # PRESERVED torn ordinal, so the next walk's matching delivery
+            # skips it and a later tear never overwrites an earlier
+            # observation's row. NULL (a pre-v16 pending row or a tear that
+            # predated the column) means "ordinal unknown": record at the
+            # reserved occurrence 0, which no listing delivery consults, so the
+            # item is re-fetched rather than wrongly skipped.
+            torn_ord = None
+            if "torn_occurrence" in {
+                r[1] for r in conn.execute("PRAGMA table_info(sync_pending)")
+            }:
+                torn_row = conn.execute(
+                    "SELECT torn_occurrence FROM sync_pending"
+                    " WHERE repo = ? AND number = ? AND reason = 'torn'",
+                    (repo, n),
+                ).fetchone()
+                if torn_row is not None:
+                    torn_ord = torn_row["torn_occurrence"]
+            _record_attempt_item(
+                conn, repo, _current_attempt(conn, repo), n,
+                torn_ord if torn_ord is not None else 0,
+                row, children_complete, flags, False,
+                False, include_patches,
+            )
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -2138,6 +2310,12 @@ def sync_repo(
                     # silently skip everything older than it.
                     since = floor
         pending_at_start = bool(row is not None and row["full_sync_pending"])
+        # Issue #229: capture the resume flag BEFORE the full-start block
+        # below overrides pending_at_start, so a pure resume (an interrupted
+        # full sync re-walking from the beginning) is distinguishable from a
+        # fresh full-sync start. A fresh start rotates the attempt; a resume
+        # keeps it.
+        resuming_full = pending_at_start
         if numbers is None and pending_at_start and since is not None:
             # An unfinished full sync completes as a FULL sync (issue #66
             # AC12/AC13 on the resumed path; PR #76 review PRR-013): the
@@ -2186,15 +2364,47 @@ def sync_repo(
                 # Beginning a full sync (fresh repo or --force): mark it pending
                 # so a crash mid-run leaves complete=false, and the resuming run
                 # can stamp last_full_sync_at when it drains the listing.
-                conn.execute(
-                    "UPDATE sync_state SET full_sync_pending = 1 WHERE repo = ?", (repo,)
-                )
+                # Issue #229: rotate the attempt id on a FRESH start or --force;
+                # a pure resume keeps the existing attempt (generating one if
+                # absent) so its per-item skip memory keeps its identity.
+                attempt_cols = "full_sync_attempt" in {
+                    r[1] for r in conn.execute("PRAGMA table_info(sync_state)")
+                }
+                if attempt_cols and (force_reset_open or not resuming_full):
+                    conn.execute(
+                        "UPDATE sync_state SET full_sync_pending = 1,"
+                        " full_sync_attempt = ? WHERE repo = ?",
+                        (uuid.uuid4().hex, repo),
+                    )
+                elif attempt_cols:
+                    arow = conn.execute(
+                        "SELECT full_sync_attempt FROM sync_state WHERE repo = ?",
+                        (repo,),
+                    ).fetchone()
+                    att = arow["full_sync_attempt"] if arow is not None else None
+                    if att is None:
+                        conn.execute(
+                            "UPDATE sync_state SET full_sync_attempt = ?"
+                            " WHERE repo = ?",
+                            (uuid.uuid4().hex, repo),
+                        )
+                else:
+                    conn.execute(
+                        "UPDATE sync_state SET full_sync_pending = 1 WHERE repo = ?",
+                        (repo,),
+                    )
                 conn.commit()
                 pending_at_start = True
             # "full" in the result means: this run completes a full sync (it
             # started one, or it resumed an interrupted one to a clean finish).
             full = since is None or pending_at_start
             started_full = since is None
+        # Issue #229: the attempt id whose per-item skip memory this run reads
+        # and writes (None on a pre-v16 store or before the first full sync),
+        # and the run-local per-number delivery ordinal — the occurrence key
+        # that gives two observations of one number distinct identities.
+        current_attempt = _current_attempt(conn, repo)
+        attempt_deliveries: dict[int, int] = {}
         seen_numbers: set[int] = set()
         # Issue #88: the run-local malformed-row obligation. `malformed_seen`
         # gates the deletion oracle, the clean-finish stamps and the floor
@@ -2336,27 +2546,59 @@ def sync_repo(
                     # again, never its children a second time.
                     provided_map: dict[int, dict] = {}
                     fetch = getattr(source, "fetch_children", None)
-                    if (
-                        callable(fetch)
-                        and child_batch
-                        and not rest_degraded
-                        and not _batch_fully_covered(
-                            child_batch, ingested_versions, ingested_numbers,
-                            prev_pass_counts,
-                        )
-                    ):
-                        try:
-                            provided_map = _retry_required_read(fetch, child_batch) or {}
-                        except GitHubError as exc:
-                            if _rate_attrs(exc) is not None:
-                                raise  # a window: the attempt loop sleeps it out
-                            if not _degradable_error(exc):
-                                raise
-                            # GraphQL is unavailable: degrade ONCE, log the
-                            # one row, and let this and every later item take
-                            # the per-item REST path.
-                            rest_degraded = True
-                            _log_graphql_unavailable(conn, repo, exc)
+                    if callable(fetch) and child_batch and not rest_degraded:
+                        # Issue #229: partition the page into rows the attempt
+                        # already persisted-complete and rows that are not. Only
+                        # the uncovered rows go to the bulk children call; a
+                        # fully-covered page skips it entirely. The persisted
+                        # check is OCCURRENCE-SPECIFIC and mirrors the per-item
+                        # loop's delivery counter, so a re-delivery of one number
+                        # at a NEW occurrence (two observations, same
+                        # updated_at, different children) is not wrongly skipped
+                        # here — each observation keeps its own skip row.
+                        uncovered_batch = child_batch
+                        if current_attempt is not None and _attempt_items_available(conn):
+                            bulk_mode = True
+                            occ_seen: dict[int, int] = {}
+                            uncovered_batch = []
+                            for raw in child_batch:
+                                number = (
+                                    strict_int(raw.get("number"))
+                                    if isinstance(raw, dict) else None
+                                )
+                                if number is None:
+                                    uncovered_batch.append(raw)
+                                    continue
+                                occurrence = (
+                                    attempt_deliveries.get(number, 0)
+                                    + occ_seen.get(number, 0) + 1
+                                )
+                                occ_seen[number] = occ_seen.get(number, 0) + 1
+                                if not _persisted_covered(
+                                    conn, repo, current_attempt, number,
+                                    occurrence, raw.get("updated_at"),
+                                    bulk_mode, include_patches,
+                                ):
+                                    uncovered_batch.append(raw)
+                        if (
+                            uncovered_batch
+                            and not _batch_fully_covered(
+                                uncovered_batch, ingested_versions, ingested_numbers,
+                                prev_pass_counts,
+                            )
+                        ):
+                            try:
+                                provided_map = _retry_required_read(fetch, uncovered_batch) or {}
+                            except GitHubError as exc:
+                                if _rate_attrs(exc) is not None:
+                                    raise  # a window: the attempt loop sleeps it out
+                                if not _degradable_error(exc):
+                                    raise
+                                # GraphQL is unavailable: degrade ONCE, log the
+                                # one row, and let this and every later item take
+                                # the per-item REST path.
+                                rest_degraded = True
+                                _log_graphql_unavailable(conn, repo, exc)
                     for list_raw in batch:
                         malformed_reason, number = _malformed_listing(list_raw)
                         if malformed_reason is not None:
@@ -2383,6 +2625,12 @@ def sync_repo(
                         seen_numbers.add(number)
                         pass_numbers.add(number)
                         pass_counts[number] = pass_counts.get(number, 0) + 1
+                        # Issue #229: this is the k-th delivery of N across all
+                        # passes; its occurrence key is k. Two observations of
+                        # one number (same updated_at, different children) take
+                        # distinct ordinals, so each is judged by its own row.
+                        occurrence = attempt_deliveries.get(number, 0) + 1
+                        attempt_deliveries[number] = occurrence
                         if _already_covered(
                             number,
                             ingested_versions.get(number),
@@ -2395,6 +2643,26 @@ def sync_repo(
                             # run already covered: coverage is proven, so
                             # nothing is re-fetched and no second
                             # observation is recorded.
+                            last_number = number
+                            continue
+                        # Issue #229: the run-local coverage gates said nothing;
+                        # consult the attempt's persisted skip memory. A hit
+                        # means this attempt already completed this exact
+                        # observation, so the detail fetch is skipped and
+                        # coverage is recorded for the run-local gates.
+                        if (
+                            current_attempt is not None
+                            and _attempt_items_available(conn)
+                            and _persisted_covered(
+                                conn, repo, current_attempt, number, occurrence,
+                                list_raw.get("updated_at"),
+                                bool(callable(getattr(source, "fetch_children", None)))
+                                and not rest_degraded,
+                                include_patches,
+                            )
+                        ):
+                            ingested_numbers.add(number)
+                            ingested_versions[number] = list_raw.get("updated_at")
                             last_number = number
                             continue
                         kind = item_kind(list_raw)
@@ -2557,6 +2825,22 @@ def sync_repo(
                                 write_pending(conn, repo, [number], "torn")
                                 conn.execute("BEGIN IMMEDIATE")
                                 try:
+                                    # Issue #229: retain the delivery ordinal the
+                                    # observation tore at, so the torn retry
+                                    # records its skip row at that ordinal (a
+                                    # re-tear refreshes it). NULL stays NULL on a
+                                    # pre-v16 store.
+                                    if "torn_occurrence" in {
+                                        r[1] for r in conn.execute(
+                                            "PRAGMA table_info(sync_pending)"
+                                        )
+                                    }:
+                                        conn.execute(
+                                            "UPDATE sync_pending SET torn_occurrence = ?"
+                                            " WHERE repo = ? AND number = ?"
+                                            " AND reason = 'torn'",
+                                            (occurrence, repo, number),
+                                        )
                                     log_fetch(
                                         conn, repo, "item", str(number),
                                         note=(
@@ -2720,6 +3004,20 @@ def sync_repo(
                                     str(number),
                                     note="truncated at GitHub 3000-file cap",
                                 )
+                            # Issue #229: record the attempt's skip memory for
+                            # this observation, atomically with the ingest. A
+                            # listing delivery keys the row at its delivery
+                            # ordinal; an out-of-band targeted refresh keys it
+                            # at the reserved occurrence 0, which no listing
+                            # delivery consults.
+                            _record_attempt_item(
+                                conn, repo, current_attempt, number,
+                                0 if target_numbers is not None else occurrence,
+                                list_raw, children_complete, flags,
+                                bool(partial_observation),
+                                isinstance(provided_map.get(number), dict),
+                                include_patches,
+                            )
                             conn.commit()
                         except BaseException:
                             conn.rollback()
