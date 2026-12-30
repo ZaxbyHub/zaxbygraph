@@ -9,8 +9,8 @@
 - **#193** Eval adds deterministic `--sample` and `--pair-replay` diagnostics,
   including visibility, attribution, operation costs, and coded refusal details.
 - **#228** Run `zaxbygraph threads N` to list unresolved review threads on a
-  pull request. The command reports the head, total thread count and any
-  gaps in coverage. It reads GitHub directly and leaves the index unchanged.
+  pull request. The command reports the head, total thread count and coverage
+  gaps it can detect. It reads GitHub directly and leaves the index unchanged.
 
 ## [0.10.0]
 

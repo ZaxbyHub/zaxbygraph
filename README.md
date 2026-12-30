@@ -1106,7 +1106,10 @@ An oversized response fails the read. Reaching a pagination or time
 budget between pages marks the result incomplete. If no page arrives
 before the deadline, the command fails. GitHub can resolve or reopen a
 thread between pages without changing the PR head or the total, so the
-result can include observations from different moments.
+result can include observations from different moments. Thread additions
+or removals can also change membership between pages. A stable head and
+count, even with `incomplete: false`, is not a transactional guarantee that
+every thread present throughout the read was observed.
 
 All formats keep the coverage fields together. JSON Lines emits one
 envelope for the whole result. Field projection and `--max-age` are
