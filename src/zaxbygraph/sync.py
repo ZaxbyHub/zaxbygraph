@@ -2338,8 +2338,8 @@ def sync_repo(
             # non-NULL watermark to the floor), and if this run then fails
             # for an unrelated reason the floor must still be there for the
             # next one. It clears on a clean finish like any other run's.
-            # Keep this reset in the same transaction as the pre-listing
-            # coverage pin below.  Committing the reset first would create a
+            # Keep this reset in the same transaction as a pre-listing
+            # coverage marker below (floor or full-sync pending).  Committing the reset first would create a
             # crash window that falsely advertises a clean, from-zero store.
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
@@ -2412,9 +2412,13 @@ def sync_repo(
                 conn.rollback()
                 raise
         elif force_reset_open:
-            # The force reset can reach this branch when the floor pin is
-            # deferred for a torn retry or when the store predates v12. Commit
-            # the reset before any source work.
+            # A deferred floor must not leave the reset looking complete if
+            # the process dies before the later full-sync setup.
+            if since is None:
+                conn.execute(
+                    "UPDATE sync_state SET full_sync_pending = 1 WHERE repo = ?",
+                    (repo,),
+                )
             conn.commit()
         if numbers is not None:
             # Targeted refresh (issue #23): never starts or completes a full
