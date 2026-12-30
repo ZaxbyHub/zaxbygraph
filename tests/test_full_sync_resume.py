@@ -960,14 +960,30 @@ def _scenario_upgrade_v15_to_v16() -> None:
             (REPO,),
         )
         conn.commit()
+        # First resume: NULL attempt + pending => fresh attempt => re-fetch all
+        # 3, recording attempt rows; interrupt BEFORE finish so the attempt stays
+        # live for the second resume.
         src2 = RecordingDetailSource()
         _seed(src2, 3)
-        sync_repo(conn, src2, REPO)  # fresh attempt, re-fetches all 3
+        src2.fail_releases = True
+        _expect_interrupted(conn, src2)
         rows = conn.execute(
             "SELECT number, attempt FROM sync_attempt_items WHERE repo = ?",
             (REPO,),
         ).fetchall()
         assert len(rows) == 3, f"v16 full sync must record attempt rows; got {rows}"
+        assert _pending(conn) == 1, "the interrupted first resume must stay pending"
+        # Second resume: the three recorded rows are complete => all 3 skipped,
+        # attempt cleared. This is the "then a second resume skips" the comment
+        # above promises.
+        src3 = RecordingDetailSource()
+        _seed(src3, 3)
+        sync_repo(conn, src3, REPO)
+        assert src3.detail_calls == [], (
+            f"a safe subsequent resume must skip all recorded items; got "
+            f"{src3.detail_calls}"
+        )
+        assert _pending(conn) == 0, "the second resume must clear full_sync_pending"
     finally:
         conn.close()
         td.cleanup()
@@ -1008,6 +1024,18 @@ def _scenario_legacy_ordinal() -> None:
         ).fetchone()
         assert row is not None, (
             "a NULL torn ordinal must record at reserved occurrence 0"
+        )
+        # The occurrence=0 row is RESERVED and no listing delivery consults it,
+        # so the next walk re-fetches item 3 at its real occurrence rather than
+        # skipping it on the strength of the reserved-ordinal row. Bump its
+        # updated_at past the watermark so the listing re-delivers it.
+        src.issues[3]["updated_at"] = ts(900_002)
+        src.fail_releases = False
+        src.detail_calls = []
+        sync_repo(conn, src, REPO)
+        assert 3 in src.detail_calls, (
+            f"a NULL-ordinal torn item must be re-fetched on the next walk;"
+            f" got {sorted(src.detail_calls)}"
         )
     finally:
         conn.close()
