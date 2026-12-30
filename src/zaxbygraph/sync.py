@@ -2308,6 +2308,19 @@ def sync_repo(
                 "UPDATE sync_state SET issues_since = NULL, last_error = NULL WHERE repo = ?",
                 (repo,),
             )
+            # Issue #229 R9: rotate the attempt id in the SAME transaction as
+            # the force reset. Committing the reset before the rotation would
+            # leave a crash window in which the store is reset but the old
+            # pending attempt's skip rows are still live, so the next resume
+            # would reuse them despite the force reset.
+            if "full_sync_attempt" in {
+                r[1] for r in conn.execute("PRAGMA table_info(sync_state)")
+            }:
+                conn.execute(
+                    "UPDATE sync_state SET full_sync_pending = 1,"
+                    " full_sync_attempt = ? WHERE repo = ?",
+                    (uuid.uuid4().hex, repo),
+                )
             force_reset_open = True
 
         row = conn.execute(
@@ -2403,7 +2416,10 @@ def sync_repo(
                 attempt_cols = "full_sync_attempt" in {
                     r[1] for r in conn.execute("PRAGMA table_info(sync_state)")
                 }
-                if attempt_cols and (force_reset_open or not resuming_full):
+                # Issue #229 R9: a --force run already rotated the attempt in
+                # the force-reset transaction above, so it must not rotate
+                # again here; only a fresh (non-resume, non-force) start does.
+                if attempt_cols and not resuming_full and not force_reset_open:
                     conn.execute(
                         "UPDATE sync_state SET full_sync_pending = 1,"
                         " full_sync_attempt = ? WHERE repo = ?",
@@ -2590,7 +2606,15 @@ def sync_repo(
                         # updated_at, different children) is not wrongly skipped
                         # here — each observation keeps its own skip row.
                         uncovered_batch = child_batch
-                        if current_attempt is not None and _attempt_items_available(conn):
+                        # Issue #229 R8: a targeted refresh (--numbers) must
+                        # fetch every requested item independently of the
+                        # full-attempt skip memory, so the persisted partition
+                        # only applies to an ordinary listing run.
+                        if (
+                            current_attempt is not None
+                            and numbers is None
+                            and _attempt_items_available(conn)
+                        ):
                             bulk_mode = True
                             occ_seen: dict[int, int] = {}
                             uncovered_batch = []
@@ -2682,9 +2706,12 @@ def sync_repo(
                         # consult the attempt's persisted skip memory. A hit
                         # means this attempt already completed this exact
                         # observation, so the detail fetch is skipped and
-                        # coverage is recorded for the run-local gates.
+                        # coverage is recorded for the run-local gates. A
+                        # targeted refresh (--numbers) is excluded (R8): it
+                        # always fetches the requested items.
                         if (
                             current_attempt is not None
+                            and numbers is None
                             and _attempt_items_available(conn)
                             and _persisted_covered(
                                 conn, repo, current_attempt, number, occurrence,

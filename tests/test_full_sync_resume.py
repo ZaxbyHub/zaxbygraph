@@ -1098,6 +1098,82 @@ def _scenario_capped_inventory_refetch() -> None:
         td.cleanup()
 
 
+def _scenario_targeted_refresh_not_skipped() -> None:
+    """R8: a targeted refresh (--numbers) during a pending full sync fetches
+    the requested item even when the live attempt already persisted it
+    complete. The full-attempt skip memory must never suppress a requested
+    detail fetch."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 6)
+        # Interrupt after item 3: items 1-3 get skip rows at the live attempt.
+        src.fail_from = 4
+        _expect_interrupted(conn, src)
+        assert _pending(conn) == 1, "the interrupted full sync must stay pending"
+        attempt = conn.execute(
+            "SELECT full_sync_attempt FROM sync_state WHERE repo = ?", (REPO,)
+        ).fetchone()[0]
+        assert attempt is not None, "the live attempt must be present"
+        # A targeted refresh of item 1 (already persisted-complete at this
+        # attempt) must still fetch it.
+        src.fail_from = None
+        src.detail_calls = []
+        sync_repo(conn, src, REPO, numbers=[1])
+        assert 1 in src.detail_calls, (
+            f"a targeted refresh must fetch the requested item even when the"
+            f" live attempt persisted it complete; got {sorted(src.detail_calls)}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_force_reset_rotates_atomically() -> None:
+    """R9: a --force run rotates the attempt in the same transaction as the
+    force reset, so an interrupted --force never leaves the old pending
+    attempt's skip rows live. After an interrupted --force the attempt is new,
+    pending stays set, and the old attempt's completed items are re-fetched
+    rather than skipped."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 6)
+        # A pending full sync with a live attempt and skip rows for items 1-3.
+        src.fail_from = 4
+        _expect_interrupted(conn, src)
+        old_attempt = conn.execute(
+            "SELECT full_sync_attempt FROM sync_state WHERE repo = ?", (REPO,)
+        ).fetchone()[0]
+        assert old_attempt is not None, "a live attempt must exist before --force"
+        # --force interrupts during the listing (item 5 fails).
+        src.fail_from = 5
+        src.detail_calls = []
+        try:
+            sync_repo(conn, src, REPO, force=True)
+        except AssertionError:
+            raise
+        except Exception:
+            pass
+        else:
+            raise AssertionError("the --force run must fail on the armed fetch")
+        new_attempt = conn.execute(
+            "SELECT full_sync_attempt FROM sync_state WHERE repo = ?", (REPO,)
+        ).fetchone()[0]
+        assert new_attempt is not None and new_attempt != old_attempt, (
+            f"--force must rotate the attempt; old={old_attempt} new={new_attempt}"
+        )
+        assert _pending(conn) == 1, "the interrupted --force must stay pending"
+        # The old attempt's completed items (1-3) were re-fetched, not skipped.
+        assert {1, 2, 3} <= set(src.detail_calls), (
+            f"--force must re-fetch the old attempt's completed items; got"
+            f" {sorted(src.detail_calls)}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -1124,3 +1200,5 @@ def test_skips_completed() -> None:
     _scenario_torn_partial_refetch()
     _scenario_torn_capped_refetch()
     _scenario_legacy_replay_refetch()
+    _scenario_targeted_refresh_not_skipped()
+    _scenario_force_reset_rotates_atomically()
