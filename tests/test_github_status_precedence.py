@@ -216,7 +216,7 @@ class StatusPrecedenceTests(unittest.TestCase):
         cases = (
             (404, "gh: request for issue 404 failed unexpectedly"),
             (410, "gh: request for issue 410 failed unexpectedly"),
-            (403, "gh: lookup not found"),
+            (403, "gh: lookup not found"),  # Item #403, with no HTTP status in the text.
         )
         for number, stderr_text in cases:
             with self.subTest(stderr=stderr_text), tempfile.TemporaryDirectory() as td:
@@ -259,7 +259,7 @@ class StatusPrecedenceTests(unittest.TestCase):
                 finally:
                     conn.close()
 
-    def test_true_item_404_also_preserves_confirmed_410_behavior(self) -> None:
+    def test_true_item_410_marks_the_named_item_deleted(self) -> None:
         """A confirmed HTTP 410 still marks the item unavailable."""
         with tempfile.TemporaryDirectory() as td:
             conn = connect(Path(td) / "history.db")

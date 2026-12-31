@@ -473,8 +473,8 @@ class GhApiSource:
         deleted repository answers 404 for every item path exactly the way
         genuinely-deleted items do, so a per-item verdict built from that
         pattern alone would fabricate deletions out of an access failure.
-        A 200 means readable; 404/410 means it is not. Any other status
-        propagates — a transient or permission failure is neither verdict,
+        A 200 means readable. Only a confirmed HTTP 404 or 410 means it
+        is unreadable. Unconfirmed missing responses and other errors propagate,
         and the caller reports it instead of guessing."""
         try:
             data = self._api(f"repos/{self.slug}")
