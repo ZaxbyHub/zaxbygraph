@@ -3063,16 +3063,17 @@ def _scenario_sidecar_settles_before_append() -> None:
     src = FakeGitHubSource()
     src.add_issue(issue(1, title="one", updated_at=ts(10)))
 
-    # Writer B's open-time settlement captures a baseline sidecar size (the
-    # first _sidecar_file_size call). Writer A then appends an orphaned bundle
-    # (flushed, never committed), which the next size probe observes as growth
-    # (the second call), forcing B's next item to settle it under the lock.
-    real_size = sync_mod._sidecar_file_size
-    size_calls = [0]
+    # Writer B's open-time settlement records a baseline recording identity (the
+    # first _sidecar_recording_identity call). Writer A then appends an orphaned
+    # bundle (flushed, never committed), which B's next item-path settlement
+    # (the second identity call) observes as a changed recording, forcing it to
+    # settle the orphan under the lock before appending.
+    real_ident = sync_mod._sidecar_recording_identity
+    ident_calls = [0]
 
-    def psize(jp):
-        size_calls[0] += 1
-        if size_calls[0] == 2:
+    def pident(jp):
+        ident_calls[0] += 1
+        if ident_calls[0] == 2:
             with events.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({
                     "resource": "item_bundle",
@@ -3081,13 +3082,13 @@ def _scenario_sidecar_settles_before_append() -> None:
                                 "owner": sync_mod._sidecar_owner(conn, REPO)},
                 }) + "\n")
                 fh.flush()
-        return real_size(jp)
+        return real_ident(jp)
 
-    sync_mod._sidecar_file_size = psize
+    sync_mod._sidecar_recording_identity = pident
     try:
         sync_repo(conn, src, REPO, jsonl_path=shared)
     finally:
-        sync_mod._sidecar_file_size = real_size
+        sync_mod._sidecar_recording_identity = real_ident
 
     text = events.read_text(encoding="utf-8")
     assert '"orphanA"' not in text, (
@@ -3290,16 +3291,17 @@ def _scenario_sidecar_settles_oversized_orphan() -> None:
     src = FakeGitHubSource()
     src.add_issue(issue(1, title="one", updated_at=ts(10)))
 
-    # Writer B's open settlement captures a baseline size (first size probe).
-    # Writer A then appends an OVERSIZED orphaned bundle (a single JSON line far
-    # beyond any 64 KiB window), observed as growth by the next size probe.
-    real_size = sync_mod._sidecar_file_size
-    size_calls = [0]
+    # Writer B's open settlement records a baseline identity (first identity
+    # probe). Writer A then appends an OVERSIZED orphaned bundle (a single JSON
+    # line far beyond any 64 KiB window), observed as a changed recording by
+    # B's next item-path settlement (the second identity probe).
+    real_ident = sync_mod._sidecar_recording_identity
+    ident_calls = [0]
     big_body = "x" * 200_000
 
-    def psize(jp):
-        size_calls[0] += 1
-        if size_calls[0] == 2:
+    def pident(jp):
+        ident_calls[0] += 1
+        if ident_calls[0] == 2:
             with events.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({
                     "resource": "item_bundle",
@@ -3308,13 +3310,13 @@ def _scenario_sidecar_settles_oversized_orphan() -> None:
                                 "owner": sync_mod._sidecar_owner(conn, REPO)},
                 }) + "\n")
                 fh.flush()
-        return real_size(jp)
+        return real_ident(jp)
 
-    sync_mod._sidecar_file_size = psize
+    sync_mod._sidecar_recording_identity = pident
     try:
         sync_repo(conn, src, REPO, jsonl_path=shared)
     finally:
-        sync_mod._sidecar_file_size = real_size
+        sync_mod._sidecar_recording_identity = real_ident
 
     text = events.read_text(encoding="utf-8")
     assert '"orphanBig"' not in text, (
@@ -3605,6 +3607,78 @@ def _scenario_sidecar_same_size_rewrite_settles_orphan() -> None:
     td.cleanup()
 
 
+def _scenario_sidecar_replaced_under_open_handle_refused() -> None:
+    """R36/SC-4: the file verified under the lock must be the file that receives
+    the bundle and acknowledgement. If events.jsonl is replaced while a writer
+    holds its append handle, the path-based settlement and the handle can point
+    at different recordings; the item path must refuse before commit (or keep
+    the committed bundle visible in the sidecar the path names)."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+    other = shared / "other.jsonl"
+    other.write_text("", encoding="utf-8")
+
+    # The identity check must distinguish a handle over one recording from a
+    # path naming another, and agree when they are the same recording.
+    h_other = other.open("a", encoding="utf-8")
+    h_events = events.open("a", encoding="utf-8")
+    try:
+        assert not sync_mod._sidecar_handle_matches_path(h_other, shared), (
+            "a handle over other.jsonl must not match a path naming events.jsonl"
+        )
+        assert sync_mod._sidecar_handle_matches_path(h_events, shared), (
+            "a handle over events.jsonl must match a path naming events.jsonl"
+        )
+    finally:
+        h_other.close()
+        h_events.close()
+
+    # End-to-end: replace events.jsonl while the append handle is open, then let
+    # the next item commit. The item must be refused, or its bundle must be
+    # present in the sidecar the path names.
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    real_bounded = sync_mod._settle_sidecar_bounded
+    swapped = [False]
+
+    def pbounded(c, jp, r):
+        if not swapped[0]:
+            swapped[0] = True
+            staged = jp / "events.jsonl.staged"
+            staged.write_bytes(
+                b'{"resource": "item_bundle", "payload": {"number": 99, '
+                b'"token": "replX", "item": {"number": 99}}}\n'
+            )
+            try:
+                os.replace(staged, jp / "events.jsonl")
+            except OSError:
+                pass  # platform blocks replacing an open file; the unit check above
+                      # still proves the identity divergence is detected
+        return real_bounded(c, jp, r)
+
+    sync_mod._settle_sidecar_bounded = pbounded
+    raised = None
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=shared)
+    except BaseException as exc:
+        raised = exc
+    finally:
+        sync_mod._settle_sidecar_bounded = real_bounded
+
+    text = events.read_text(encoding="utf-8")
+    assert raised is not None or '"number": 1' in text, (
+        "a replaced sidecar must refuse the item or keep its bundle visible"
+    )
+    conn.close()
+    td.cleanup()
+
+
 def _scenario_mixed_live_gone_settlement_cost_is_bounded() -> None:
     """SC-12: a mixed live/gone targeted run must not rescan the recording per
     item. The gone path's acknowledgement updates the SAME validated state the
@@ -3844,5 +3918,6 @@ def test_skips_completed() -> None:
     _scenario_deletion_settlement_cost_is_bounded()
     _scenario_targeted_gone_settlement_cost_is_bounded()
     _scenario_sidecar_same_size_rewrite_settles_orphan()
+    _scenario_sidecar_replaced_under_open_handle_refused()
     _scenario_mixed_live_gone_settlement_cost_is_bounded()
     _scenario_bulk_omitted_payload_drop_consumed()

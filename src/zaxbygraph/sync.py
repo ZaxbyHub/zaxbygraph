@@ -2520,6 +2520,25 @@ def _sidecar_recording_identity(jsonl_path: Path | None):
     return (st.st_size, st.st_mtime_ns, st.st_ino)
 
 
+def _sidecar_handle_matches_path(handle: TextIO | None, jsonl_path: Path | None) -> bool:
+    """True when the open append handle and the sidecar path identify the SAME
+    recording (issue #229 R36/SC-4). On a filesystem that permits replacing an
+    open file, the path can be repointed under a live handle: settlement and the
+    settled cache stat the PATH, while the bundle and acknowledgement are
+    written through the HANDLE. Without this check the item, watermark and memo
+    can commit while their bundle lands in a file no longer reachable as
+    events.jsonl. An unverifiable pair (no sidecar, or a stat that fails) is
+    treated as matching so a sidecar-less run is never blocked."""
+    if handle is None or jsonl_path is None:
+        return True
+    try:
+        hst = os.fstat(handle.fileno())
+        pst = (jsonl_path / "events.jsonl").stat()
+    except OSError:
+        return True
+    return (hst.st_ino, hst.st_dev) == (pst.st_ino, pst.st_dev)
+
+
 def _sidecar_note_settled(jsonl_path: Path | None) -> None:
     """Record the current recording identity as settled for this sidecar
     directory. Call under the sidecar write lock after a settle or an append+ack."""
@@ -3608,6 +3627,19 @@ def sync_repo(
                             # (SC-12/R34), so a mixed live/gone listing does not
                             # rescan after every gone bundle.
                             if jsonl_path is not None:
+                                # The file verified under the lock must be the
+                                # file that receives this bundle: if the path was
+                                # replaced under the open append handle, refuse
+                                # before the item transaction commits rather than
+                                # commit to a recording no longer at the path
+                                # (issue #229 R36/SC-4).
+                                if not _sidecar_handle_matches_path(
+                                    jsonl_handle, jsonl_path
+                                ):
+                                    raise ValueError(
+                                        "sidecar recording was replaced under the "
+                                        "open append handle"
+                                    )
                                 _settle_sidecar_bounded(conn, jsonl_path, repo)
                             conn.execute("BEGIN IMMEDIATE")
                             partial_observation = change_tracking.run_tracked(conn, lambda: ingest_item(
