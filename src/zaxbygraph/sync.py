@@ -2209,6 +2209,56 @@ def _acknowledge_sidecar_bundle(handle: TextIO | None, token: str | None) -> Non
     _write_jsonl(handle, "item_bundle_commit", {"token": token})
 
 
+def _bulk_payloads_by_occurrence(
+    fetch,
+    child_batch: list,
+    uncovered_batch: list,
+    attempt_deliveries: dict[int, int],
+) -> dict[tuple[int, int], dict]:
+    """Bulk-fetch children for a listing page, keyed by (number, occurrence).
+
+    The source's fetch_children returns one payload per NUMBER, so a number
+    delivered more than once in a page cannot share a payload without the later
+    delivery losing its own children (issue #229 R23). Each delivery of a
+    duplicated number is fetched separately — covered deliveries included, so a
+    memo invalidated mid-page still has its bulk-only sections — while
+    single-delivery numbers are fetched in one batch. The occurrence matches the
+    per-item loop's delivery counter (prior deliveries + within-page index), so
+    the per-item lookup can key by (number, occurrence)."""
+    uncovered_ids = {id(raw) for raw in uncovered_batch}
+    total: dict[int, int] = {}
+    for raw in child_batch:
+        if isinstance(raw, dict):
+            n = strict_int(raw.get("number"))
+            if n is not None:
+                total[n] = total.get(n, 0) + 1
+    out: dict[tuple[int, int], dict] = {}
+    single_rows: list[dict] = []
+    seen: dict[int, int] = {}
+    for raw in child_batch:
+        if not isinstance(raw, dict):
+            continue
+        n = strict_int(raw.get("number"))
+        if n is None:
+            continue
+        if total.get(n, 1) == 1:
+            if id(raw) in uncovered_ids:
+                single_rows.append(raw)
+        else:
+            idx = seen.get(n, 0)
+            seen[n] = idx + 1
+            occ = attempt_deliveries.get(n, 0) + idx + 1
+            sub = _retry_required_read(fetch, [raw]) or {}
+            payload = sub.get(n)
+            if payload is not None:
+                out[(n, occ)] = payload
+    if single_rows:
+        for n, payload in (_retry_required_read(fetch, single_rows) or {}).items():
+            n = int(n)
+            out[(n, attempt_deliveries.get(n, 0) + 1)] = payload
+    return out
+
+
 def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> None:
     """Settle the events.jsonl tail against the committed store before any new
     observation is appended (issue #229).
@@ -2923,7 +2973,7 @@ def sync_repo(
                     # verification pass re-listing a stable window) is NOT
                     # re-fetched: the coverage proof needs the listing page
                     # again, never its children a second time.
-                    provided_map: dict[int, dict] = {}
+                    provided_map: dict[tuple[int, int], dict] = {}
                     fetch = getattr(source, "fetch_children", None)
                     if callable(fetch) and child_batch and not rest_degraded:
                         # Issue #229: partition the page into rows the attempt
@@ -2980,7 +3030,10 @@ def sync_repo(
                                 advance_page()
                         elif uncovered_batch:
                             try:
-                                provided_map = _retry_required_read(fetch, uncovered_batch) or {}
+                                provided_map = _bulk_payloads_by_occurrence(
+                                    fetch, child_batch, uncovered_batch,
+                                    attempt_deliveries,
+                                )
                             except GitHubError as exc:
                                 if _rate_attrs(exc) is not None:
                                     raise  # a window: the attempt loop sleeps it out
@@ -3061,11 +3114,11 @@ def sync_repo(
                             last_number = number
                             continue
                         kind = item_kind(list_raw)
-                        # Consume the bulk payload: it is keyed by NUMBER, so a
-                        # second delivery of the same number in this page must
-                        # not reuse the first's payload (issue #229 R23). Popping
-                        # leaves the later occurrence to the per-item path.
-                        provided = provided_map.pop(number, None)
+                        # Consume this delivery's bulk payload, keyed by
+                        # (number, occurrence) so a second delivery of the same
+                        # number in this page does not reuse the first's payload
+                        # (issue #229 R23).
+                        provided = provided_map.pop((number, occurrence), None)
                         is_replay = isinstance(provided, dict) and isinstance(
                             provided.get("children_complete"), dict
                         )

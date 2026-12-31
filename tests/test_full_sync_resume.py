@@ -2407,14 +2407,18 @@ def _scenario_shared_sidecar_other_repo_preserves_committed_bundle() -> None:
     after = events.read_text(encoding="utf-8")
     # B must only APPEND: A's committed bundle is not B's orphan to truncate.
     assert after.startswith(before), "B must not truncate A's committed bundle"
-    # A's bundle still replays into its own repository.
+    assert '"item_bundle"' in after, "B must have appended its own bundle"
+    # The recording now mixes A and B. Replay must REFUSE it rather than import
+    # B's evidence into A (issue #229 SC-9).
     replay_db = connect(root / "replay.db")
     init_schema(replay_db)
     try:
-        sync_repo(replay_db, JsonlReplaySource(events), REPO)
-        assert replay_db.execute(
-            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
-        ).fetchone() is not None, "A's committed bundle must survive and replay"
+        rejected = False
+        try:
+            sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        except ValueError:
+            rejected = True
+        assert rejected, "replay must refuse a mixed-repository recording"
     finally:
         replay_db.close()
     conn.close()
@@ -2492,39 +2496,50 @@ def _scenario_memo_displacement_refetches_later_occurrence() -> None:
 def _scenario_bulk_partition_occurrence_invalidation() -> None:
     """R23: the bulk children payload is keyed by NUMBER, so a second delivery
     of one number in the same page must not reuse the first's payload. One page
-    delivers number 2 twice; the bulk channel serves BULK markers and the
-    per-item fallback serves PERITEM markers. The second occurrence must be
-    re-fetched per-item, not handed the first's bulk payload."""
+    delivers number 2 twice; fetch_children is called once per occurrence and
+    serves a DISTINCT bulk payload each time. The store must end with the second
+    occurrence's OWN bulk payload — not the first's (a shared payload) and not a
+    per-item fallback value."""
     from fixtures_bulk import PageShapedBulkSource
 
     class R23BulkSource(PageShapedBulkSource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.n2_bulk_calls = 0
+
         def list_issues(self, since):
             yield [deepcopy(self.issues[2]), deepcopy(self.issues[2])]
 
         def fetch_children(self, items):
             self.fetch_children_calls.append(len(items))
-            return {2: {"issue_comments": [comment(800_001, "bulk-A")]}}
+            if any(int(r["number"]) == 2 for r in items):
+                self.n2_bulk_calls += 1
+                cid = 800_000 + self.n2_bulk_calls  # 800001, then 800002
+                return {2: {"issue_comments": [comment(cid, f"bulk-{cid}")]}}
+            return super().fetch_children(items)
 
         def list_issue_comments(self, number):
+            # A per-item fallback value, distinct from both bulk payloads.
             self.fallback_calls += 1
-            return [comment(800_002, "peritem-B")]
+            return [comment(800_003, "peritem")]
 
     td, conn = _open_store()
     try:
         src = R23BulkSource()
         src.add_issue(issue(2, title="two", updated_at="2026-01-01T00:00:00Z"))
-        # A nonzero comment count makes the per-item fallback fetch comments for
-        # the occurrence that has no bulk payload.
         src.issues[2]["comments"] = 1
         sync_repo(conn, src, REPO)
         ids = {row[0] for row in conn.execute(
             "SELECT github_id FROM comments WHERE repo = ? AND number = 2", (REPO,)
         )}
         assert 800_002 in ids, (
-            f"the second occurrence must be re-fetched per-item, got {ids}"
+            f"the second occurrence must keep its own bulk payload, got {ids}"
         )
         assert 800_001 not in ids, (
             f"the second occurrence must not reuse the first's bulk payload: {ids}"
+        )
+        assert 800_003 not in ids, (
+            f"the second occurrence must not fall to per-item: {ids}"
         )
     finally:
         conn.close()

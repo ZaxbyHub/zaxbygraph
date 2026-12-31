@@ -90,6 +90,14 @@ class JsonlReplaySource:
         # the committed store never had.
         acked_tokens: set[str] = set()
         last_bundle_token: str | None = None
+        # Every tokenized bundle's token (issue #229 SC-4): a later
+        # acknowledgement must never make an earlier unverified bundle eligible,
+        # even when a concurrent writer appended behind it.
+        all_tokens: list[str] = []
+        # The owning repository of every bundle that carries one (issue #229
+        # SC-9): a recording mixing more than one repository cannot be
+        # attributed to a single target.
+        owner_repos: set[str] = set()
         # A durable recovery obligation written when the sidecar could not carry
         # its own sentinel (issue #229 R15): the sibling marker file survives
         # even when the events.jsonl write failed.
@@ -142,7 +150,11 @@ class JsonlReplaySource:
                     # earlier observation cannot hide the unresolved tail (R20).
                     # Never reset to None: a later tokenless (legacy) bundle must
                     # not clear the last tokenized token.
+                    all_tokens.append(token)
                     last_bundle_token = token
+                owner = payload.get("owner")
+                if isinstance(owner, str) and "\x1f" in owner:
+                    owner_repos.add(owner.split("\x1f", 1)[0])
                 identity = _bundle_identity(
                     {k: v for k, v in payload.items() if k != "token"}
                 )
@@ -156,13 +168,24 @@ class JsonlReplaySource:
                     acked_tokens.add(token)
             elif resource == "release" and isinstance(payload, dict):
                 releases[payload.get("id")] = payload
-        # A trailing bundle whose token was never acknowledged is an orphan the
-        # committed store never had (issue #229): refuse rather than replay it.
-        # A legacy sidecar (token None) predates the protocol and is accepted.
-        if last_bundle_token is not None and last_bundle_token not in acked_tokens:
+        # EVERY tokenized bundle whose token was never acknowledged is an orphan
+        # the committed store never had (issue #229 SC-4): refuse rather than
+        # replay it. Checking all tokens — not just the trailing one — means a
+        # later acknowledgement can never make an earlier unverified bundle
+        # eligible, even when a concurrent writer appended behind it. A legacy
+        # sidecar (token None) predates the protocol and is accepted.
+        for token in all_tokens:
+            if token not in acked_tokens:
+                raise ValueError(
+                    "sidecar has an unacknowledged item_bundle "
+                    "(orphaned before its commit)"
+                )
+        # A recording that mixes more than one owning repository cannot be
+        # attributed to a single target, so replay refuses it rather than
+        # importing another repository's evidence (issue #229 SC-9).
+        if len(owner_repos) > 1:
             raise ValueError(
-                "sidecar has an unacknowledged trailing item_bundle "
-                "(orphaned before its commit)"
+                "sidecar mixes item_bundles from more than one repository"
             )
         # (updated_at, number, append order) — the replay contract. Equal
         # keys keep append order, so same-timestamp observations stay
