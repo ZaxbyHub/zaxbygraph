@@ -54,7 +54,7 @@ One row per issue or pull request. The central table.
 | `title` | TEXT | |
 | `body` | TEXT | May be `NULL` or empty. |
 | `labels_text` | TEXT | Space-joined label names, denormalized for FTS. Use the `labels` table for structured access. |
-| `state` | TEXT | `'open'` or `'closed'`. A full sync whose listing drained may also mark a stored item `'deleted'` or `'transferred'` when the source reports it gone (the shipped GraphQL source reports only `'deleted'`; `'transferred'` requires a source that can distinguish the two). Marked rows are kept (edges pointing at them survive) and the marking leaves a `fetch_log` trail. |
+| `state` | TEXT | `'open'` or `'closed'`. A sync may also mark a stored item `'deleted'` or `'transferred'` when the source reports it gone. An exact-item read that confirms HTTP 404 marks it `'deleted'`. A confirmed HTTP 410 or an exact-number response confirmed to belong to a different repository marks it `'transferred'`. After a full listing drains, the deletion check can mark stored items missing from the listing. The shipped GraphQL source reports only `'deleted'` for that check, including items that may have transferred. Marked rows are kept (edges pointing at them survive) and the marking leaves a `fetch_log` trail. |
 | `state_reason` | TEXT | GitHub's `state_reason` (e.g. `completed`, `not_planned`). Overwritten with `marked <verdict>: <note>` when a deletion verdict marks the row. |
 | `author` | TEXT | Login. Joins `actors.login`. |
 | `created_at` | TEXT | |

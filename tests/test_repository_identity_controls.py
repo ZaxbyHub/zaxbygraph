@@ -603,8 +603,14 @@ class RepositoryIdentityControls(TempDBTest):
         outcome, data, _ = claims.take_claims(REPO, [1], cfg, run_gh=run, settle_seconds=0)
         self.assertEqual(outcome, "claimed")
         row.update(moved())
-        outcome, _, _ = claims.release_claims(REPO, [1], cfg, data["token"], run_gh=run)
-        self.assertNotEqual(outcome, "released")
+        outcome, refused, message = claims.release_claims(
+            REPO, [1], cfg, data["token"], run_gh=run
+        )
+        self.assertEqual(outcome, "taken")
+        invalid = refused["details"]["invalid_issues"]
+        self.assertEqual([entry["number"] for entry in invalid], [1])
+        self.assertIn("transferred", invalid[0]["problem"])
+        self.assertIn("transferred", message)
         self.assertEqual(len(posts), 1)
 
     def test_no_compensation_or_retry_to_a_transferred_issue(self):
@@ -628,9 +634,16 @@ class RepositoryIdentityControls(TempDBTest):
                     outcome, data, _ = claims.take_claims(
                         REPO, [1], claims.load_claims_config(), run_gh=redirected, settle_seconds=0,
                     )
-                self.assertNotEqual(outcome, "claimed")
+                self.assertEqual(
+                    outcome, "lost_race" if moved_after == 1 else "taken"
+                )
                 self.assertEqual(len(posts), moved_after)
                 self.assertEqual(repo_reads, [f"repos/{REPO}"])
+                details = data["details"]
                 if moved_after == 1:
-                    self.assertEqual(data["details"]["unreleased_comments"],
-                                     [posts[0]["html_url"]])
+                    self.assertEqual(
+                        details["unreleased_comments"], [posts[0]["html_url"]]
+                    )
+                else:
+                    self.assertEqual(details["released"], [posts[0]["html_url"]])
+                    self.assertNotIn("unreleased_comments", details)

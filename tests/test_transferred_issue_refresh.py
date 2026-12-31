@@ -142,7 +142,7 @@ class TransferredIssueRefreshTests(TempDBTest):
             repo_full_name=REPO,
             issue_record=foreign,
         )
-        outcome, _data, _message = claims.take_claims(
+        outcome, data, message = claims.take_claims(
             REPO,
             [1],
             claims.load_claims_config(),
@@ -152,6 +152,10 @@ class TransferredIssueRefreshTests(TempDBTest):
         if posts:
             self.fail("a comment was posted for a foreign issue")
         self.assertEqual(outcome, "taken", "a transferred issue must be refused")
+        invalid = data["details"]["invalid_issues"]
+        self.assertEqual([row["number"] for row in invalid], [1])
+        self.assertIn("transferred", invalid[0]["problem"])
+        self.assertIn("transferred", message)
 
     def test_renamed_repository_control(self) -> None:
         self.src.add_issue(issue(1, title="local issue"))
