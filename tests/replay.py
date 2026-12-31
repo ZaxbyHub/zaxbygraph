@@ -90,7 +90,9 @@ class JsonlReplaySource:
                 record = json.loads(line)
                 resource = record.get("resource")
                 payload = record.get("payload")
-                if resource == "item_bundle" and isinstance(payload, dict):
+                if record.get("recovery") == "sidecar-truncation-failed":
+                    raise ValueError("sidecar has an unresolved truncation recovery obligation")
+                elif resource == "item_bundle" and isinstance(payload, dict):
                     try:
                         number = int(payload.get("number"))
                     except (TypeError, ValueError):

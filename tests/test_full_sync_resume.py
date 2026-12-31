@@ -1302,7 +1302,7 @@ def _scenario_bundle_write_failure_recoverable() -> None:
         sync_repo(conn, src, REPO, jsonl_path=jsonl_dir)
         assert 1 in src.detail_calls, "item with rolled-back memo must be re-ingested"
         events = jsonl_dir / "events.jsonl"
-        bundles = [json.loads(line)["payload"]["number"] for line in events.read_text(encoding="utf-8").splitlines()]
+        bundles = [r["payload"]["number"] for r in map(json.loads, events.read_text(encoding="utf-8").splitlines()) if r.get("resource") == "item_bundle"]
         assert 1 in bundles, f"item bundle missing after recovery: {bundles}"
     finally:
         conn.close()
@@ -1353,16 +1353,18 @@ def _scenario_torn_bundle_failure_recoverable() -> None:
         ).fetchone()
         assert memo is None, "failed torn bundle must roll back its skip memo"
         events = events_dir / "events.jsonl"
-        bundles = [json.loads(line)["payload"]["number"]
-                   for line in events.read_text(encoding="utf-8").splitlines()]
+        bundles = [r["payload"]["number"]
+                   for r in map(json.loads, events.read_text(encoding="utf-8").splitlines())
+                   if r.get("resource") == "item_bundle"]
         assert 3 not in bundles, f"failed torn retry left an orphan bundle: {bundles}"
 
         src.fail_releases = False
         src.detail_calls = []
         sync_repo(conn, src, REPO, jsonl_path=events_dir)
         assert 3 in src.detail_calls, "rolled-back torn memo must re-fetch item 3"
-        bundles = [json.loads(line)["payload"]["number"]
-                   for line in events.read_text(encoding="utf-8").splitlines()]
+        bundles = [r["payload"]["number"]
+                   for r in map(json.loads, events.read_text(encoding="utf-8").splitlines())
+                   if r.get("resource") == "item_bundle"]
         assert 3 in bundles, f"recovered torn item bundle missing: {bundles}"
     finally:
         conn.close()
@@ -1412,8 +1414,9 @@ def _scenario_commit_failure_removes_bundle() -> None:
             sync_mod._write_item_bundle = real_writer
 
         events = events_dir / "events.jsonl"
-        bundles = [json.loads(line)["payload"]["number"]
-                   for line in events.read_text(encoding="utf-8").splitlines()]
+        bundles = [r["payload"]["number"]
+                   for r in map(json.loads, events.read_text(encoding="utf-8").splitlines())
+                   if r.get("resource") == "item_bundle"]
         assert 1 not in bundles, f"failed commit left an orphan bundle: {bundles}"
         assert raw_conn.execute(
             "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
@@ -1422,8 +1425,9 @@ def _scenario_commit_failure_removes_bundle() -> None:
         src.detail_calls = []
         sync_repo(raw_conn, src, REPO, jsonl_path=events_dir)
         assert 1 in src.detail_calls, "resume must re-fetch the uncommitted item"
-        bundles = [json.loads(line)["payload"]["number"]
-                   for line in events.read_text(encoding="utf-8").splitlines()]
+        bundles = [r["payload"]["number"]
+                   for r in map(json.loads, events.read_text(encoding="utf-8").splitlines())
+                   if r.get("resource") == "item_bundle"]
         assert 1 in bundles, f"resume did not write the committed bundle: {bundles}"
     finally:
         raw_conn.close()
@@ -1535,6 +1539,136 @@ def _scenario_dropped_section_refetch() -> None:
         td.cleanup()
 
 
+def _scenario_sidecar_termination_orphan_is_recovered() -> None:
+    import os
+    import subprocess
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    conn.close()
+    db_path = root / "history.db"
+    events_dir = root / "jsonl"
+    child = "\n".join((
+        "import os, sys",
+        "from pathlib import Path",
+        "from zaxbygraph.db import connect, init_schema",
+        "from zaxbygraph.sync import sync_repo",
+        "from fixtures import REPO, FakeGitHubSource, issue",
+        "db, events = Path(sys.argv[1]), Path(sys.argv[2])",
+        "conn = connect(db)",
+        "init_schema(conn)",
+        "src = FakeGitHubSource()",
+        "src.add_issue(issue(1, title='uncommitted', updated_at='2026-01-01T00:00:00Z'))",
+        "import zaxbygraph.sync as sm",
+        "real = sm._write_item_bundle",
+        "def die_after_flush(*args, **kwargs):",
+        "    real(*args, **kwargs)",
+        "    os._exit(71)",
+        "sm._write_item_bundle = die_after_flush",
+        "sync_repo(conn, src, REPO, jsonl_path=events)",
+    ))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(_REPO_ROOT / "src"), str(_REPO_ROOT / "tests")]
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", child, str(db_path), str(events_dir)],
+        cwd=_REPO_ROOT, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert completed.returncode == 71, (
+        f"child must terminate after bundle flush: {completed.returncode}: {completed.stderr}"
+    )
+    conn = connect(db_path)
+    try:
+        assert conn.execute(
+            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone() is None, "SQLite must roll back the killed item transaction"
+        # The flushed-but-uncommitted bundle is not lost: ingest is idempotent,
+        # so replay re-ingests the orphan and the replayed store matches what a
+        # resume commits. No observation is dropped by the crash.
+        replay_db = connect(root / "replay.db")
+        init_schema(replay_db)
+        try:
+            sync_repo(
+                replay_db, JsonlReplaySource(events_dir / "events.jsonl"), REPO
+            )
+            assert replay_db.execute(
+                "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+            ).fetchone() is not None, "orphan bundle must be recovered by replay"
+        finally:
+            replay_db.close()
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_sidecar_truncation_failure_is_ineligible() -> None:
+    import json
+    from zaxbygraph import sync as sync_mod
+
+    class FailBundleCommit:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.fail_next_commit = False
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        def commit(self):
+            if self.fail_next_commit:
+                self.fail_next_commit = False
+                raise RuntimeError("database commit fails")
+            return self.wrapped.commit()
+
+    td, raw_conn = _open_store()
+    root = Path(td.name)
+    conn = FailBundleCommit(raw_conn)
+    events_dir = root / "jsonl"
+    source = RecordingDetailSource()
+    source.add_issue(issue(1, title="one"))
+    real_writer = sync_mod._write_item_bundle
+    real_truncate = getattr(sync_mod, "_truncate_jsonl_bundle", None)
+
+    def arm_writer(handle, number, *args, **kwargs):
+        result = real_writer(handle, number, *args, **kwargs)
+        conn.fail_next_commit = True
+        return result
+
+    def fail_truncate(*_args):
+        raise OSError("forced rollback truncation failure")
+
+    sync_mod._write_item_bundle = arm_writer
+    if real_truncate is not None:
+        sync_mod._truncate_jsonl_bundle = fail_truncate
+    try:
+        try:
+            sync_repo(conn, source, REPO, jsonl_path=events_dir)
+        except RuntimeError as exc:
+            assert "commit fails" in str(exc), f"unexpected failure: {exc}"
+        else:
+            raise AssertionError("armed database commit must fail")
+    finally:
+        sync_mod._write_item_bundle = real_writer
+        if real_truncate is not None:
+            sync_mod._truncate_jsonl_bundle = real_truncate
+
+    events = events_dir / "events.jsonl"
+    try:
+        records = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
+        assert any(r.get("recovery") == "sidecar-truncation-failed" for r in records), (
+            "failed truncation must leave a durable recovery sentinel"
+        )
+        try:
+            JsonlReplaySource(events)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("sidecar with recovery obligation must not replay")
+    finally:
+        raw_conn.close()
+        td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -1568,5 +1702,7 @@ def test_skips_completed() -> None:
     _scenario_bundle_write_failure_recoverable()
     _scenario_torn_bundle_failure_recoverable()
     _scenario_commit_failure_removes_bundle()
+    _scenario_sidecar_termination_orphan_is_recovered()
+    _scenario_sidecar_truncation_failure_is_ineligible()
     _scenario_replay_fully_covered_cursor()
     _scenario_dropped_section_refetch()

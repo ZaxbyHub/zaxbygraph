@@ -1858,10 +1858,16 @@ def _retry_torn_pending(
             conn.rollback()
             if jsonl_handle is not None and _bundle_offset is not None:
                 try:
-                    jsonl_handle.truncate(_bundle_offset)
-                    jsonl_handle.flush()
+                    _truncate_jsonl_bundle(jsonl_handle, _bundle_offset)
                 except OSError:
-                    pass
+                    try:
+                        jsonl_handle.write(json.dumps({
+                            "recovery": "sidecar-truncation-failed",
+                            "offset": _bundle_offset,
+                        }) + "\n")
+                        jsonl_handle.flush()
+                    except OSError:
+                        raise
             raise
         # A resolved torn item is as stored as any listing-ingested item,
         # so it records the same replayable bundle (PR #76 review PRR-011:
@@ -2000,6 +2006,11 @@ def _deletion_pass(
 def _error_text(exc: BaseException) -> str:
     text = str(exc) or type(exc).__name__
     return text[:2000]
+
+
+def _truncate_jsonl_bundle(handle: TextIO, offset: int) -> None:
+    handle.truncate(offset)
+    handle.flush()
 
 
 def _write_jsonl(handle: TextIO | None, resource: str, payload: object) -> None:
@@ -3123,10 +3134,16 @@ def sync_repo(
                             conn.rollback()
                             if jsonl_handle is not None and _bundle_offset is not None:
                                 try:
-                                    jsonl_handle.truncate(_bundle_offset)
-                                    jsonl_handle.flush()
+                                    _truncate_jsonl_bundle(jsonl_handle, _bundle_offset)
                                 except OSError:
-                                    pass
+                                    try:
+                                        jsonl_handle.write(json.dumps({
+                                            "recovery": "sidecar-truncation-failed",
+                                            "offset": _bundle_offset,
+                                        }) + "\n")
+                                        jsonl_handle.flush()
+                                    except OSError:
+                                        raise
                             raise
                         if target_numbers is not None:
                             target_observed.add(number)
