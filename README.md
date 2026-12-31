@@ -351,6 +351,36 @@ then reruns the case in reverse route order to check uninstrumented triage.
 Candidate capture can still be expensive on dense snapshots. Use `--sample`
 to limit the number of cases for a diagnostic run.
 
+With `eval triage --sample 2 --pair-replay`, the
+[scaling probe](tests/test_eval_resource_scaling_probe.py) measured the
+following on synthetic stores in separate Linux processes.
+
+| Merged fix cases | Triage truth identities | Localization truth identities | Visibility cases | Snapshots | Context builds | Reported RSS |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 4 | 8 | 2 | 10 | 14 | 41.6 MiB |
+| 16 | 16 | 32 | 2 | 10 | 14 | 42.5 MiB |
+| 64 | 64 | 128 | 2 | 10 | 14 | 74.1 MiB |
+
+Sampling limits replay and per-case visibility diagnostics. The visibility
+report also uses all fix cases and the full truth adapter inputs to compute
+its denominators. Reconciliation enumerates every truth identity to account
+for held-out cases. The probe reports identity counts for all four truth
+adapters. The similar and bundle adapters reported zero identities in these
+fixtures.
+A single context can grow with the store even when the number of builds stays
+flat. The RSS helper is platform-dependent; POSIX `ru_maxrss` may include an
+inherited high-water floor, so these values are descriptive and do not prove
+a child-only peak or set an allocation limit. From an editable checkout, run
+the probe with the standard library test runner to see the counts on your
+machine. The probe loads the checkout source in each measurement process and
+reports `null` when the platform cannot supply RSS.
+
+```bash
+python -m unittest discover -s tests -p test_eval_resource_scaling_probe.py
+```
+
+The `pytest -s` alternative in the test file requires a separate pytest install.
+
 Scale: everything here is computed at query time from the local store — a
 `similar` read measured ~0.93 s at ~4k items and extrapolates to ~2.3 s at
 10k; `eval` scales with eligible targets × items, so run it on demand, not
