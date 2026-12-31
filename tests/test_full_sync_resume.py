@@ -3495,6 +3495,63 @@ def _scenario_deletion_settlement_cost_is_bounded() -> None:
     )
 
 
+def _scenario_targeted_gone_settlement_cost_is_bounded() -> None:
+    """R34/SC-12: a targeted batch of exact-number 404s must not rescan the
+    whole recording per item. Settlement bytes stay bounded as the batch
+    doubles, because each gone append settles only when the recording grew."""
+    from zaxbygraph import sync as sync_mod
+
+    class GoneSource(RecordingDetailSource):
+        def get_issues(self, numbers):
+            return {int(n): (None, 404) for n in numbers}
+
+        def probe_repository(self) -> bool:
+            return True
+
+    def run_batch(n: int) -> int:
+        td, conn = _open_store()
+        root = Path(td.name)
+        shared = root / "s"
+        src = RecordingDetailSource()
+        _seed(src, n)
+        sync_repo(conn, src, REPO, jsonl_path=shared)  # store n items
+        # A fresh writer has not settled this sidecar yet: clear the per-directory
+        # cache so the first gone append does a full settle, then the rest skip.
+        sync_mod._SIDECAR_SETTLED_SIZE.clear()
+        gone = GoneSource()
+        scanned = [0]
+        real_full = sync_mod._settle_sidecar
+
+        def wrap_full(c, jp, r):
+            try:
+                scanned[0] += (jp / "events.jsonl").stat().st_size
+            except OSError:
+                pass
+            return real_full(c, jp, r)
+
+        sync_mod._settle_sidecar = wrap_full
+        try:
+            sync_repo(conn, gone, REPO, numbers=list(range(1, n + 1)),
+                      jsonl_path=shared)
+        finally:
+            sync_mod._settle_sidecar = real_full
+        deleted = conn.execute(
+            "SELECT COUNT(*) FROM items WHERE state='deleted'"
+        ).fetchone()[0]
+        conn.close()
+        td.cleanup()
+        assert deleted == n, f"expected {n} deletions, got {deleted}"
+        return scanned[0]
+
+    small = run_batch(40)
+    large = run_batch(80)
+    # One full settle for the batch (the first gone append), independent of the
+    # batch size. Per-item full scans would ~quadruple it.
+    assert large <= 3 * small + 4096, (
+        f"targeted-gone settlement grew super-linearly: 40={small}, 80={large}"
+    )
+
+
 def _scenario_settlement_cost_is_linear() -> None:
     """SC-12: per-item sidecar settlement must not rescan the whole recording
     for every item. Total settlement work over a recorded full sync grows
@@ -3667,4 +3724,5 @@ def test_skips_completed() -> None:
     _scenario_sidecar_size_race_settles_concurrent_orphan()
     _scenario_sidecar_marker_without_growth_refuses()
     _scenario_deletion_settlement_cost_is_bounded()
+    _scenario_targeted_gone_settlement_cost_is_bounded()
     _scenario_bulk_omitted_payload_drop_consumed()

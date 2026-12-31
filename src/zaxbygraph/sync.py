@@ -1906,7 +1906,7 @@ def _retry_torn_pending(
             # unresolved bundle of any size. A sidecar-less run has nothing to
             # settle.
             if jsonl_path is not None:
-                _settle_sidecar(conn, jsonl_path, repo)
+                _settle_sidecar_bounded(conn, jsonl_path, repo)
             conn.execute("BEGIN IMMEDIATE")
             ingest_partial = change_tracking.run_tracked(conn, lambda: ingest_item(
                 conn, repo, row,
@@ -2159,7 +2159,7 @@ def _deletion_pass(
     _gone_sidecar_dir = _sidecar_dir_of(jsonl_handle)
     with _sidecar_write_lock(jsonl_handle):
         if jsonl_handle is not None and _gone_sidecar_dir is not None:
-            _settle_sidecar(conn, _gone_sidecar_dir, repo)
+            _settle_sidecar_bounded(conn, _gone_sidecar_dir, repo)
         for number, verdict in sorted(clean.items()):
             gone_note = "reported by source deletion check after a completed full listing"
             # Oracle deletions must reach the sidecar too, or replay resurrects
@@ -2282,6 +2282,9 @@ def _acknowledge_sidecar_bundle(handle: TextIO | None, token: str | None) -> Non
     if handle is None or token is None:
         return
     _write_jsonl(handle, "item_bundle_commit", {"token": token})
+    # Record the post-append size so the next append in this batch skips a full
+    # rescan (issue #229 SC-12/R34). Callers hold the sidecar write lock.
+    _sidecar_note_settled(Path(handle.name).parent)
 
 
 @contextlib.contextmanager
@@ -2496,18 +2499,54 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
         fh.truncate()
 
 
+# Per-sidecar-directory recording size after the last settle or append, kept
+# under the sidecar write lock (issue #229 SC-12/R34). Every append path checks
+# it before a full rescan, so a batch of gone/torn/targeted appends does not
+# rescan the growing recording once per item.
+_SIDECAR_SETTLED_SIZE: dict[Path, int] = {}
+
+
+def _sidecar_note_settled(jsonl_path: Path | None) -> None:
+    """Record the current recording size as settled for this sidecar directory.
+    Call under the sidecar write lock after a settle or an append+ack."""
+    if jsonl_path is None:
+        return
+    size = _sidecar_file_size(jsonl_path)
+    if size is not None:
+        _SIDECAR_SETTLED_SIZE[jsonl_path] = size
+
+
+def _settle_sidecar_bounded(
+    conn: sqlite3.Connection, jsonl_path: Path, repo: str
+) -> None:
+    """Settle the sidecar tail under the caller's write lock, skipping the full
+    scan when the recording has not grown since the last settle/append for this
+    directory. The recovery marker is a SEPARATE file and is checked
+    independently (R33). Bounds repeated settlement work for batches of appends
+    (R34) while keeping the verify-under-the-lock rule."""
+    if _sidecar_recovery_marker(jsonl_path).exists():
+        raise ValueError(
+            "sidecar has an unresolved truncation recovery obligation"
+        )
+    size = _sidecar_file_size(jsonl_path)
+    if size is not None and size == _SIDECAR_SETTLED_SIZE.get(jsonl_path):
+        return
+    _settle_sidecar(conn, jsonl_path, repo)
+    _sidecar_note_settled(jsonl_path)
+
+
 def _settle_sidecar_for_handle(
     conn: sqlite3.Connection, jsonl_handle: TextIO | None, repo: str
 ) -> None:
     """Settle the sidecar tail for a writer that only holds the append handle
     (the gone/release paths): derive the sidecar directory from the handle and
-    run full settlement under the caller's write lock, so an unresolved bundle
-    of any size is found (R30)."""
+    run bounded settlement under the caller's write lock, so an unresolved bundle
+    of any size is found (R30) without rescanning the recording per append (R34)."""
     if jsonl_handle is None:
         return
     sidecar_dir = _sidecar_dir_of(jsonl_handle)
     if sidecar_dir is not None:
-        _settle_sidecar(conn, sidecar_dir, repo)
+        _settle_sidecar_bounded(conn, sidecar_dir, repo)
 
 
 def _sidecar_file_size(jsonl_path: Path | None) -> int | None:
