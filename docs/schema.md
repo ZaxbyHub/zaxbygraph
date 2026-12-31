@@ -591,6 +591,16 @@ Write rules:
   coverage reports `revision_rows`/`revision_bytes` as `NULL` on pre-v8
   stores and honest zeros on an empty v8 store; `item --history` /
   `--as-of` degrade with an explicit note rather than fabricating history.
+- **State at T.** Item reads undo later dated closures and merges. A merge
+  after T also clears the displayed merge actor and commit. The answer's
+  `as_of_basis` names current-only fields and explains why a reopening that
+  erased the earlier closure cannot be reconstructed from the dates.
+- **Filtered history.** With `--no-bots`, an edited child must match a
+  retained live comment (kind and GitHub ID) or review (ID). A live row
+  whose author is null is retained. Missing live children contribute no
+  text. `deleted_histories_omitted` counts their distinct identities across
+  history, or only those with a matching window at T. This is independent
+  of `bots_omitted`, which counts filtered live rows.
 
 
 ## item_path_refs
