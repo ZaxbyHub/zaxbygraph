@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from contextlib import closing
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 from change_cursor_support import ChangeCursorSupport, NumberedSource
@@ -46,6 +48,31 @@ class ChangeCursorReviewTests(ChangeCursorSupport, unittest.TestCase):
         source.issues[1]["updated_at"] = ts(900)
         self._sync_numbers(source, 1)
 
+        # Each transport computes freshness at response time. Observe both at
+        # one instant even if startup or the reset crosses a second boundary.
+        with closing(connect(self.db)) as conn:
+            stamps = conn.execute(
+                "SELECT last_full_sync_at, last_incr_sync_at FROM sync_state WHERE repo = ?",
+                (REPO,),
+            ).fetchone()
+        synced_at = max(stamp for stamp in stamps if stamp)
+        observed_at = datetime.fromisoformat(synced_at.replace("Z", "+00:00")) + timedelta(seconds=7)
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                if tz is None:
+                    return observed_at.astimezone().replace(tzinfo=None)
+                return observed_at.astimezone(tz)
+
+        self.enterContext(patch("zaxbygraph.cli.datetime", FixedDateTime))
+
+        def assert_freshness(payload):
+            freshness = payload["freshness"]
+            self.assertEqual(freshness["synced_at"], synced_at)
+            self.assertIs(type(freshness["age_s"]), int)
+            self.assertEqual(freshness["age_s"], 7)
+
         cli_code, cli_payload, cli_err = self._changes(cursor, scan_budget=50)
         self.assertEqual(cli_code, 0, cli_err)
         session = McpSession(self, repo=REPO, db=str(self.db), stale_after_s=10**9)
@@ -59,6 +86,8 @@ class ChangeCursorReviewTests(ChangeCursorSupport, unittest.TestCase):
         # Compare the normalized public envelope, including freshness/coverage,
         # scan metadata, and all reset-related fields when present.
         self.assertEqual(mcp_payload, cli_payload)
+        assert_freshness(cli_payload)
+        assert_freshness(mcp_payload)
         self.assertNotIn(body_sentinel, json.dumps(mcp_payload, ensure_ascii=False))
         with self.subTest(part="reset envelope parity"):
             cli_reset_code, cli_reset, _ = self._changes("foreign-store:999")
@@ -70,6 +99,8 @@ class ChangeCursorReviewTests(ChangeCursorSupport, unittest.TestCase):
                 self, reset_response, "CHANGE-CURSOR-RESET-REVIEW"
             )
             self.assertEqual(mcp_reset, cli_reset)
+            assert_freshness(cli_reset)
+            assert_freshness(mcp_reset)
 
     def test_shared_actor_fanout_over_cap_resets_only_affected_repo(self) -> None:
         # Exceed the bounded fanout ceiling while keeping the fixture entirely
