@@ -1539,7 +1539,10 @@ def _scenario_dropped_section_refetch() -> None:
         td.cleanup()
 
 
-def _scenario_sidecar_termination_orphan_is_recovered() -> None:
+def _scenario_sidecar_precommit_orphan_is_refused() -> None:
+    """R13/SC-1: a bundle flushed BEFORE its commit, then orphaned by a crash,
+    must not be accepted by replay. The commit token was never committed, so
+    the tail bundle is unacknowledged and standalone replay refuses it."""
     import os
     import subprocess
 
@@ -1583,23 +1586,97 @@ def _scenario_sidecar_termination_orphan_is_recovered() -> None:
         assert conn.execute(
             "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
         ).fetchone() is None, "SQLite must roll back the killed item transaction"
-        # The flushed-but-uncommitted bundle is not lost: ingest is idempotent,
-        # so replay re-ingests the orphan and the replayed store matches what a
-        # resume commits. No observation is dropped by the crash.
-        replay_db = connect(root / "replay.db")
-        init_schema(replay_db)
+        # The orphaned bundle carries a token that was never committed, so it is
+        # unacknowledged: replay must refuse it rather than fabricate an
+        # observation the committed store never had.
         try:
-            sync_repo(
-                replay_db, JsonlReplaySource(events_dir / "events.jsonl"), REPO
+            JsonlReplaySource(events_dir / "events.jsonl")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                "a pre-commit orphan bundle must not be accepted by replay"
             )
-            assert replay_db.execute(
-                "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
-            ).fetchone() is not None, "orphan bundle must be recovered by replay"
-        finally:
-            replay_db.close()
     finally:
         conn.close()
         td.cleanup()
+
+
+def _scenario_sidecar_postcommit_unacked_is_preserved() -> None:
+    """R13/SC-1 recovery half: a bundle whose commit SUCCEEDED but whose
+    acknowledgement was lost to a crash must be preserved. Reopen settles the
+    tail against the committed meta token, re-appends the ack, and replay keeps
+    the observation."""
+    import os
+    import subprocess
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    conn.close()
+    db_path = root / "history.db"
+    events_dir = root / "jsonl"
+    child = "\n".join((
+        "import os, sys",
+        "from pathlib import Path",
+        "from zaxbygraph.db import connect, init_schema",
+        "from zaxbygraph.sync import sync_repo",
+        "from fixtures import REPO, FakeGitHubSource, issue",
+        "db, events = Path(sys.argv[1]), Path(sys.argv[2])",
+        "conn = connect(db)",
+        "init_schema(conn)",
+        "src = FakeGitHubSource()",
+        "src.add_issue(issue(1, title='committed', updated_at='2026-01-01T00:00:00Z'))",
+        "import zaxbygraph.sync as sm",
+        "def die_before_ack(*args, **kwargs):",
+        "    os._exit(72)",
+        "sm._acknowledge_sidecar_bundle = die_before_ack",
+        "sync_repo(conn, src, REPO, jsonl_path=events)",
+    ))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(_REPO_ROOT / "src"), str(_REPO_ROOT / "tests")]
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", child, str(db_path), str(events_dir)],
+        cwd=_REPO_ROOT, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert completed.returncode == 72, (
+        f"child must terminate after commit but before ack: {completed.returncode}: {completed.stderr}"
+    )
+    conn = connect(db_path)
+    try:
+        assert conn.execute(
+            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone() is not None, "the committed item must survive the crash"
+        token = conn.execute(
+            "SELECT value FROM meta WHERE key = ?",
+            (f"sidecar_commit_token:{REPO}",),
+        ).fetchone()
+        assert token is not None, "the commit token must be durable with the item"
+    finally:
+        conn.close()
+    # Reopen settles the tail: the committed token matches the un-acked tail
+    # bundle, so the ack is re-appended and the observation is preserved.
+    recover = connect(db_path)
+    try:
+        src = FakeGitHubSource()
+        src.add_issue(issue(1, title="committed", updated_at="2026-01-01T00:00:00Z"))
+        sync_repo(recover, src, REPO, jsonl_path=events_dir)
+    finally:
+        recover.close()
+    events = events_dir / "events.jsonl"
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(
+            replay_db, JsonlReplaySource(events), REPO
+        )
+        assert replay_db.execute(
+            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone() is not None, "a committed bundle must be preserved by replay"
+    finally:
+        replay_db.close()
+    td.cleanup()
 
 
 def _scenario_sidecar_truncation_failure_is_ineligible() -> None:
@@ -1669,6 +1746,167 @@ def _scenario_sidecar_truncation_failure_is_ineligible() -> None:
         td.cleanup()
 
 
+def _scenario_targeted_refresh_invalidates_memo() -> None:
+    """SC-2: a targeted refresh (--numbers) REPLACES the item's children, so it
+    must clear that item's stale skip memos in the same transaction. Otherwise a
+    later full resume skips the item on an out-of-date memo (e.g. a patches-off
+    refresh invalidating a patches-on memo) and never restores the data."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 6)
+        src.fail_from = 4
+        _expect_interrupted(conn, src)  # items 1-3 memoized at the live attempt
+        memo_before = conn.execute(
+            "SELECT count(*) FROM sync_attempt_items"
+            " WHERE repo = ? AND number = 1 AND occurrence >= 1", (REPO,)
+        ).fetchone()[0]
+        assert memo_before >= 1, "item 1 must carry a listing skip memo first"
+        # A targeted refresh of item 1 must clear its stale memos.
+        src.fail_from = None
+        sync_repo(conn, src, REPO, numbers=[1])
+        memo_after = conn.execute(
+            "SELECT count(*) FROM sync_attempt_items"
+            " WHERE repo = ? AND number = 1 AND occurrence >= 1", (REPO,)
+        ).fetchone()[0]
+        assert memo_after == 0, (
+            f"a targeted refresh must clear the item's stale memos; got {memo_after}"
+        )
+        # A full resume re-walks the listing; item 1's memo is gone, so it must
+        # be re-fetched rather than skipped on the stale observation.
+        src.detail_calls = []
+        sync_repo(conn, src, REPO)
+        assert 1 in src.detail_calls, (
+            f"resume must re-fetch the memo-cleared item; got {sorted(src.detail_calls)}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_torn_ordinal_persisted() -> None:
+    """SC-3: the delivery ordinal a tear occurs at is written in the SAME
+    transaction as the pending row, so an interrupt can never leave a pending
+    tear whose ordinal was lost to a second commit. After a tear,
+    sync_pending.torn_occurrence holds the delivery ordinal."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 4)
+        src.issues[3]["pull_request"] = {"url": "x"}
+        src.pulls[3] = pull(3, changed_files=0)
+        src.issues[3]["updated_at"] = ts(10)
+        src.pulls[3]["updated_at"] = ts(900_000)
+        sync_repo(conn, src, REPO)  # item 3 tears -> pending torn
+        row = conn.execute(
+            "SELECT torn_occurrence FROM sync_pending"
+            " WHERE repo = ? AND number = 3 AND reason = 'torn'",
+            (REPO,),
+        ).fetchone()
+        assert row is not None, "item 3 must be pending torn"
+        assert row[0] == 1, (
+            f"the torn ordinal must persist with the pending row; got {row[0]}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_sidecar_double_failure_marker() -> None:
+    """R15: when rollback truncation AND the in-band sentinel write both fail,
+    a durable sibling marker must still record the obligation, and replay must
+    refuse the sidecar."""
+    from zaxbygraph import sync as sync_mod
+
+    class FailBundleCommit:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.fail_next_commit = False
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        def commit(self):
+            if self.fail_next_commit:
+                self.fail_next_commit = False
+                raise RuntimeError("database commit fails")
+            return self.wrapped.commit()
+
+    td, raw_conn = _open_store()
+    root = Path(td.name)
+    conn = FailBundleCommit(raw_conn)
+    events_dir = root / "jsonl"
+    source = RecordingDetailSource()
+    source.add_issue(issue(1, title="one"))
+    real_writer = sync_mod._write_item_bundle
+    real_truncate = sync_mod._truncate_jsonl_bundle
+
+    def arm_writer(handle, number, *args, **kwargs):
+        result = real_writer(handle, number, *args, **kwargs)
+        conn.fail_next_commit = True
+        # Make the sentinel write fail too, so the marker fallback is exercised.
+        def fail_write(*_a, **_k):
+            raise OSError("forced sentinel write failure")
+        handle.write = fail_write
+        return result
+
+    def fail_truncate(*_args):
+        raise OSError("forced rollback truncation failure")
+
+    sync_mod._write_item_bundle = arm_writer
+    sync_mod._truncate_jsonl_bundle = fail_truncate
+    try:
+        try:
+            sync_repo(conn, source, REPO, jsonl_path=events_dir)
+        except RuntimeError as exc:
+            assert "commit fails" in str(exc), f"unexpected failure: {exc}"
+        else:
+            raise AssertionError("armed database commit must fail")
+    finally:
+        sync_mod._write_item_bundle = real_writer
+        sync_mod._truncate_jsonl_bundle = real_truncate
+
+    marker = events_dir / "events.jsonl.recovery"
+    assert marker.exists(), "a failed sentinel write must leave a durable marker"
+    try:
+        JsonlReplaySource(events_dir / "events.jsonl")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("sidecar with a durable recovery marker must not replay")
+    raw_conn.close()
+    td.cleanup()
+
+
+def _scenario_sidecar_partial_line_tolerated() -> None:
+    """R18: a torn final line (a partial JSON record) must not crash replay, and
+    the next append must not concatenate onto it."""
+    import json
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    events_dir = root / "jsonl"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    events = events_dir / "events.jsonl"
+    valid = json.dumps({"resource": "item_bundle", "payload": {
+        "number": 1,
+        "item": {"number": 1, "updated_at": "2026-01-01T00:00:00Z",
+                 "title": "x", "state": "open", "pull_request": None},
+        "children_complete": {}, "gone": False}})
+    events.write_text(valid + "\n" + '{"resource": "item_bund', encoding="utf-8")
+    # Replay tolerates the partial tail and still serves the valid bundle.
+    replay = JsonlReplaySource(events)
+    assert 1 in replay._by_number, "the valid bundle must survive a torn tail"
+    # The torn tail is recovered before the next append concatenates onto it.
+    sync_mod._recover_torn_tail(events)
+    assert events.read_text(encoding="utf-8") == valid + "\n", (
+        f"torn tail must be truncated; got {events.read_text(encoding='utf-8')!r}"
+    )
+    conn.close()
+    td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -1702,7 +1940,12 @@ def test_skips_completed() -> None:
     _scenario_bundle_write_failure_recoverable()
     _scenario_torn_bundle_failure_recoverable()
     _scenario_commit_failure_removes_bundle()
-    _scenario_sidecar_termination_orphan_is_recovered()
+    _scenario_sidecar_precommit_orphan_is_refused()
+    _scenario_sidecar_postcommit_unacked_is_preserved()
     _scenario_sidecar_truncation_failure_is_ineligible()
+    _scenario_sidecar_double_failure_marker()
+    _scenario_sidecar_partial_line_tolerated()
+    _scenario_targeted_refresh_invalidates_memo()
+    _scenario_torn_ordinal_persisted()
     _scenario_replay_fully_covered_cursor()
     _scenario_dropped_section_refetch()

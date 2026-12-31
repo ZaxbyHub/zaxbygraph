@@ -82,12 +82,31 @@ class JsonlReplaySource:
         observations: dict[int, list[dict]] = {}
         last_identity: dict[int, bytes] = {}
         releases: dict[object, dict] = {}
+        # Commit-token protocol (issue #229): each item_bundle carries the token
+        # bound to it in the same SQLite transaction; a post-commit
+        # item_bundle_commit record acknowledges it. A trailing bundle whose
+        # token was never acknowledged was orphaned by a crash before its
+        # commit, so replay must refuse it rather than fabricate an observation
+        # the committed store never had.
+        acked_tokens: set[str] = set()
+        last_bundle_token: str | None = None
+        # A durable recovery obligation written when the sidecar could not carry
+        # its own sentinel (issue #229 R15): the sibling marker file survives
+        # even when the events.jsonl write failed.
+        recovery_marker = self._path.parent / "events.jsonl.recovery"
+        if recovery_marker.exists():
+            raise ValueError("sidecar has an unresolved truncation recovery obligation")
         with self._path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
                     continue
-                record = json.loads(line)
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    # A torn final write is an incomplete record, not a committed
+                    # observation; skip it instead of crashing replay (R18).
+                    continue
                 resource = record.get("resource")
                 payload = record.get("payload")
                 if record.get("recovery") == "sidecar-truncation-failed":
@@ -102,13 +121,29 @@ class JsonlReplaySource:
                             **payload,
                             "children_complete": _absent_completeness(),
                         }
-                    identity = _bundle_identity(payload)
+                    identity = _bundle_identity(
+                        {k: v for k, v in payload.items() if k != "token"}
+                    )
                     if last_identity.get(number) == identity:
                         continue
                     last_identity[number] = identity
                     observations.setdefault(number, []).append(payload)
+                    token = payload.get("token")
+                    last_bundle_token = token if isinstance(token, str) else None
+                elif resource == "item_bundle_commit" and isinstance(payload, dict):
+                    token = payload.get("token")
+                    if isinstance(token, str):
+                        acked_tokens.add(token)
                 elif resource == "release" and isinstance(payload, dict):
                     releases[payload.get("id")] = payload
+        # A trailing bundle whose token was never acknowledged is an orphan the
+        # committed store never had (issue #229): refuse rather than replay it.
+        # A legacy sidecar (token None) predates the protocol and is accepted.
+        if last_bundle_token is not None and last_bundle_token not in acked_tokens:
+            raise ValueError(
+                "sidecar has an unacknowledged trailing item_bundle "
+                "(orphaned before its commit)"
+            )
         # (updated_at, number, append order) — the replay contract. Equal
         # keys keep append order, so same-timestamp observations stay
         # sequenced.

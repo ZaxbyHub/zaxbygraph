@@ -1648,6 +1648,8 @@ def _retry_torn_pending(
     seen_numbers: set[int],
     jsonl_handle: TextIO | None,
     run_floor: str | None,
+    *,
+    jsonl_path: Path | None = None,
 ) -> tuple[int, bool]:
     """Refresh the torn-pending numbers through the exact-number seam
     (issue #66 AC5): a listing row that has caught up ingests normally and
@@ -1847,13 +1849,27 @@ def _retry_torn_pending(
             # The append-mode TextIOWrapper accepts its tell() cookie as a
             # truncate size, so rollback removes only this flushed bundle.
             _bundle_offset = jsonl_handle.tell() if jsonl_handle is not None else None
+            _sidecar_token = uuid.uuid4().hex
             _write_item_bundle(
                 jsonl_handle, n, row, pull_raw,
                 issue_comments, review_comments, reviews, files, timeline,
                 links, links_incomplete, pr_commits, children_complete,
                 include_patches=include_patches,
+                token=_sidecar_token,
+            )
+            # Bind the commit token in the SAME transaction as the ingest, so it
+            # commits (or rolls back) with the item (issue #229).
+            set_meta(conn, _sidecar_token_key(repo), _sidecar_token)
+            # Issue #229 SC-3: clear the torn debt in the SAME transaction as
+            # the resolved item, so an interrupt cannot leave a committed item
+            # whose pending row still forces a redundant re-fetch next run.
+            conn.execute(
+                "DELETE FROM sync_pending WHERE repo = ? AND number = ?"
+                " AND reason = 'torn'",
+                (repo, n),
             )
             conn.commit()
+            _acknowledge_sidecar_bundle(jsonl_handle, _sidecar_token)
         except BaseException:
             conn.rollback()
             if jsonl_handle is not None and _bundle_offset is not None:
@@ -1867,7 +1883,10 @@ def _retry_torn_pending(
                         }) + "\n")
                         jsonl_handle.flush()
                     except OSError:
-                        raise
+                        # In-band sentinel failed too: persist the obligation in
+                        # a sibling file so a later process still sees it.
+                        if jsonl_path is not None:
+                            _record_sidecar_recovery(jsonl_path, _bundle_offset)
             raise
         # A resolved torn item is as stored as any listing-ingested item,
         # so it records the same replayable bundle (PR #76 review PRR-011:
@@ -2013,11 +2032,132 @@ def _truncate_jsonl_bundle(handle: TextIO, offset: int) -> None:
     handle.flush()
 
 
+def _recover_torn_tail(path: Path) -> None:
+    """Drop an incomplete trailing line so a later append starts clean.
+
+    A sidecar record is newline-terminated. If the file does not end with a
+    newline, the final line is a torn write (the process died mid-write). That
+    line is an incomplete record, not a committed observation, so discarding it
+    is safe and stops the next append from concatenating onto it.
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    if size == 0:
+        return
+    with path.open("rb+") as fh:
+        fh.seek(size - 1)
+        if fh.read(1) == b"\n":
+            return
+        nl = -1
+        pos = size - 1
+        while pos >= 0:
+            fh.seek(pos)
+            if fh.read(1) == b"\n":
+                nl = pos
+                break
+            pos -= 1
+        fh.truncate(nl + 1)
+        fh.flush()
+
+
+def _sidecar_recovery_marker(jsonl_path: Path) -> Path:
+    return jsonl_path / "events.jsonl.recovery"
+
+
+def _record_sidecar_recovery(jsonl_path: Path, offset: int) -> None:
+    """A durable recovery obligation independent of the events.jsonl write.
+
+    Written when rollback truncation fails AND the in-band sentinel write also
+    fails, so a later process can still detect the unresolved obligation even
+    though the sidecar itself could not carry the marker.
+    """
+    _sidecar_recovery_marker(jsonl_path).write_text(
+        json.dumps({"recovery": "sidecar-truncation-failed", "offset": offset}) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _sidecar_token_key(repo: str) -> str:
+    return f"sidecar_commit_token:{repo}"
+
+
+def _acknowledge_sidecar_bundle(handle: TextIO | None, token: str | None) -> None:
+    """Append the post-commit acknowledgement for a flushed bundle (issue
+    #229). Written after conn.commit() so it lands only once the item and its
+    commit token are durable; a crash before it leaves the bundle committed but
+    un-acked, which _settle_sidecar re-acknowledges on the next open."""
+    if handle is None or token is None:
+        return
+    _write_jsonl(handle, "item_bundle_commit", {"token": token})
+
+
+def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> None:
+    """Settle the events.jsonl tail against the committed store before any new
+    observation is appended (issue #229).
+
+    At most one bundle can be unresolved: the tail. A tail whose token matches
+    the committed token in meta is committed but lost its acknowledgement —
+    re-append the ack. A tail whose token is not committed was orphaned by a
+    crash between the flush and the commit — truncate it back, so replay never
+    accepts an observation the store never committed. If the store cannot be
+    read the stream cannot be settled and this raises, refusing further writes
+    rather than appending to a possibly-wrong corpus.
+    """
+    events = jsonl_path / "events.jsonl"
+    if not events.exists():
+        return
+    _recover_torn_tail(events)
+    committed_token = get_meta(conn, _sidecar_token_key(repo))
+    last_token: str | None = None
+    last_start = 0
+    acked: set[str] = set()
+    with events.open("r", encoding="utf-8") as fh:
+        while True:
+            start = fh.tell()
+            line = fh.readline()
+            if not line:
+                break
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            resource = record.get("resource")
+            payload = record.get("payload")
+            if resource == "item_bundle" and isinstance(payload, dict):
+                tok = payload.get("token")
+                if isinstance(tok, str):
+                    last_token = tok
+                    last_start = start
+            elif resource == "item_bundle_commit" and isinstance(payload, dict):
+                tok = payload.get("token")
+                if isinstance(tok, str):
+                    acked.add(tok)
+    if last_token is None or last_token in acked:
+        return
+    if committed_token is not None and committed_token == last_token:
+        # Committed but un-acked: re-append the acknowledgement.
+        with events.open("a", encoding="utf-8") as fh:
+            _write_jsonl(fh, "item_bundle_commit", {"token": last_token})
+        return
+    # Orphaned by a crash before the commit: truncate the tail bundle back.
+    with events.open("r+", encoding="utf-8") as fh:
+        fh.seek(last_start)
+        fh.truncate()
+
+
 def _write_jsonl(handle: TextIO | None, resource: str, payload: object) -> None:
     if handle is None:
         return
-    handle.write(json.dumps({"resource": resource, "payload": payload}, ensure_ascii=False))
-    handle.write("\n")
+    # One write for the record AND its terminating newline, so a torn write can
+    # only leave an incomplete line, never a complete record missing its newline.
+    handle.write(
+        json.dumps({"resource": resource, "payload": payload}, ensure_ascii=False) + "\n"
+    )
     handle.flush()
 
 
@@ -2037,6 +2177,7 @@ def _write_item_bundle(
     children_complete: object,
     *,
     include_patches: bool,
+    token: str | None = None,
 ) -> None:
     """One replayable item_bundle from the listing loop or torn-pending retry.
 
@@ -2060,6 +2201,10 @@ def _write_item_bundle(
         "item_bundle",
         {
             "number": number,
+            # The commit token bound to this bundle in the same SQLite
+            # transaction (issue #229): replay and reopen-recovery use it to
+            # tell a committed bundle from one a crash orphaned.
+            "token": token,
             "item": list_raw,
             "pull": pull_for_bundle,
             "issue_comments": issue_comments,
@@ -2502,6 +2647,9 @@ def sync_repo(
         # deletion uses, and that needs the handle.
         if jsonl_path is not None:
             jsonl_path.mkdir(parents=True, exist_ok=True)
+            # Settle any unresolved tail from a prior crashed run against the
+            # committed store before appending (issue #229).
+            _settle_sidecar(conn, jsonl_path, repo)
             jsonl_handle = (jsonl_path / "events.jsonl").open("a", encoding="utf-8")
         # Pending retry (issue #66 AC5): numbers an earlier run could not
         # resolve are refreshed first, through the exact-number seam, so
@@ -2511,7 +2659,7 @@ def sync_repo(
             if pending_torn:
                 added, torn_malformed = _retry_torn_pending(
                     conn, source, repo, pending_torn, include_patches,
-                    seen_numbers, jsonl_handle, since,
+                    seen_numbers, jsonl_handle, since, jsonl_path=jsonl_path,
                 )
                 ingested += added
                 malformed_seen = malformed_seen or torn_malformed
@@ -2913,25 +3061,19 @@ def sync_repo(
                                 # leave its stored row byte-unchanged, and
                                 # record the durable retry.
                                 torn_skipped.add(number)
-                                write_pending(conn, repo, [number], "torn")
+                                # Issue #229 SC-3: the delivery ordinal the
+                                # observation tore at is written INSIDE
+                                # write_pending's transaction, so an interrupt
+                                # can never leave a pending tear whose ordinal
+                                # was lost to a second commit (a re-tear
+                                # refreshes it). NULL stays NULL on a pre-v16
+                                # store.
+                                write_pending(
+                                    conn, repo, [number], "torn",
+                                    torn_occurrence=occurrence,
+                                )
                                 conn.execute("BEGIN IMMEDIATE")
                                 try:
-                                    # Issue #229: retain the delivery ordinal the
-                                    # observation tore at, so the torn retry
-                                    # records its skip row at that ordinal (a
-                                    # re-tear refreshes it). NULL stays NULL on a
-                                    # pre-v16 store.
-                                    if "torn_occurrence" in {
-                                        r[1] for r in conn.execute(
-                                            "PRAGMA table_info(sync_pending)"
-                                        )
-                                    }:
-                                        conn.execute(
-                                            "UPDATE sync_pending SET torn_occurrence = ?"
-                                            " WHERE repo = ? AND number = ?"
-                                            " AND reason = 'torn'",
-                                            (occurrence, repo, number),
-                                        )
                                     log_fetch(
                                         conn, repo, "item", str(number),
                                         note=(
@@ -3106,6 +3248,18 @@ def sync_repo(
                             # ordinal; an out-of-band targeted refresh keys it
                             # at the reserved occurrence 0, which no listing
                             # delivery consults.
+                            # Issue #229 SC-2: a targeted refresh REPLACES the
+                            # item's children, so every prior skip memo for it is
+                            # stale. Clear them in the same transaction so the
+                            # next full resume re-fetches instead of skipping on
+                            # an out-of-date observation (e.g. a patches-off
+                            # refresh invalidating a patches-on memo).
+                            if target_numbers is not None and _attempt_items_available(conn):
+                                conn.execute(
+                                    "DELETE FROM sync_attempt_items"
+                                    " WHERE repo = ? AND number = ?",
+                                    (repo, number),
+                                )
                             _bundle_offset = None
                             _record_attempt_item(
                                 conn, repo, current_attempt, number,
@@ -3123,13 +3277,21 @@ def sync_repo(
                             # This is the last JSONL write before commit; the
                             # append-mode TextIOWrapper can truncate to its cookie.
                             _bundle_offset = jsonl_handle.tell() if jsonl_handle is not None else None
+                            _sidecar_token = uuid.uuid4().hex
                             _write_item_bundle(
                                 jsonl_handle, number, list_raw, pull_raw,
                                 issue_comments, review_comments, reviews, files,
                                 timeline, links, links_incomplete, pr_commits,
                                 children_complete, include_patches=include_patches,
+                                token=_sidecar_token,
                             )
+                            # Bind the commit token in the SAME transaction as the
+                            # ingest, so it commits (or rolls back) with the item
+                            # (issue #229): the committed meta token is the
+                            # authority replay and reopen-recovery consult.
+                            set_meta(conn, _sidecar_token_key(repo), _sidecar_token)
                             conn.commit()
+                            _acknowledge_sidecar_bundle(jsonl_handle, _sidecar_token)
                         except BaseException:
                             conn.rollback()
                             if jsonl_handle is not None and _bundle_offset is not None:
@@ -3143,7 +3305,13 @@ def sync_repo(
                                         }) + "\n")
                                         jsonl_handle.flush()
                                     except OSError:
-                                        raise
+                                        # In-band sentinel failed too: persist the
+                                        # obligation in a sibling file so a later
+                                        # process still sees it (issue #229 R15).
+                                        if jsonl_path is not None:
+                                            _record_sidecar_recovery(
+                                                jsonl_path, _bundle_offset
+                                            )
                             raise
                         if target_numbers is not None:
                             target_observed.add(number)

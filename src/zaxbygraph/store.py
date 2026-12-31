@@ -1387,17 +1387,26 @@ def recount(conn: sqlite3.Connection, repo: str) -> None:
 
 
 def write_pending(
-    conn: sqlite3.Connection, repo: str, numbers, reason: str
+    conn: sqlite3.Connection, repo: str, numbers, reason: str,
+    *, torn_occurrence: int | None = None,
 ) -> None:
     """Record the durable per-item retry set (issue #65/#66): the numbers a
     run could not resolve this time, keyed by reason ('torn' for an
     unresolved listing/pull tear, 'deletion' for a deletion pass that did
     not complete). Written BEFORE the unresolved work is attempted, so any
     raise leaves every number pending for the next run — the watermark can
-    never seal an item the run did not actually resolve. Idempotent."""
+    never seal an item the run did not actually resolve. Idempotent.
+
+    `torn_occurrence` (issue #229 SC-3) is written in the SAME transaction as
+    the pending row, so an interrupt can never leave a pending tear whose
+    delivery ordinal was lost to a second commit."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         stamp = utcnow()
+        has_torn_col = reason != "torn" or any(
+            r[1] == "torn_occurrence"
+            for r in conn.execute("PRAGMA table_info(sync_pending)")
+        )
         for n in sorted({int(x) for x in numbers}):
             # computed_at records WHEN the obligation was first recorded and
             # never moves (ON CONFLICT DO NOTHING): a row pending for weeks
@@ -1411,6 +1420,12 @@ def write_pending(
             if reason == "torn":
                 # A retry obligation and stale evidence must be visible together.
                 record_unavailable_connections(conn, repo, n)
+                if torn_occurrence is not None and has_torn_col:
+                    conn.execute(
+                        "UPDATE sync_pending SET torn_occurrence = ?"
+                        " WHERE repo = ? AND number = ? AND reason = 'torn'",
+                        (torn_occurrence, repo, n),
+                    )
         conn.commit()
     except Exception:
         conn.rollback()
