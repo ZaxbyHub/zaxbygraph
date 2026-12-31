@@ -33,6 +33,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Sequence
+from urllib.parse import urlsplit
 
 try:  # Python 3.11+ stdlib
     import tomllib
@@ -231,7 +232,7 @@ def load_claims_config(
     explicit_config=None,
 ) -> dict:
     """Resolve the effective ``[claims]`` table: built-ins, then the store
-    config (``<store>/config.toml``), then ``.zaxbygraph.toml`` in the cwd,
+    config (``<store>/config.toml``), then the selected ``.zaxbygraph.toml``,
     then an explicit file -- later sources win PER KEY (merge, not replace).
 
     Each layer parameter accepts a filesystem PATH (a TOML file whose
@@ -1176,7 +1177,7 @@ def _open_closing_prs(runner: Callable, repo: str) -> list[dict]:
     argv = [
         "gh", "pr", "list", "-R", repo, "--state", "open",
         "--limit", str(_PR_LIST_LIMIT), "--json",
-        "number,title,url,closingIssuesReferences",
+        "number,title,url,closingIssuesReferences,isDraft",
     ]
     payload = _json_call(runner, argv, "pr list")
     if not isinstance(payload, list):
@@ -1236,6 +1237,8 @@ def _open_closing_prs(runner: Callable, repo: str) -> list[dict]:
             "url": entry.get("url") or "",
             "closes": sorted(n for n in closes if isinstance(n, int)),
         }
+        if entry.get("isDraft") is True:
+            record["draft"] = True
         out.append(record)
     return out
 
@@ -2011,6 +2014,7 @@ def take_claims(
                 **base_data,
                 "outcome": "claimed",
                 "token": token,
+                "sync_hint": _sync_numbers_hint(ordered),
                 "posts": [
                     {"number": e["number"], "url": e["url"], "comment_id": e["comment_id"]}
                     for e in posted
@@ -2045,12 +2049,120 @@ def take_claims(
         return outcome, {**base_data, **data}, message
 
 
+def _release_named_claims(
+    runner: Callable, repo: str, numbers: list[int], cfg: dict,
+    token: str | None, base_data: dict,
+) -> tuple[str, dict, str | None]:
+    """Release the seed's parsed group only after a complete preflight."""
+    if (len(numbers) != 1 or type(numbers[0]) is not int or numbers[0] <= 0
+            or not isinstance(token, str) or not token.strip()):
+        return (
+            "taken", {**base_data, "outcome": "taken", "not_released": []},
+            "all-named requires one positive issue and a nonempty token",
+        )
+    seed = numbers[0]
+    ordered = [seed]
+
+    def entries_for(number: int) -> list[dict]:
+        record = _issue_record(runner, repo, number)
+        if type(record.get("number")) is not int or record["number"] != number:
+            raise _GhFailure(f"gh issues/{number} returned an unexpected issue identity")
+        if isinstance(record.get("pull_request"), dict):
+            return []
+        # The issue endpoint can follow a transfer redirect even when the
+        # destination has the same issue number. Verify the selected slug
+        # before using any returned claim comments to authorize group writes.
+        url = record.get("html_url")
+        try:
+            issue_url = urlsplit(url) if isinstance(url, str) else None
+        except ValueError:
+            issue_url = None
+        if (
+            issue_url is None or issue_url.scheme != "https" or not issue_url.hostname
+            or issue_url.path.casefold() != f"/{repo}/issues/{number}".casefold()
+        ):
+            raise _GhFailure(f"gh issues/{number} did not confirm an issue in {repo}")
+        comments = _issue_comments(runner, repo, number)
+        return _live_claims_for_issue(
+            comments, number, cfg, issue_open=True, closing_prs=[]
+        )
+
+    def groups(entries: list[dict]) -> set[tuple[int, ...]]:
+        return {
+            tuple(sorted({n for n in (e.get("named_issues") or [])
+                          if type(n) is int and n > 0}))
+            for e in entries
+            if e.get("active") and e.get("trusted") and e.get("token") == token
+        }
+
+    def refused(reason: str) -> tuple[str, dict, str]:
+        return (
+            "taken",
+            {**base_data, "outcome": "taken", "not_released": ordered,
+             "details": {"reason": reason}},
+            reason,
+        )
+
+    try:
+        initial = groups(entries_for(seed))
+        if len(initial) != 1 or seed not in next(iter(initial)):
+            return refused("seed has no unambiguous active matching claim")
+        group = next(iter(initial))
+        ordered = list(group)
+        matching: list[int] = []
+        preflight_order = [number for number in ordered if number != seed] + [seed]
+        for number in preflight_order:
+            entries = entries_for(number)
+            if number == seed:
+                current = groups(entries)
+                if current != {group}:
+                    return refused("seed claim changed during preflight")
+            if any(e.get("active") and e.get("trusted") and e.get("token") == token
+                   for e in entries):
+                matching.append(number)
+        if seed not in matching:
+            return refused("seed has no active matching claim")
+        matching.sort()
+        skipped = set(ordered) - set(matching)
+        posts: list[dict] = []
+        failed: set[int] = set()
+        for number in matching:
+            try:
+                created = _post_comment(runner, repo, number, _release_body(token, cfg))
+            except _GhFailure:
+                failed.add(number)
+                continue
+            posts.append({
+                "number": number,
+                "url": created.get("html_url") or f"https://github.com/{repo}/issues/{number}",
+            })
+        not_released = sorted(skipped | failed)
+        if failed:
+            return (
+                "taken",
+                {**base_data, "outcome": "taken", "not_released": not_released,
+                 "details": {"released": posts, "unreleased": sorted(failed)}},
+                "a release post failed",
+            )
+        return (
+            "claimed",
+            {**base_data, "outcome": "claimed", "released": posts,
+             "not_released": not_released},
+            None,
+        )
+    except _GhFailure as exc:
+        outcome, data, message = _gh_unreachable(exc)
+        return outcome, {**base_data, **data, "not_released": ordered}, message
+
+
 def release_claims(
     repo: str,
     numbers: list[int],
     cfg: dict,
     token: str | None,
     run_gh: Callable | None = None,
+    *,
+    all_named: bool = False,
 ) -> tuple[str, dict, str | None]:
     """The live ``release`` flow: post one Design-2 release on every named
     issue whose ACTIVE claim matches ``token`` (``None`` under the
@@ -2058,9 +2170,11 @@ def release_claims(
     a tokenless claim. No matching issue -> ``taken`` (nonzero), nothing
     posted."""
     runner = _runner(run_gh)
-    ordered = sorted({int(n) for n in numbers})
     echo = claims_config_echo(cfg)
     base_data: dict = {"claims_config": echo, "config_source": echo["config_source"]}
+    if all_named:
+        return _release_named_claims(runner, repo, numbers, cfg, token, base_data)
+    ordered = sorted({int(n) for n in numbers})
     posts: list[dict] = []
     try:
         matching: list[int] = []

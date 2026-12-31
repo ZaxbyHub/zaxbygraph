@@ -52,5 +52,11 @@ jobs:
           tests/test_claim_unknown_post.py
           tests/test_claim_fences.py
           tests/test_claim_unknown_post_recovery.py
+          tests/test_draft_pr_gate_parity.py
+          tests/test_config_scope.py
+          tests/test_claim_follow_through.py
+          tests/test_closing_draft_controls.py
+          tests/test_checkout_config_controls.py
+          tests/test_release_named_controls.py
           -q
 

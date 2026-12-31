@@ -48,13 +48,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 from zaxbygraph import claims as _claims
+from zaxbygraph.project_config import project_file
 from zaxbygraph.extract import _MAX_REF_DIGITS
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
 from zaxbygraph.query import _clamp_limit
 from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, snapshot_read
 
 #: Default per-signal weights. Overrides live in ``[derive]`` tables of
-#: ``<store>/config.toml``, ``.zaxbygraph.toml`` (cwd), or an explicit
+#: ``<store>/config.toml``, ``.zaxbygraph.toml`` (cwd or checkout root), or an explicit
 #: ``--config`` file — later sources win per key.
 DEFAULT_WEIGHTS = {
     "lexical": 1.0,
@@ -2005,7 +2006,7 @@ def localize_files(
 
 #: Default ``[triage]`` table (AC9's blessed values, issue 30 comment
 #: 6510715064). Overrides live in the same TOML chain as ``[derive]``:
-#: ``<store>/config.toml`` -> ``.zaxbygraph.toml`` (cwd) -> ``--config``.
+#: ``<store>/config.toml`` -> ``.zaxbygraph.toml`` (cwd or checkout root) -> ``--config``.
 TRIAGE_DEFAULTS = {
     "demand": 1.0,
     "leverage": 1.0,
@@ -2059,7 +2060,7 @@ def load_triage_config(
     explicit_config: str | None = None,
 ) -> dict:
     """Resolve the effective ``[triage]`` table: defaults, then store, then
-    cwd, then an explicit ``--config`` path — scalars merge per key and the
+    the selected project file, then ``--config``. Scalars merge per key and the
     label/type/field maps merge PER NAME (later sources win per name, never
     replacing the whole map). Raises :class:`ConfigError` naming the file
     for malformed TOML, unknown keys, invalid value types, or weights past
@@ -2184,7 +2185,7 @@ def _triage_config_chain(
     """The load_triage_config source chain discovered from a read
     connection: ``<store>/config.toml`` (via PRAGMA database_list — the
     derived functions never receive the db path), ``.zaxbygraph.toml`` in
-    the cwd, then the explicit ``--config`` path."""
+    the cwd or checkout root, then the explicit ``--config`` path."""
     store_cfg: str | None = None
     try:
         for _seq, name, file in conn.execute("PRAGMA database_list"):
@@ -2195,11 +2196,7 @@ def _triage_config_chain(
                 break
     except sqlite3.Error:
         store_cfg = None
-    cwd_cfg = None
-    candidate = Path(".zaxbygraph.toml")
-    if candidate.is_file():
-        cwd_cfg = str(candidate)
-    return store_cfg, cwd_cfg, explicit
+    return store_cfg, project_file(), explicit
 
 
 def _clamp01(value: float) -> float:
@@ -2271,7 +2268,7 @@ def _triage_features(
     """Stage-1 raw features and gates for EVERY open issue: demand
     (reactions/participants/comments/duplicates/mentions), leverage
     (blocking/sub-issue gap/milestone), risk (reopens/file reverts) and the
-    gate shapes (blocked/assigned/linked_pr/locked). Reactions and the
+    gate shapes (blocked/assigned/draft_pr/linked_pr/locked). Reactions and the
     milestone due date parse Python-side from ``raw_json`` — no JSON1.
 
     Pre-v7 capability gating (pr45 review K01): reads never migrate a
@@ -2487,20 +2484,33 @@ def _triage_features(
             merged_gate_col = "COALESCE(i.asof_real_merged_at, i.merged_at)"
     except sqlite3.Error:
         pass
+    # The draft flag has no validity history. Preserve the prior historical
+    # closure filter, but never add the new current-only gate in a snapshot.
+    current_view = not conn.execute(
+        "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='asof_meta'"
+    ).fetchone()
     keyword_closers: dict[int, set[int]] = {}
+    draft_closers: set[int] = set()
     for row in conn.execute(
         "SELECT CAST(e.dst_id AS INTEGER) AS issue, CAST(e.src_id AS INTEGER)"
-        " AS pr FROM edges e JOIN items i ON i.repo = e.repo"
+        " AS pr, i.draft AS draft FROM edges e JOIN items i ON i.repo = e.repo"
         " AND i.number = CAST(e.src_id AS INTEGER)"
         " WHERE e.repo = ? AND e.src_type = 'item' AND e.dst_type = 'item'"
         " AND e.rel IN ('closes', 'closes_keyword')"
         " AND i.kind = 'pr' AND i.state = 'open'"
-        f" AND {merged_gate_col} IS NULL AND NOT COALESCE(i.draft, 0)"
+        f" AND {merged_gate_col} IS NULL"
+        " AND e.src_id = CAST(i.number AS TEXT) AND i.number > 0"
+        " AND e.dst_id = CAST(CAST(e.dst_id AS INTEGER) AS TEXT)"
+        " AND CAST(e.dst_id AS INTEGER) > 0"
         " AND e.evidence NOT LIKE 'comment:%'"
         " AND e.evidence NOT LIKE 'review:%'",
         (repo,),
     ):
         try:
+            if row["draft"]:
+                if current_view:
+                    draft_closers.add(int(row["issue"]))
+                continue
             keyword_closers.setdefault(int(row["issue"]), set()).add(
                 int(row["pr"])
             )
@@ -2596,7 +2606,7 @@ def _triage_features(
 
     # The claimed gate (issues #74/#77): an active trusted work-claim
     # comment on an open issue (or NAMING it) gates the issue out of the
-    # ranking. The [claims] values ride the same store/cwd/explicit chain
+    # ranking. The [claims] values use the same store/project/explicit chain
     # as [triage] -- INCLUDING the explicit --config path the caller gave
     # load_triage_config (a file may carry both [triage] and [claims] --
     # `triage --config f.toml` with `[claims] enabled = false` must
@@ -2636,6 +2646,8 @@ def _triage_features(
             and not states.get(dst, {}).get("draft")
             for dst in linked_pr_dsts.get(number, set())
         )
+        if number in draft_closers:
+            gates.append("draft_pr")
         keyword_linked = bool(keyword_closers.get(number))
         if direct_linked:
             gates.append("linked_pr")
@@ -3365,7 +3377,7 @@ def triage(
 ) -> dict:
     """Two-stage triage of every open issue (issue #30, 04-root-cause.md
     section 2). Read-only; ``config`` is an explicit ``[triage]`` TOML path
-    (highest precedence over the store/cwd chain); ``weights`` is the
+    (highest precedence over the store/project chain). ``weights`` is the
     effective ``[derive]`` table for the stage-2 analog scans (None ->
     ``load_weights()`` defaults, preserving bare library-call behavior).
     Gated rows (blocked by an open item, assigned, linked to an open PR,
@@ -3373,9 +3385,9 @@ def triage(
     — the observable default-exclusion contract — and return with
     ``ranked: false`` under ``include_gated``. The gate vocabulary is
     exactly ``blocked``, ``assigned``, ``linked_pr``,
-    ``linked_pr (append-only evidence; may be stale)``, ``locked`` and
-    ``tracking`` (the fifth value marks keyword/closing-ref linked-PR
-    evidence, which is append-only and may lag a re-sync; ``tracking``
+    ``linked_pr (append-only evidence; may be stale)``, ``draft_pr``, ``locked`` and
+    ``tracking`` (``linked_pr (append-only evidence; may be stale)`` marks keyword/closing-ref
+    linked-PR evidence, which is append-only and may lag a re-sync; ``tracking``
     fires on any of its four branches — sub-issues complete, every
     child_of child closed, every task-list (checkbox) reference in the
     item's own body pointing at a closed issue, or a configured
