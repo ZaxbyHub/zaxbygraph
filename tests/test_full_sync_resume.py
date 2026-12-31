@@ -2386,9 +2386,23 @@ def _scenario_shared_sidecar_other_repo_preserves_committed_bundle() -> None:
     events = shared / "events.jsonl"
     before = events.read_text(encoding="utf-8")
     assert '"item_bundle"' in before, "A must have committed a bundle"
-    # Repo B opens the SAME sidecar for a DIFFERENT repository.
+    # Repo B opens the SAME sidecar for a DIFFERENT repository while A's tail is
+    # unresolved: B must be REFUSED, not allowed to append behind it. Appending
+    # would bury A's unverified tail so replay could only check B's token.
     src_b = FakeGitHubSource()
     src_b.add_issue(issue(2, title="b", updated_at="2026-01-02T00:00:00Z"))
+    refused = False
+    try:
+        sync_repo(conn, src_b, "other/repo", jsonl_path=shared)
+    except ValueError:
+        refused = True
+    assert refused, "B must be refused while A's tail is unresolved"
+    assert events.read_text(encoding="utf-8") == before, (
+        "B must not change the recording while A's tail is unresolved"
+    )
+    # A reopens: settlement re-acks A's committed tail, resolving it.
+    sync_repo(conn, src_a, REPO, jsonl_path=shared)
+    # Now B may append.
     sync_repo(conn, src_b, "other/repo", jsonl_path=shared)
     after = events.read_text(encoding="utf-8")
     # B must only APPEND: A's committed bundle is not B's orphan to truncate.
@@ -2475,6 +2489,48 @@ def _scenario_memo_displacement_refetches_later_occurrence() -> None:
         td.cleanup()
 
 
+def _scenario_bulk_partition_occurrence_invalidation() -> None:
+    """R23: the bulk children payload is keyed by NUMBER, so a second delivery
+    of one number in the same page must not reuse the first's payload. One page
+    delivers number 2 twice; the bulk channel serves BULK markers and the
+    per-item fallback serves PERITEM markers. The second occurrence must be
+    re-fetched per-item, not handed the first's bulk payload."""
+    from fixtures_bulk import PageShapedBulkSource
+
+    class R23BulkSource(PageShapedBulkSource):
+        def list_issues(self, since):
+            yield [deepcopy(self.issues[2]), deepcopy(self.issues[2])]
+
+        def fetch_children(self, items):
+            self.fetch_children_calls.append(len(items))
+            return {2: {"issue_comments": [comment(800_001, "bulk-A")]}}
+
+        def list_issue_comments(self, number):
+            self.fallback_calls += 1
+            return [comment(800_002, "peritem-B")]
+
+    td, conn = _open_store()
+    try:
+        src = R23BulkSource()
+        src.add_issue(issue(2, title="two", updated_at="2026-01-01T00:00:00Z"))
+        # A nonzero comment count makes the per-item fallback fetch comments for
+        # the occurrence that has no bulk payload.
+        src.issues[2]["comments"] = 1
+        sync_repo(conn, src, REPO)
+        ids = {row[0] for row in conn.execute(
+            "SELECT github_id FROM comments WHERE repo = ? AND number = 2", (REPO,)
+        )}
+        assert 800_002 in ids, (
+            f"the second occurrence must be re-fetched per-item, got {ids}"
+        )
+        assert 800_001 not in ids, (
+            f"the second occurrence must not reuse the first's bulk payload: {ids}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -2526,6 +2582,7 @@ def test_skips_completed() -> None:
     _scenario_gone_fold_no_live_shell_without_verdict()
     _scenario_u2028_title_round_trips()
     _scenario_memo_displacement_refetches_later_occurrence()
+    _scenario_bulk_partition_occurrence_invalidation()
     _scenario_targeted_refresh_invalidates_memo()
     _scenario_torn_ordinal_persisted()
     _scenario_replay_fully_covered_cursor()

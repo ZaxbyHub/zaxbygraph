@@ -2279,11 +2279,16 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
     if last_token is None or last_token in acked:
         return
     # A trailing bundle owned by another repository or database is not ours to
-    # settle (issue #229 SC-4/R22): leave it for its owner rather than
-    # truncating a committed bundle we cannot prove is an orphan. An unknown
-    # owner (a pre-SC-4 tokenized bundle) is also left alone.
+    # settle, but it is also not ours to append behind: an unresolved foreign
+    # tail must be settled by its owner before any later record can bury it, or
+    # a later acknowledgement would make this unverified bundle replayable
+    # (issue #229 R22/SC-4). Refuse the append rather than truncate a bundle we
+    # cannot prove is an orphan. An unknown owner (a pre-SC-4 tokenized bundle)
+    # is refused too: fail closed.
     if last_owner != current_owner:
-        return
+        raise ValueError(
+            "sidecar has an unresolved item_bundle owned by another writer"
+        )
     if committed_token is not None and committed_token == last_token:
         # Committed but un-acked: re-append the acknowledgement.
         with events.open("a", encoding="utf-8") as fh:
@@ -3056,7 +3061,11 @@ def sync_repo(
                             last_number = number
                             continue
                         kind = item_kind(list_raw)
-                        provided = provided_map.get(number)
+                        # Consume the bulk payload: it is keyed by NUMBER, so a
+                        # second delivery of the same number in this page must
+                        # not reuse the first's payload (issue #229 R23). Popping
+                        # leaves the later occurrence to the per-item path.
+                        provided = provided_map.pop(number, None)
                         is_replay = isinstance(provided, dict) and isinstance(
                             provided.get("children_complete"), dict
                         )
@@ -3417,7 +3426,7 @@ def sync_repo(
                                 0 if target_numbers is not None else occurrence,
                                 list_raw, children_complete, flags,
                                 bool(partial_observation) or bool(dropped),
-                                isinstance(provided_map.get(number), dict),
+                                isinstance(provided, dict),
                                 include_patches,
                                 # A replay-bundle observation carries recorded
                                 # children_complete provenance, not a live REST
