@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.10.0 hash=8774ca150f2f254ea5410d01bc68a1da2840af2b35da05661ea22b4d3f65a546 -->
+<!-- zaxbygraph skill-version: 0.10.0 hash=82950b87ce7b6c8e9ef4e41208771920080deeb028f4ae493ae25f9d6f64c9ae -->
 
 # ZaxbyGraph
 
@@ -142,6 +142,14 @@ registers it.
   `initialize`; an undeclared client is never asked, and its repo-less calls
   resolve through the server pin or the server cwd's git origin, else answer
   a structured error naming `repo`.)
+  An empty roots list or a client error reply keeps the cwd fallback. A nonempty
+  list must resolve to one distinct repository. If a root times out, pass
+  `repo` explicitly after checking the named path.
+- MCP `claim` accepts a settle delay of 0 to 30 seconds per wave. Override
+  a longer CLI default explicitly. To cancel, send `notifications/cancelled`
+  with the original `requestId`. An accepted cancellation has no tool reply.
+  The server attempts to release the request's own posted comments. Check
+  live state after a failed release. Retry other tools once cleanup finishes.
 - Stale reads (default threshold 15 minutes) answer immediately and start one
   background sync (except `resolve_ref`, which never starts one even when its
   source is stale: run `sync` explicitly to refresh it);
