@@ -3714,10 +3714,130 @@ def _scenario_sidecar_replaced_under_open_handle_refused() -> None:
     item1_committed = conn.execute(
         "SELECT COUNT(*) FROM items WHERE repo = ? AND number = 1", (REPO,)
     ).fetchone()[0] == 1
-    assert raised is not None or (item1_committed and '"number": 1' in text), (
-        "a replaced sidecar must refuse the item, or commit it AND keep its "
-        "bundle visible in the sidecar the path names"
-    )
+    if raised is not None:
+        # Refusal branch: the item AND its watermark must NOT have committed
+        # (SC-14 — a commit followed by a late error is not a refusal).
+        assert not item1_committed, "a refused item must not be committed"
+        wm_row = conn.execute(
+            "SELECT issues_since FROM sync_state WHERE repo = ?", (REPO,)
+        ).fetchone()
+        assert wm_row is None or wm_row[0] is None, (
+            "a refused item must not bump the watermark"
+        )
+    else:
+        # Success branch: the item's bundle AND its acknowledgement must be in
+        # the active recording the path names (SC-14).
+        assert item1_committed, "the item must be committed"
+        assert '"number": 1' in text, (
+            "the item bundle must be visible in the sidecar the path names"
+        )
+        assert '"resource": "item_bundle_commit"' in text, (
+            "the item acknowledgement must be visible in the sidecar the path "
+            "names"
+        )
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_release_replaced_under_open_handle_refused() -> None:
+    """R36/SC-4: the release path must verify the recording BEFORE committing
+    the release and finish state. If events.jsonl is replaced during the release
+    fetch, the run must either refuse before changing releases/finish stamps, or
+    commit with the release records present in the active recording — never
+    commit release state that the visible sidecar lacks (SC-14)."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+    other = shared / "other.jsonl"
+    other.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    src.releases = [{"id": 900, "tag_name": "v9", "author": {"login": "alice"},
+                     "body": "notes", "created_at": ts(1), "published_at": ts(2),
+                     "html_url": "https://x/r"}]
+
+    # Platform-independent: the shared release-binding guard must refuse a
+    # divergent append handle even outside sync_repo, proving the guard is
+    # load-bearing on every platform (SC-14), independent of whether the
+    # filesystem lets us replace an open file.
+    h_div = other.open("a", encoding="utf-8")
+    try:
+        raised_req = None
+        try:
+            sync_mod._require_sidecar_handle_matches(h_div, shared)
+        except ValueError as exc:
+            raised_req = exc
+        assert raised_req is not None, (
+            "the release binding guard must refuse a divergent append handle"
+        )
+    finally:
+        h_div.close()
+
+    # Replace the recording with a CLEAN file (settlement would accept) during
+    # the release fetch, so only the handle/path check can catch the divergence.
+    owner = sync_mod._sidecar_owner(conn, REPO)
+    clean = json.dumps({
+        "resource": "item_bundle",
+        "payload": {"number": 99, "token": "cleanRel",
+                    "item": {"number": 99}, "owner": owner},
+    }).encode("utf-8") + b"\n"
+    real_list = src.list_releases
+    swapped = [False]
+
+    def list_with_swap():
+        if not swapped[0]:
+            swapped[0] = True
+            staged = shared / "events.jsonl.staged"
+            staged.write_bytes(clean)
+            try:
+                os.replace(staged, events)
+            except OSError:
+                # Windows blocks replacing an open file; move the open file aside
+                # and create a fresh recording at the path so the handle and the
+                # path still diverge. If even that fails, the helper unit checks
+                # in the item scenario still prove the divergence is detected.
+                try:
+                    os.rename(events, shared / "events.jsonl.old")
+                    events.write_bytes(clean)
+                except OSError:
+                    pass
+        return real_list()
+
+    src.list_releases = list_with_swap
+    raised = None
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=shared)
+    except BaseException as exc:
+        raised = exc
+
+    text = events.read_text(encoding="utf-8")
+    rel_committed = conn.execute(
+        "SELECT COUNT(*) FROM releases WHERE repo = ? AND id = 900", (REPO,)
+    ).fetchone()[0] == 1
+    if raised is not None:
+        # Refusal branch: release and finish state must NOT have committed.
+        assert not rel_committed, (
+            "a refused release run must not commit releases"
+        )
+        fin = conn.execute(
+            "SELECT last_full_sync_at FROM sync_state WHERE repo = ?", (REPO,)
+        ).fetchone()
+        assert fin is None or fin[0] is None, (
+            "a refused release run must not stamp the finish"
+        )
+    else:
+        # Success branch: the release records must be in the active recording
+        # the path names (SC-14).
+        assert rel_committed, "the release must be committed"
+        assert '"resource": "release"' in text, (
+            "the release record must be visible in the sidecar the path names"
+        )
     conn.close()
     td.cleanup()
 
@@ -3962,5 +4082,6 @@ def test_skips_completed() -> None:
     _scenario_targeted_gone_settlement_cost_is_bounded()
     _scenario_sidecar_same_size_rewrite_settles_orphan()
     _scenario_sidecar_replaced_under_open_handle_refused()
+    _scenario_release_replaced_under_open_handle_refused()
     _scenario_mixed_live_gone_settlement_cost_is_bounded()
     _scenario_bulk_omitted_payload_drop_consumed()

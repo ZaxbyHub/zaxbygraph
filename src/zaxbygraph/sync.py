@@ -2552,6 +2552,23 @@ def _sidecar_handle_matches_path(handle: TextIO | None, jsonl_path: Path | None)
     return (hst.st_ino, hst.st_dev) == (pst.st_ino, pst.st_dev)
 
 
+def _require_sidecar_handle_matches(
+    handle: TextIO | None, jsonl_path: Path | None
+) -> None:
+    """Refuse when the open append handle and the sidecar path do not identify
+    the SAME recording (issue #229 R36/SC-4/R37). A sidecar-less pair (no handle
+    or no path) is trivially fine; a real handle whose path was replaced or
+    unlinked must raise BEFORE the caller's transaction commits, so the item,
+    watermark, memo or release state never commits to a recording no longer at
+    the path. Shared by the bounded settlement helper and the release path so
+    every settle-by-path writer enforces the same binding."""
+    if handle is not None and jsonl_path is not None:
+        if not _sidecar_handle_matches_path(handle, jsonl_path):
+            raise ValueError(
+                "sidecar recording was replaced under the open append handle"
+            )
+
+
 def _sidecar_note_settled(jsonl_path: Path | None) -> None:
     """Record the current recording identity as settled for this sidecar
     directory. Call under the sidecar write lock after a settle or an append+ack."""
@@ -2584,10 +2601,7 @@ def _settle_sidecar_bounded(
     # The file verified under the lock must be the file that receives this
     # bundle: refuse before the caller's transaction commits when the path was
     # replaced or unlinked under the open append handle (R36/SC-4/R37).
-    if handle is not None and not _sidecar_handle_matches_path(handle, jsonl_path):
-        raise ValueError(
-            "sidecar recording was replaced under the open append handle"
-        )
+    _require_sidecar_handle_matches(handle, jsonl_path)
     identity = _sidecar_recording_identity(jsonl_path)
     if identity is not None and identity == _SIDECAR_SETTLED.get(jsonl_path):
         return
@@ -4081,6 +4095,12 @@ def sync_repo(
                     (repo,),
                 )
             recount(conn, repo)
+            # Verify the recording BEFORE committing the release and finish
+            # state, so a replaced or unlinked recording refuses before the DB
+            # commit rather than leaving committed releases absent from the
+            # recording (R36/SC-4). A pure fstat/stat, so it needs no lock; the
+            # settle and append stay under the lock below.
+            _require_sidecar_handle_matches(jsonl_handle, jsonl_path)
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -4093,17 +4113,8 @@ def sync_repo(
             # Settle any unresolved tail from another writer UNDER the lock
             # before appending releases, so a committed release is never buried
             # behind (or truncated with) another writer's orphan (R30/SC-4).
-            # Full settlement finds an unresolved bundle of any size. The file
-            # verified under the lock must be the file that receives these
-            # release records: refuse when the path was replaced or unlinked
-            # under the open append handle rather than append to a recording no
-            # longer at the path (R36/SC-4/R37).
+            # Full settlement finds an unresolved bundle of any size.
             if jsonl_path is not None:
-                if not _sidecar_handle_matches_path(jsonl_handle, jsonl_path):
-                    raise ValueError(
-                        "sidecar recording was replaced under the open append "
-                        "handle"
-                    )
                 _settle_sidecar(conn, jsonl_path, repo)
             for rec in releases:
                 _write_jsonl(
