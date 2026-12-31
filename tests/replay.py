@@ -81,6 +81,9 @@ class JsonlReplaySource:
         # this one, so a single-owner sidecar cannot be imported into a different
         # repository (issue #229 R25).
         self._expected_repo = expected_repo
+        # The recording's owning repository, once parsed; sync_repo consults this
+        # to refuse a replay into a different target (issue #229 R25/SC-9).
+        self.owner_repo: str | None = None
         # Observations per number, append order, adjacent exact duplicates
         # collapsed (resume re-records); nonconsecutive repeats survive.
         observations: dict[int, list[dict]] = {}
@@ -174,10 +177,15 @@ class JsonlReplaySource:
                 # A release carries the same owner stamp as an item bundle, so a
                 # foreign release is caught by the mixed-repository check even
                 # when no item bundle carries the foreign owner (issue #229 SC-9).
-                rel_owner = payload.get("owner")
+                # The owner is recording metadata, not release evidence: strip it
+                # before storage so a replayed releases.raw_json matches the
+                # original GitHub payload instead of carrying a local database
+                # path (issue #229 SC-9).
+                rel = dict(payload)
+                rel_owner = rel.pop("owner", None)
                 if isinstance(rel_owner, str) and "\x1f" in rel_owner:
                     owner_repos.add(rel_owner.split("\x1f", 1)[0])
-                releases[payload.get("id")] = payload
+                releases[payload.get("id")] = rel
         # EVERY tokenized bundle whose token was never acknowledged is an orphan
         # the committed store never had (issue #229 SC-4): refuse rather than
         # replay it. Checking all tokens — not just the trailing one — means a
@@ -207,6 +215,11 @@ class JsonlReplaySource:
             raise ValueError(
                 "sidecar belongs to a different repository than the replay target"
             )
+        # Bind the recording's owning repository to the source so sync_repo can
+        # refuse a replay into a different target even when the caller did not
+        # pass expected_repo (issue #229 R25/SC-9). The mixed-repository check
+        # above already guaranteed at most one owner.
+        self.owner_repo = next(iter(owner_repos)) if owner_repos else None
         # (updated_at, number, append order) — the replay contract. Equal
         # keys keep append order, so same-timestamp observations stay
         # sequenced.

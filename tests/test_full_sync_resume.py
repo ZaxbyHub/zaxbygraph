@@ -30,6 +30,7 @@ selects all of them.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -2744,9 +2745,12 @@ def _scenario_sidecar_write_lock_serializes_writers() -> None:
             locked.set()
             released.wait(10)
 
-    t = threading.Thread(target=second_writer)
-    t.start()
+    # Take the lock on the main thread FIRST, then start the second writer, so
+    # the second writer is the one that blocks (starting it first races and can
+    # let it win, leaving the main thread's LK_LOCK to time out with EDEADLK).
     with sync_mod._sidecar_write_lock(ha):
+        t = threading.Thread(target=second_writer)
+        t.start()
         assert not locked.wait(0.5), (
             "second writer must block while the lock is held"
         )
@@ -2755,6 +2759,286 @@ def _scenario_sidecar_write_lock_serializes_writers() -> None:
     ha.close()
     hb.close()
     assert locked.is_set(), "second writer must acquire the lock after release"
+    td.cleanup()
+
+
+def _scenario_sidecar_rollback_keeps_concurrent_writer() -> None:
+    """SC-4: writer B appends and acknowledges records on a shared sidecar while
+    writer A holds its append handle open from BEFORE B's appends. A's next item
+    commit fails and rolls back by truncating to its captured offset. Because A
+    captures that offset at the TRUE end of file under the shared write lock, B's
+    item bundle, gone bundle, release and acknowledgements all survive; a stale
+    tell() cookie would truncate them away."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    # Writer A opens its append handle FIRST, before any of B's appends.
+    ha = events.open("a", encoding="utf-8")
+
+    # Writer B appends an item bundle + ack, a gone bundle + ack, and a release,
+    # through its own handle under the shared lock.
+    hb = events.open("a", encoding="utf-8")
+    with sync_mod._sidecar_write_lock(hb):
+        sync_mod._write_jsonl(hb, "item_bundle",
+                              {"number": 50, "token": "tokB", "item": {"number": 50}})
+        sync_mod._acknowledge_sidecar_bundle(hb, "tokB")
+        sync_mod._write_jsonl(hb, "item_bundle",
+                              {"number": 51, "token": "tokG", "gone": True,
+                               "item": {"number": 51}})
+        sync_mod._acknowledge_sidecar_bundle(hb, "tokG")
+        sync_mod._write_jsonl(hb, "release",
+                              {"id": 900, "tag_name": "v9", "owner": REPO + "\x1fidB"})
+    hb.close()
+
+    # Writer A captures its offset under the lock, writes its own bundle, and
+    # rolls back by truncating to that offset.
+    with sync_mod._sidecar_write_lock(ha):
+        ha.seek(0, os.SEEK_END)
+        a_offset = ha.tell()
+        sync_mod._write_jsonl(ha, "item_bundle",
+                              {"number": 1, "token": "tokA", "item": {"number": 1}})
+        sync_mod._truncate_jsonl_bundle(ha, a_offset)
+    ha.close()
+
+    text = events.read_text(encoding="utf-8")
+    assert '"tokB"' in text, "concurrent writer B's item bundle must survive A's rollback"
+    assert '"tokG"' in text, "concurrent writer B's gone bundle must survive A's rollback"
+    assert '"v9"' in text, "concurrent writer B's release must survive A's rollback"
+    assert '"tokA"' not in text, "A's rolled-back bundle must be removed"
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_sidecar_stale_offset_keeps_concurrent_writer() -> None:
+    """SC-4 through the real sync_repo item path: writer A runs two items on a
+    shared sidecar. After item 1 commits and releases the lock, writer B appends
+    an item bundle, its acknowledgement and a release. Item 2 then fails AFTER
+    its offset capture, so the rollback truncates to that offset. A captures the
+    offset at the TRUE end of file under the lock, so B's records survive; a
+    stale tell() cookie (the append handle was opened before B appended) would
+    truncate them away."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    src.add_issue(issue(2, title="two", updated_at=ts(20)))
+
+    real_lock = sync_mod._sidecar_write_lock
+    real_write = sync_mod._write_item_bundle
+    state = {"item1_written": False, "b_appended": False}
+    hb = events.open("a", encoding="utf-8")
+
+    class _Wrapped:
+        def __init__(self, cm):
+            self._cm = cm
+
+        def __enter__(self):
+            return self._cm.__enter__()
+
+        def __exit__(self, *exc):
+            result = self._cm.__exit__(*exc)
+            # Writer B appends behind A's FIRST item, on the first lock release
+            # that happens after item 1's bundle was written (the settlement
+            # lock releases before item 1, so key off item 1, not the release
+            # count).
+            if state["item1_written"] and not state["b_appended"]:
+                state["b_appended"] = True
+                sync_mod._write_jsonl(hb, "item_bundle",
+                                      {"number": 99, "token": "tokB99",
+                                       "item": {"number": 99}})
+                sync_mod._acknowledge_sidecar_bundle(hb, "tokB99")
+                sync_mod._write_jsonl(hb, "release",
+                                      {"id": 901, "tag_name": "vB99",
+                                       "owner": REPO + "\x1fidB"})
+                hb.flush()
+            return result
+
+    def patched_lock(handle):
+        return _Wrapped(real_lock(handle))
+
+    def patched_write(handle, number, *a, **k):
+        if number == 2:
+            # Fail AFTER the offset capture so the rollback truncates.
+            raise RuntimeError("item-2 fault after offset capture")
+        result = real_write(handle, number, *a, **k)
+        if number == 1:
+            state["item1_written"] = True
+        return result
+
+    sync_mod._sidecar_write_lock = patched_lock
+    sync_mod._write_item_bundle = patched_write
+    raised = None
+    try:
+        try:
+            sync_repo(conn, src, REPO, jsonl_path=shared)
+        except BaseException as exc:
+            raised = exc
+    finally:
+        sync_mod._sidecar_write_lock = real_lock
+        sync_mod._write_item_bundle = real_write
+        hb.close()
+
+    assert raised is not None, "the item-2 fault must propagate"
+    text = events.read_text(encoding="utf-8")
+    assert '"tokB99"' in text, (
+        "concurrent writer B's item bundle must survive A's stale-offset rollback"
+    )
+    assert '"vB99"' in text, (
+        "concurrent writer B's release must survive A's stale-offset rollback"
+    )
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_sidecar_lock_cleanup_preserves_fault() -> None:
+    """SC-11/R28: a first-item failure before the sidecar lock is used, and a
+    post-commit acknowledgement failure, must each report the ORIGINAL fault (not
+    an UnboundLocalError on the lock) and leave the lock acquirable by the next
+    writer. Cleanup runs exactly once per acquired lock and never for an
+    unacquired lock."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    dir_x = root / "x"
+    dir_x.mkdir(parents=True, exist_ok=True)
+    events = dir_x / "events.jsonl"
+
+    # (1) first-item fault: ingest_item raises before the lock is touched.
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    real_ingest = sync_mod.ingest_item
+
+    def boom(*a, **k):
+        raise RuntimeError("first-item fault")
+
+    sync_mod.ingest_item = boom
+    raised = None
+    try:
+        try:
+            sync_repo(conn, src, REPO, jsonl_path=dir_x)
+        except BaseException as exc:
+            raised = exc
+    finally:
+        sync_mod.ingest_item = real_ingest
+    assert raised is not None, "the first-item fault must propagate"
+    assert not isinstance(raised, UnboundLocalError), (
+        f"lock cleanup masked the original fault: {raised!r}"
+    )
+    # The lock must be free for the next writer.
+    h = events.open("a", encoding="utf-8")
+    with sync_mod._sidecar_write_lock(h):
+        pass
+    h.close()
+
+    # (2) post-commit acknowledgement fault: the ack raises after the commit.
+    src2 = FakeGitHubSource()
+    src2.add_issue(issue(2, title="two", updated_at=ts(20)))
+    real_ack = sync_mod._acknowledge_sidecar_bundle
+
+    def bad_ack(handle, token):
+        raise OSError("ack fault")
+
+    sync_mod._acknowledge_sidecar_bundle = bad_ack
+    raised2 = None
+    try:
+        try:
+            sync_repo(conn, src2, REPO, jsonl_path=dir_x)
+        except BaseException as exc:
+            raised2 = exc
+    finally:
+        sync_mod._acknowledge_sidecar_bundle = real_ack
+    assert raised2 is not None, "the acknowledgement fault must propagate"
+    assert not isinstance(raised2, UnboundLocalError), (
+        f"ack cleanup masked the original fault: {raised2!r}"
+    )
+    # The lock must be free even though the ack raised.
+    h = events.open("a", encoding="utf-8")
+    with sync_mod._sidecar_write_lock(h):
+        pass
+    h.close()
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_replay_release_raw_json_fidelity() -> None:
+    """SC-9: a release recorded with its owner stamp and replayed must store the
+    ORIGINAL GitHub payload in releases.raw_json. The owner is recording
+    metadata, not evidence, so it must not appear in the replayed raw_json."""
+    td, conn = _open_store()
+    root = Path(td.name)
+    dir_r = root / "r"
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    src.releases = [{"id": 900, "tag_name": "v9", "author": {"login": "alice"},
+                     "body": "notes", "created_at": ts(1), "published_at": ts(2),
+                     "html_url": "https://x/r"}]
+    sync_repo(conn, src, REPO, jsonl_path=dir_r)
+    original_raw = conn.execute(
+        "SELECT raw_json FROM releases WHERE repo = ? AND id = 900", (REPO,)
+    ).fetchone()[0]
+    events = dir_r / "events.jsonl"
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        replayed_raw = replay_db.execute(
+            "SELECT raw_json FROM releases WHERE repo = ? AND id = 900", (REPO,)
+        ).fetchone()[0]
+        assert replayed_raw == original_raw, (
+            "replayed releases.raw_json must match the original (owner stripped)"
+        )
+        assert "owner" not in json.loads(replayed_raw), (
+            "the owner stamp must not enter the replayed release payload"
+        )
+    finally:
+        replay_db.close()
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_replay_wrong_repo_refused_without_expected_repo() -> None:
+    """R25/SC-9: a single-owner recording replayed into a DIFFERENT repository is
+    refused by sync_repo itself, even when the caller did not pass expected_repo:
+    the recording's owning repository is bound to the actual sync target before
+    any ingest."""
+    td, conn = _open_store()
+    root = Path(td.name)
+    dir_w = root / "w"
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    sync_repo(conn, src, REPO, jsonl_path=dir_w)
+    events = dir_w / "events.jsonl"
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        source = JsonlReplaySource(events)  # no expected_repo
+        assert source.owner_repo == REPO, "the recording must expose its owner"
+        refused = False
+        try:
+            sync_repo(replay_db, source, "other/repo")
+        except ValueError:
+            refused = True
+        assert refused, "a wrong-repo replay must be refused without expected_repo"
+        assert replay_db.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0, (
+            "nothing may be ingested before the target check refuses"
+        )
+    finally:
+        replay_db.close()
+    conn.close()
     td.cleanup()
 
 
@@ -2819,3 +3103,8 @@ def test_skips_completed() -> None:
     _scenario_replay_single_owner_other_repo_refused()
     _scenario_replay_foreign_release_refused()
     _scenario_sidecar_write_lock_serializes_writers()
+    _scenario_sidecar_rollback_keeps_concurrent_writer()
+    _scenario_sidecar_stale_offset_keeps_concurrent_writer()
+    _scenario_sidecar_lock_cleanup_preserves_fault()
+    _scenario_replay_release_raw_json_fidelity()
+    _scenario_replay_wrong_repo_refused_without_expected_repo()
