@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -3062,28 +3063,31 @@ def _scenario_sidecar_settles_before_append() -> None:
     src = FakeGitHubSource()
     src.add_issue(issue(1, title="one", updated_at=ts(10)))
 
-    real_settle = sync_mod._settle_sidecar
-    calls = [0]
+    # Writer B's open-time settlement captures a baseline sidecar size (the
+    # first _sidecar_file_size call). Writer A then appends an orphaned bundle
+    # (flushed, never committed), which the next size probe observes as growth
+    # (the second call), forcing B's next item to settle it under the lock.
+    real_size = sync_mod._sidecar_file_size
+    size_calls = [0]
 
-    def psettle(c, jp, r):
-        real_settle(c, jp, r)
-        calls[0] += 1
-        if calls[0] == 1:
-            # After B's open-time settlement, writer A appends an orphan.
+    def psize(jp):
+        size_calls[0] += 1
+        if size_calls[0] == 2:
             with events.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({
                     "resource": "item_bundle",
                     "payload": {"number": 99, "token": "orphanA",
                                 "item": {"number": 99},
-                                "owner": sync_mod._sidecar_owner(c, r)},
+                                "owner": sync_mod._sidecar_owner(conn, REPO)},
                 }) + "\n")
                 fh.flush()
+        return real_size(jp)
 
-    sync_mod._settle_sidecar = psettle
+    sync_mod._sidecar_file_size = psize
     try:
         sync_repo(conn, src, REPO, jsonl_path=shared)
     finally:
-        sync_mod._settle_sidecar = real_settle
+        sync_mod._sidecar_file_size = real_size
 
     text = events.read_text(encoding="utf-8")
     assert '"orphanA"' not in text, (
@@ -3142,6 +3146,12 @@ def _scenario_sidecar_cleanup_fault_preserves_original() -> None:
     assert isinstance(raised, RuntimeError), (
         f"the original fault must propagate, not a cleanup error: {raised!r}"
     )
+    # R31: the cleanup fault must be OBSERVABLE, not silently discarded — it is
+    # recorded on the original exception as a note.
+    notes = getattr(raised, "__notes__", ())
+    assert any("sidecar cleanup fault" in n for n in notes), (
+        f"cleanup fault must be observable on the original, notes={notes!r}"
+    )
     # The lock must be free despite the cleanup fault.
     h = events.open("a", encoding="utf-8")
     with sync_mod._sidecar_write_lock(h):
@@ -3149,6 +3159,175 @@ def _scenario_sidecar_cleanup_fault_preserves_original() -> None:
     h.close()
     conn.close()
     td.cleanup()
+
+
+def _scenario_outer_rollback_fault_preserves_original() -> None:
+    """SC-11: the sync_repo-wide cleanup rollback must not replace the original
+    error when the database itself keeps faulting on rollback. The original
+    propagates and the rollback fault is recorded on it as a note."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    dir_x = root / "x"
+    dir_x.mkdir(parents=True, exist_ok=True)
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    real_write = sync_mod._write_item_bundle
+
+    def boom_write(*a, **k):
+        raise RuntimeError("original bundle-write fault")
+
+    sync_mod._write_item_bundle = boom_write
+
+    # A connection proxy whose rollback keeps faulting, so the sync_repo-wide
+    # cleanup rollback also fails. sqlite3.Connection is immutable, so the
+    # fault is injected through a delegating wrapper instead of monkeypatching.
+    class FaultRollback:
+        def __init__(self, real):
+            self._real = real
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def rollback(self):
+            raise sqlite3.OperationalError("rollback keeps faulting")
+
+    proxy = FaultRollback(conn)
+    raised = None
+    try:
+        try:
+            sync_repo(proxy, src, REPO, jsonl_path=dir_x)
+        except BaseException as exc:
+            raised = exc
+    finally:
+        sync_mod._write_item_bundle = real_write
+
+    assert raised is not None, "the original fault must propagate"
+    assert isinstance(raised, RuntimeError), (
+        f"the persistent rollback fault must not replace the original: {raised!r}"
+    )
+    notes = getattr(raised, "__notes__", ())
+    assert any("rollback during cleanup also failed" in n for n in notes), (
+        f"the rollback fault must be observable on the original, notes={notes!r}"
+    )
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_gone_append_settles_orphan() -> None:
+    """R30/SC-4: the deletion oracle's gone-bundle append settles another
+    writer's unresolved tail UNDER the write lock before appending, so the
+    deletion cannot bury (or be buried with) an orphan. Writer A leaves an
+    orphaned item bundle after the open settlement; the gone append truncates
+    it first, then records the deletion."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = DeletingResumeSource()
+    _seed(src, 3)
+    # Run 1 stores items 1-3 but is interrupted before the releases fetch, so
+    # the attempt stays pending and run 2 is a genuine full RESUME (an
+    # incremental run never derives deletions).
+    src.fail_releases = True
+    _expect_interrupted(conn, src)
+    # Item 3 goes away upstream and the oracle reports it deleted.
+    del src.issues[3]
+    src.deletions[3] = "deleted"
+    src.fail_releases = False
+    real_check = src.check_deleted
+
+    def check_with_orphan(numbers):
+        # Writer A appends an orphaned bundle after B's open settlement and
+        # before the deletion pass appends its gone bundle.
+        with events.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "resource": "item_bundle",
+                "payload": {"number": 99, "token": "orphanA",
+                            "item": {"number": 99},
+                            "owner": sync_mod._sidecar_owner(conn, REPO)},
+            }) + "\n")
+            fh.flush()
+        return real_check(numbers)
+
+    src.check_deleted = check_with_orphan
+    sync_repo(conn, src, REPO, jsonl_path=shared)  # resume + derive deletion
+    text = events.read_text(encoding="utf-8")
+    assert '"orphanA"' not in text, (
+        "the gone append must settle A's orphan under the lock before appending"
+    )
+    state = conn.execute(
+        "SELECT state FROM items WHERE repo = ? AND number = 3", (REPO,)
+    ).fetchone()
+    assert state is not None and state[0] == "deleted", (
+        f"item 3 must be derived deleted; got {state}"
+    )
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_settlement_cost_is_linear() -> None:
+    """SC-12: per-item sidecar settlement must not rescan the whole recording
+    for every item. Total settlement work over a recorded full sync grows
+    roughly in proportion to the items written, not quadratically."""
+    from zaxbygraph import sync as sync_mod
+
+    def run_sync(n_items: int) -> int:
+        td, conn = _open_store()
+        root = Path(td.name)
+        shared = root / "s"
+        src = FakeGitHubSource()
+        for i in range(1, n_items + 1):
+            src.add_issue(issue(i, title=f"t{i}", updated_at=ts(1000 + i)))
+        scanned = [0]
+        real_full = sync_mod._settle_sidecar
+        real_tail = sync_mod._settle_sidecar_tail
+
+        def wrap_full(c, jp, r):
+            try:
+                scanned[0] += (jp / "events.jsonl").stat().st_size
+            except OSError:
+                pass
+            return real_full(c, jp, r)
+
+        def wrap_tail(c, jp, r):
+            try:
+                scanned[0] += min(
+                    (jp / "events.jsonl").stat().st_size,
+                    sync_mod._TAIL_SCAN_BYTES,
+                )
+            except OSError:
+                pass
+            return real_tail(c, jp, r)
+
+        sync_mod._settle_sidecar = wrap_full
+        sync_mod._settle_sidecar_tail = wrap_tail
+        try:
+            sync_repo(conn, src, REPO, jsonl_path=shared)
+        finally:
+            sync_mod._settle_sidecar = real_full
+            sync_mod._settle_sidecar_tail = real_tail
+        stored = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        conn.close()
+        td.cleanup()
+        assert stored == n_items, f"sync must store all {n_items} items, got {stored}"
+        return scanned[0]
+
+    small = run_sync(40)
+    large = run_sync(80)
+    # Linear growth: doubling the items at most ~doubles the settlement work
+    # (allow a small constant for the open-time scan). Quadratic growth would
+    # ~quadruple it.
+    assert large <= 3 * small + 4096, (
+        f"settlement cost grew super-linearly: 40 items={small}, 80 items={large}"
+    )
 
 
 def _scenario_bulk_omitted_payload_drop_consumed() -> None:
@@ -3272,4 +3451,7 @@ def test_skips_completed() -> None:
     _scenario_replay_wrong_repo_refused_without_expected_repo()
     _scenario_sidecar_settles_before_append()
     _scenario_sidecar_cleanup_fault_preserves_original()
+    _scenario_outer_rollback_fault_preserves_original()
+    _scenario_gone_append_settles_orphan()
+    _scenario_settlement_cost_is_linear()
     _scenario_bulk_omitted_payload_drop_consumed()
