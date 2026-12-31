@@ -29,8 +29,10 @@ selects all of them.
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
+import threading
 from copy import deepcopy
 from pathlib import Path
 
@@ -2546,6 +2548,216 @@ def _scenario_bulk_partition_occurrence_invalidation() -> None:
         td.cleanup()
 
 
+def _scenario_bulk_malformed_row_does_not_shift_occurrence() -> None:
+    """R23: a malformed same-number row must not consume a bulk occurrence
+    ordinal the ingest never uses. One page delivers a malformed number-2 row
+    (invalid id, skipped by ingest before its delivery counter increments) and
+    a valid number-2 row. The bulk helper must skip the malformed row so the
+    valid row keeps occurrence 1 and receives its OWN bulk payload."""
+    from fixtures_bulk import PageShapedBulkSource
+
+    class MalformedDupSource(PageShapedBulkSource):
+        def list_issues(self, since):
+            bad = deepcopy(self.issues[2])
+            bad["id"] = None  # malformed: invalid id
+            yield [bad, deepcopy(self.issues[2])]
+
+        def fetch_children(self, items):
+            self.fetch_children_calls.append([int(r["number"]) for r in items])
+            tag = "valid" if any(r.get("id") is not None for r in items) else "malformed"
+            cid = 800_020 if tag == "valid" else 800_019
+            return {2: {"issue_comments": [comment(cid, tag)]}}
+
+    td, conn = _open_store()
+    try:
+        src = MalformedDupSource()
+        src.add_issue(issue(2, title="two", updated_at="2026-01-01T00:00:00Z"))
+        src.issues[2]["comments"] = 1
+        sync_repo(conn, src, REPO)
+        ids = {row[0] for row in conn.execute(
+            "SELECT github_id FROM comments WHERE repo = ? AND number = 2", (REPO,)
+        )}
+        assert 800_020 in ids, (
+            f"the valid row must receive its own bulk payload, got {ids}"
+        )
+        assert 800_019 not in ids, (
+            f"the valid row must not take the malformed row's payload: {ids}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_bulk_drop_snapshot_per_occurrence() -> None:
+    """R24/SC-10: every fetch_children call resets source.last_fetch_drops, so a
+    drop recorded for an earlier delivery must not be erased by a later
+    singleton's fetch. One page delivers number 2 twice and number 1 once; the
+    duplicate's fetch drops its timeline and the singleton's succeeds. The
+    duplicate's skip memo must stay incomplete, because the helper snapshots the
+    drop per fetch call instead of ingest reading the shared map after the fact."""
+    from fixtures_bulk import PageShapedBulkSource
+
+    class DropDupSource(PageShapedBulkSource):
+        def __init__(self):
+            super().__init__()
+            self.fail_releases = True
+            self.fetch_children_calls = []
+
+        def list_releases(self):
+            if self.fail_releases:
+                raise GitHubError("transient releases failure", status=500)
+            return super().list_releases()
+
+        def list_issues(self, since):
+            yield [deepcopy(self.issues[2]), deepcopy(self.issues[2]),
+                   deepcopy(self.issues[1])]
+
+        def fetch_children(self, items):
+            out = super().fetch_children(items)
+            nums = {int(r["number"]) for r in items}
+            if 2 in nums:
+                for raw in items:
+                    n = int(raw["number"])
+                    out.setdefault(n, {}).pop("timeline", None)
+                self.last_fetch_drops = {2: [("timelineItems", "FIELD_ERROR", "x")]}
+            else:
+                # The singleton's fetch succeeds and RESETS the shared map.
+                self.last_fetch_drops = {}
+                for raw in items:
+                    n = int(raw["number"])
+                    out.setdefault(n, {})["timeline"] = [
+                        {"type": "reopened", "created_at": ts(500)}
+                    ]
+            return out
+
+    td, conn = _open_store()
+    try:
+        src = DropDupSource()
+        src.add_issue(issue(1, title="one", updated_at=ts(10)))
+        src.add_issue(issue(2, title="two", updated_at=ts(10)))
+        _expect_interrupted(conn, src)
+        row = conn.execute(
+            "SELECT details_complete FROM sync_attempt_items"
+            " WHERE repo = ? AND number = 2",
+            (REPO,),
+        ).fetchone()
+        assert row is not None and row[0] == 0, (
+            f"the duplicate's drop must keep its memo incomplete, got {row}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_replay_single_owner_other_repo_refused() -> None:
+    """R25: a sidecar owned by one repository must not be imported into a
+    different repository. Replay with an expected_repo matching the recorded
+    owner accepts it; a different expected_repo refuses it."""
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="a", updated_at="2026-01-01T00:00:00Z"))
+    sync_repo(conn, src, REPO, jsonl_path=shared)
+    events = shared / "events.jsonl"
+    # Replay into the SAME repository: accepted.
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events, expected_repo=REPO), REPO)
+        assert replay_db.execute(
+            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone() is not None
+    finally:
+        replay_db.close()
+    # Replay into a DIFFERENT repository: refused.
+    replay_db2 = connect(root / "replay2.db")
+    init_schema(replay_db2)
+    try:
+        refused = False
+        try:
+            sync_repo(
+                replay_db2,
+                JsonlReplaySource(events, expected_repo="other/repo"),
+                "other/repo",
+            )
+        except ValueError:
+            refused = True
+        assert refused, "a single-owner recording must be refused by a different repo"
+    finally:
+        replay_db2.close()
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_replay_foreign_release_refused() -> None:
+    """SC-9: a release carries the owner stamp, so a recording that mixes one
+    repository's item with another repository's release is refused rather than
+    importing the foreign release as the target's evidence."""
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    src_a = FakeGitHubSource()
+    src_a.add_issue(issue(1, title="a", updated_at="2026-01-01T00:00:00Z"))
+    sync_repo(conn, src_a, REPO, jsonl_path=shared)
+    events = shared / "events.jsonl"
+    # Append a foreign-owner release record, as repo B would write it.
+    with events.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"resource": "release", "payload": {
+            "id": "REL_foreign", "owner": "other/repo\x1f" + str(root / "b.db"),
+        }}) + "\n")
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        refused = False
+        try:
+            sync_repo(replay_db, JsonlReplaySource(events, expected_repo=REPO), REPO)
+        except ValueError:
+            refused = True
+        assert refused, "a foreign release must make replay refuse the recording"
+    finally:
+        replay_db.close()
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_sidecar_write_lock_serializes_writers() -> None:
+    """SC-4: the sidecar write lock serializes concurrent writers, so one
+    writer's rollback truncate cannot delete another writer's committed bundle.
+    While one handle holds the lock, a second handle's lock attempt blocks; after
+    release, the second writer acquires it."""
+    from zaxbygraph import sync as sync_mod
+
+    td = tempfile.TemporaryDirectory()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+    ha = events.open("a", encoding="utf-8")
+    hb = events.open("a", encoding="utf-8")
+    locked = threading.Event()
+    released = threading.Event()
+
+    def second_writer():
+        with sync_mod._sidecar_write_lock(hb):
+            locked.set()
+            released.wait(10)
+
+    t = threading.Thread(target=second_writer)
+    t.start()
+    with sync_mod._sidecar_write_lock(ha):
+        assert not locked.wait(0.5), (
+            "second writer must block while the lock is held"
+        )
+    released.set()
+    t.join(10)
+    ha.close()
+    hb.close()
+    assert locked.is_set(), "second writer must acquire the lock after release"
+    td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -2602,3 +2814,8 @@ def test_skips_completed() -> None:
     _scenario_torn_ordinal_persisted()
     _scenario_replay_fully_covered_cursor()
     _scenario_dropped_section_refetch()
+    _scenario_bulk_malformed_row_does_not_shift_occurrence()
+    _scenario_bulk_drop_snapshot_per_occurrence()
+    _scenario_replay_single_owner_other_repo_refused()
+    _scenario_replay_foreign_release_refused()
+    _scenario_sidecar_write_lock_serializes_writers()

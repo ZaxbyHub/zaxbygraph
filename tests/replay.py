@@ -75,8 +75,12 @@ def _bundle_identity(payload: dict) -> bytes:
 class JsonlReplaySource:
     """A GitHubSource over a recorded events.jsonl sidecar."""
 
-    def __init__(self, events_path: Path | str) -> None:
+    def __init__(self, events_path: Path | str, expected_repo: str | None = None) -> None:
         self._path = Path(events_path)
+        # When set, replay refuses a recording whose owning repository is not
+        # this one, so a single-owner sidecar cannot be imported into a different
+        # repository (issue #229 R25).
+        self._expected_repo = expected_repo
         # Observations per number, append order, adjacent exact duplicates
         # collapsed (resume re-records); nonconsecutive repeats survive.
         observations: dict[int, list[dict]] = {}
@@ -167,6 +171,12 @@ class JsonlReplaySource:
                 if isinstance(token, str):
                     acked_tokens.add(token)
             elif resource == "release" and isinstance(payload, dict):
+                # A release carries the same owner stamp as an item bundle, so a
+                # foreign release is caught by the mixed-repository check even
+                # when no item bundle carries the foreign owner (issue #229 SC-9).
+                rel_owner = payload.get("owner")
+                if isinstance(rel_owner, str) and "\x1f" in rel_owner:
+                    owner_repos.add(rel_owner.split("\x1f", 1)[0])
                 releases[payload.get("id")] = payload
         # EVERY tokenized bundle whose token was never acknowledged is an orphan
         # the committed store never had (issue #229 SC-4): refuse rather than
@@ -186,6 +196,16 @@ class JsonlReplaySource:
         if len(owner_repos) > 1:
             raise ValueError(
                 "sidecar mixes item_bundles from more than one repository"
+            )
+        # A single-owner recording replayed into a DIFFERENT repository must be
+        # refused, not imported as the target's evidence (issue #229 R25).
+        if (
+            self._expected_repo is not None
+            and owner_repos
+            and self._expected_repo not in owner_repos
+        ):
+            raise ValueError(
+                "sidecar belongs to a different repository than the replay target"
             )
         # (updated_at, number, append order) — the replay contract. Equal
         # keys keep append order, so same-timestamp observations stay

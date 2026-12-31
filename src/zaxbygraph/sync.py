@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import errno
 import inspect
 import json
@@ -1917,7 +1918,11 @@ def _retry_torn_pending(
                 False, include_patches,
             )
             # The append-mode TextIOWrapper accepts its tell() cookie as a
-            # truncate size, so rollback removes only this flushed bundle.
+            # truncate size, so rollback removes only this flushed bundle. The
+            # write lock keeps a concurrent writer from appending between this
+            # offset capture and the truncate/ack (issue #229 SC-4).
+            _sidecar_lock = _sidecar_write_lock(jsonl_handle)
+            _sidecar_lock.__enter__()
             _bundle_offset = jsonl_handle.tell() if jsonl_handle is not None else None
             _sidecar_token = uuid.uuid4().hex if jsonl_handle is not None else None
             if jsonl_handle is not None:
@@ -1960,11 +1965,13 @@ def _retry_torn_pending(
                         # a sibling file so a later process still sees it.
                         if jsonl_path is not None:
                             _record_sidecar_recovery(jsonl_path, _bundle_offset)
+            _sidecar_lock.__exit__(None, None, None)
             raise
         # Post-commit acknowledgement: OUTSIDE the rollback path, so a failed ack
         # never truncates an already-committed bundle (R13). Settlement re-acks.
         if jsonl_handle is not None:
             _acknowledge_sidecar_bundle(jsonl_handle, _sidecar_token)
+        _sidecar_lock.__exit__(None, None, None)
         # A resolved torn item is as stored as any listing-ingested item,
         # so it records the same replayable bundle (PR #76 review PRR-011:
         # without it events.jsonl omits a row the store contains and replay
@@ -2209,12 +2216,53 @@ def _acknowledge_sidecar_bundle(handle: TextIO | None, token: str | None) -> Non
     _write_jsonl(handle, "item_bundle_commit", {"token": token})
 
 
+@contextlib.contextmanager
+def _sidecar_write_lock(handle: TextIO | None):
+    """Serialize the destructive sidecar operations (settlement truncate and the
+    item rollback truncate) against other writers of the same events.jsonl
+    (issue #229 SC-4). Two database connections can share one sidecar directory;
+    without a lock, one writer's rollback truncate — which cuts the file back to
+    an offset captured before its own bundle — can delete a committed bundle and
+    acknowledgement another writer appended in the meantime. The lock is held
+    across append -> commit -> truncate/ack so no interleaving is possible.
+
+    The lock is taken on a SIBLING lock file, not on events.jsonl itself: a
+    mandatory byte-range lock on events.jsonl would block the same process's own
+    read handle from reading the recording. An unnamed/in-memory handle (None) is
+    a no-op."""
+    if handle is None:
+        yield
+        return
+    lock_path = Path(handle.name).parent / "events.jsonl.write-lock"
+    lfd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        os.lseek(lfd, 0, os.SEEK_SET)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lfd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                os.lseek(lfd, 0, os.SEEK_SET)
+                msvcrt.locking(lfd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+    finally:
+        os.close(lfd)
+
+
 def _bulk_payloads_by_occurrence(
+    source,
     fetch,
     child_batch: list,
     uncovered_batch: list,
     attempt_deliveries: dict[int, int],
-) -> dict[tuple[int, int], dict]:
+) -> tuple[dict[tuple[int, int], dict], dict[tuple[int, int], list]]:
     """Bulk-fetch children for a listing page, keyed by (number, occurrence).
 
     The source's fetch_children returns one payload per NUMBER, so a number
@@ -2224,19 +2272,35 @@ def _bulk_payloads_by_occurrence(
     memo invalidated mid-page still has its bulk-only sections — while
     single-delivery numbers are fetched in one batch. The occurrence matches the
     per-item loop's delivery counter (prior deliveries + within-page index), so
-    the per-item lookup can key by (number, occurrence)."""
+    the per-item lookup can key by (number, occurrence).
+
+    Rows the listing validator rejects (_malformed_listing) are skipped here so
+    the occurrence numbering matches the per-item loop, which increments its
+    delivery counter only for accepted rows (issue #229 R23).
+
+    Every GraphQL fetch_children call RESETS source.last_fetch_drops, so an
+    earlier sub-fetch's drop diagnostics would be erased by a later one. This
+    helper snapshots last_fetch_drops after each call and returns a per
+    (number, occurrence) drop map alongside the payloads, so ingest reads the
+    drops from the SAME fetch as the payload (issue #229 R24/SC-10)."""
     uncovered_ids = {id(raw) for raw in uncovered_batch}
     total: dict[int, int] = {}
     for raw in child_batch:
-        if isinstance(raw, dict):
-            n = strict_int(raw.get("number"))
-            if n is not None:
-                total[n] = total.get(n, 0) + 1
+        if not isinstance(raw, dict):
+            continue
+        if _malformed_listing(raw)[0] is not None:
+            continue
+        n = strict_int(raw.get("number"))
+        if n is not None:
+            total[n] = total.get(n, 0) + 1
     out: dict[tuple[int, int], dict] = {}
+    drops: dict[tuple[int, int], list] = {}
     single_rows: list[dict] = []
     seen: dict[int, int] = {}
     for raw in child_batch:
         if not isinstance(raw, dict):
+            continue
+        if _malformed_listing(raw)[0] is not None:
             continue
         n = strict_int(raw.get("number"))
         if n is None:
@@ -2249,14 +2313,22 @@ def _bulk_payloads_by_occurrence(
             seen[n] = idx + 1
             occ = attempt_deliveries.get(n, 0) + idx + 1
             sub = _retry_required_read(fetch, [raw]) or {}
+            snap = getattr(source, "last_fetch_drops", None) or {}
             payload = sub.get(n)
             if payload is not None:
                 out[(n, occ)] = payload
+                if n in snap:
+                    drops[(n, occ)] = snap[n]
     if single_rows:
-        for n, payload in (_retry_required_read(fetch, single_rows) or {}).items():
+        res = _retry_required_read(fetch, single_rows) or {}
+        snap = getattr(source, "last_fetch_drops", None) or {}
+        for n, payload in res.items():
             n = int(n)
-            out[(n, attempt_deliveries.get(n, 0) + 1)] = payload
-    return out
+            occ = attempt_deliveries.get(n, 0) + 1
+            out[(n, occ)] = payload
+            if n in snap:
+                drops[(n, occ)] = snap[n]
+    return out, drops
 
 
 def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> None:
@@ -2853,10 +2925,13 @@ def sync_repo(
         # deletion uses, and that needs the handle.
         if jsonl_path is not None:
             jsonl_path.mkdir(parents=True, exist_ok=True)
-            # Settle any unresolved tail from a prior crashed run against the
-            # committed store before appending (issue #229).
-            _settle_sidecar(conn, jsonl_path, repo)
             jsonl_handle = (jsonl_path / "events.jsonl").open("a", encoding="utf-8")
+            # Settle any unresolved tail from a prior crashed run against the
+            # committed store before appending (issue #229). The write lock keeps
+            # a concurrent writer from settling/truncating the same tail at once
+            # (issue #229 SC-4).
+            with _sidecar_write_lock(jsonl_handle):
+                _settle_sidecar(conn, jsonl_path, repo)
         # Pending retry (issue #66 AC5): numbers an earlier run could not
         # resolve are refreshed first, through the exact-number seam, so
         # the advancing watermark can never seal them.
@@ -2974,6 +3049,7 @@ def sync_repo(
                     # re-fetched: the coverage proof needs the listing page
                     # again, never its children a second time.
                     provided_map: dict[tuple[int, int], dict] = {}
+                    drops_map: dict[tuple[int, int], list] = {}
                     fetch = getattr(source, "fetch_children", None)
                     if callable(fetch) and child_batch and not rest_degraded:
                         # Issue #229: partition the page into rows the attempt
@@ -3030,8 +3106,8 @@ def sync_repo(
                                 advance_page()
                         elif uncovered_batch:
                             try:
-                                provided_map = _bulk_payloads_by_occurrence(
-                                    fetch, child_batch, uncovered_batch,
+                                provided_map, drops_map = _bulk_payloads_by_occurrence(
+                                    source, fetch, child_batch, uncovered_batch,
                                     attempt_deliveries,
                                 )
                             except GitHubError as exc:
@@ -3369,9 +3445,19 @@ def sync_repo(
                                     note="children incomplete: " + ", ".join(incomplete),
                                     status=None,
                                 )
-                            dropped = (
-                                getattr(source, "last_fetch_drops", None) or {}
-                            ).get(number, [])
+                            # Read the drop diagnostics from the SAME fetch as
+                            # this delivery's payload (issue #229 R24/SC-10): a
+                            # bulk-fetched item uses the per-occurrence map the
+                            # helper snapshotted, because a later fetch_children
+                            # call resets source.last_fetch_drops. A per-item
+                            # item has no bulk drop map, so it keeps the legacy
+                            # global read (empty for REST-only items).
+                            if isinstance(provided, dict):
+                                dropped = drops_map.get((number, occurrence), [])
+                            else:
+                                dropped = (
+                                    getattr(source, "last_fetch_drops", None) or {}
+                                ).get(number, [])
                             for section, etype, emsg in dropped:
                                 log_fetch(
                                     conn,
@@ -3489,6 +3575,11 @@ def sync_repo(
                             )
                             # This is the last JSONL write before commit; the
                             # append-mode TextIOWrapper can truncate to its cookie.
+                            # The write lock keeps a concurrent writer from
+                            # appending between this offset capture and the
+                            # truncate/ack (issue #229 SC-4).
+                            _sidecar_lock = _sidecar_write_lock(jsonl_handle)
+                            _sidecar_lock.__enter__()
                             _bundle_offset = jsonl_handle.tell() if jsonl_handle is not None else None
                             _sidecar_token = uuid.uuid4().hex if jsonl_handle is not None else None
                             if jsonl_handle is not None:
@@ -3529,6 +3620,7 @@ def sync_repo(
                                             _record_sidecar_recovery(
                                                 jsonl_path, _bundle_offset
                                             )
+                            _sidecar_lock.__exit__(None, None, None)
                             raise
                         # Post-commit acknowledgement: OUTSIDE the rollback path, so
                         # a failed ack never truncates an already-committed bundle
@@ -3536,6 +3628,7 @@ def sync_repo(
                         # re-appends the lost acknowledgement on the next open.
                         if jsonl_handle is not None:
                             _acknowledge_sidecar_bundle(jsonl_handle, _sidecar_token)
+                        _sidecar_lock.__exit__(None, None, None)
                         if target_numbers is not None:
                             target_observed.add(number)
                             target_unavailable.discard(number)
@@ -3701,7 +3794,13 @@ def sync_repo(
             conn.rollback()
             raise
         for rec in releases:
-            _write_jsonl(jsonl_handle, "release", rec)
+            # Stamp the owning repository+database on the release too, so replay
+            # can refuse a recording that mixes repositories via a release even
+            # when no item bundle carries the foreign owner (issue #229 SC-9).
+            _write_jsonl(
+                jsonl_handle, "release",
+                {**rec, "owner": _sidecar_owner(conn, repo)},
+            )
         # Best-effort planner maintenance (issue #22): SQLite decides what to
         # analyze (observed: the FTS shadow tables on this schema). The data,
         # counts, and finish stamps above are already durably committed, and
