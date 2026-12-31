@@ -654,7 +654,7 @@ class FeedbackRound3Tests(TempDBTest):
         self.assertIs(env.get("ok"), True, f"R3: the session must survive: {env}")
         session.stop()
 
-    def test_external_join_does_not_wedge_single_flight(self) -> None:
+    def test_external_lock_does_not_wedge_single_flight(self) -> None:
         import threading
 
         from zaxbygraph.sync import acquire_sync_lock
@@ -672,11 +672,18 @@ class FeedbackRound3Tests(TempDBTest):
         )
         self.addCleanup(session.stop)
         session.initialize()
-        # First sync joins the external lock.
-        response = session.call_tool("sync", {"repo": REPO})
-        _result, env = tool_envelope(self, response, "R3")
-        self.assertIs(env.get("ok"), True, f"R3: the join answers: {env}")
-        lock.release_owned()
+        # An external owner cannot certify which request it is running.
+        try:
+            response = session.call_tool("sync", {"repo": REPO})
+            result, env = tool_envelope(self, response, "R3")
+            self.assertTrue(result["isError"], env)
+            self.assertFalse(env["ok"], env)
+            self.assertEqual(env["error"]["code"], "sync_busy", env)
+            self.assertIn("retry", env["error"]["hint"].lower())
+            self.assertEqual(env["repo"], REPO)
+            self.assertFalse(started_flag.is_set())
+        finally:
+            lock.release_owned()
         # After the external lock frees, a second sync must START (the
         # pre-fix delta left a phantom running entry that joined forever).
         response = session.call_tool("sync", {"repo": REPO})

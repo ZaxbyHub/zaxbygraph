@@ -3178,7 +3178,7 @@ def acquire_sync_lock(
     A bounded wait uses a monotonic deadline. Omitting the timeout preserves
     the indefinite wait for callers who explicitly choose wait=True. The
     first non-blocking probe runs even when the explicit timeout is zero.
-    Same-host dead holders are recovered atomically; foreign ones are never stolen.
+    Same-host records are recovered under the OS lock; foreign ones are never stolen.
     """
     if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s < 0):
         raise ValueError("sync lock timeout must be finite and nonnegative")
@@ -3244,19 +3244,15 @@ def acquire_sync_lock(
                 raise
             # The second probe acquired the range lock. A prior holder may
             # have exited during the bounded re-probe window.
-            return take_ownership(fd2)
+            fd = fd2
         except BaseException:
             os.close(fd)
             raise
         try:
             payload = _read_payload_locked(fd)
-            can_take = payload is None
-            if payload is not None and payload.get("host") == socket.gethostname():
-                try:
-                    holder_pid = int(payload.get("pid", -1))
-                except (TypeError, ValueError):
-                    holder_pid = -1
-                can_take = not _pid_alive(holder_pid)
+            # Once the OS grants the lock, a local PID may have been reused.
+            # Foreign records remain protected even when the lock is free.
+            can_take = payload is None or payload.get("host") == socket.gethostname()
         except BaseException:
             SyncLock(path, fd).abandon()
             raise

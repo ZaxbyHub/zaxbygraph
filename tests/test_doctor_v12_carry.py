@@ -23,6 +23,7 @@ import gc
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -37,7 +38,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from zaxbygraph.db import connect, init_schema  # noqa: E402
 from zaxbygraph import doctor as doctor_module  # noqa: E402
-from zaxbygraph.sync import acquire_sync_lock  # noqa: E402
+from zaxbygraph.sync import acquire_sync_lock, lock_path_for  # noqa: E402
 
 REPO = "probe/carry"
 STAMP = "2026-02-01T00:00:00Z"
@@ -1005,6 +1006,27 @@ class FloorReadinessSelectionTests(_CarryCase):
                 store, candidate, REPO, fallback=True, validate_winner=True
             )
 
+    def test_consolidation_refuses_free_foreign_lock_without_claiming_live_sync(self) -> None:
+        """A foreign record is protected even when nobody holds the range."""
+        store = self._store()
+        candidate = self._candidate()
+        lock_path = lock_path_for(store)
+        record = b"\x00" + json.dumps({
+            "pid": 1, "host": "foreign-" + socket.gethostname(), "started_at": "then",
+        }).encode("utf-8")
+        lock_path.write_bytes(record)
+        with mock.patch.object(doctor_module, "candidates", return_value=[candidate]), \
+                mock.patch.object(doctor_module, "consolidate") as adopt:
+            result = doctor_module.doctor(
+                None, REPO, store, extra_scans=[], consolidate_flag=True
+            )
+        adopt.assert_not_called()
+        self.assertIsNone(result["adopted"])
+        self.assertEqual(lock_path.read_bytes(), record)
+        self.assertEqual(
+            result["scanned"][0]["consolidation_refused"], "sync lock unavailable"
+        )
+
     def test_consolidation_refuses_while_sync_lock_is_held(self) -> None:
         """Doctor never races the live writer it is about to replace."""
         store = self._store()
@@ -1021,7 +1043,7 @@ class FloorReadinessSelectionTests(_CarryCase):
             lock.release_owned()
         self.assertIsNone(result["adopted"])
         self.assertEqual(
-            result["scanned"][0]["consolidation_refused"], "sync is in progress"
+            result["scanned"][0]["consolidation_refused"], "sync lock unavailable"
         )
 
     def test_cli_reports_corrupt_case_split_destination_without_mutating_it(self) -> None:

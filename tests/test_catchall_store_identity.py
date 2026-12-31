@@ -7,10 +7,10 @@ catch-all reads the per-invocation context, which those two commands never
 recorded before this fix (their writable ``connect`` path is not
 ``_open_for_read``).
 
-The forced seam: ``acquire_sync_lock`` patched to raise RuntimeError —
-the lock arm catches only OSError, so the RuntimeError escapes the command
-to main's catch-all exactly like any internal fault would, with the store
-open and schema-checked.
+Both commands take the lock before writable open. An unexpected lock
+failure must keep the resolved target and read freshness without creating
+or migrating a store. A failure building the init summary separately
+exercises main's catch-all after the writable connection has closed.
 
 Legs: sync and init (init's gh preflight faked offline); a control
 proves the same seam still answers the coded envelope through the OSError
@@ -29,6 +29,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import zaxbygraph
 
@@ -91,12 +92,52 @@ class TestCatchallStoreIdentity(unittest.TestCase):
             cli_mod.acquire_sync_lock = saved_lock
             claims_mod.run_gh = saved_gh
 
+    def test_init_lock_fault_does_not_create_a_store(self) -> None:
+        missing = self.root / "missing.db"
+        with (
+            patch.object(claims_mod, "run_gh", _AuthedGh()),
+            patch.object(cli_mod, "acquire_sync_lock", side_effect=RuntimeError("lock failed")),
+            patch.object(cli_mod, "connect", side_effect=AssertionError("writable open")) as opened,
+        ):
+            code, out, _ = run_cli([
+                "init", "--repo", REPO, "--db", str(missing), "--format", "json",
+            ])
+        opened.assert_not_called()
+        self.assertFalse(missing.exists())
+        self.assertEqual(code, 1)
+        env = json.loads(out)
+        self.assertEqual(env["error"]["code"], "runtime")
+        self.assertIn("RuntimeError: lock failed", env["error"]["message"])
+        self.assertEqual((env["db"], env["repo"]), (str(missing), REPO))
+        self.assertIsNone(env["freshness"]["synced_at"])
+        self.assertFalse(env["freshness"]["complete"])
+
+    def test_init_summary_fault_keeps_opened_store_identity(self) -> None:
+        synced_at = self._reference_synced_at()
+
+        class BrokenSummary(dict):
+            def items(self):
+                raise RuntimeError("summary failed")
+
+        with (
+            patch.object(claims_mod, "run_gh", _AuthedGh()),
+            patch.object(cli_mod, "_sync_core", return_value=BrokenSummary()) as sync,
+        ):
+            code, out, _ = run_cli(["init", *self.base])
+        sync.assert_called_once()
+        self.assertEqual(code, 1)
+        env = json.loads(out)
+        self.assertEqual(env["error"]["code"], "runtime")
+        self.assertIn("RuntimeError: summary failed", env["error"]["message"])
+        self.assertEqual((env["db"], env["repo"]), (str(self.db), REPO))
+        self.assertEqual(env["freshness"]["synced_at"], synced_at)
+
     def test_catchall_after_connect_keeps_store_identity(self) -> None:
         synced_at = self._reference_synced_at()
         problems: list[str] = []
         for command in ("sync", "init"):
             code, out, err = self._run_with_lock_raising(
-                command, RuntimeError("boom after connect")
+                command, RuntimeError("lock preflight failed")
             )
             if not out.strip().startswith("{"):
                 problems.append(
@@ -135,7 +176,7 @@ class TestCatchallStoreIdentity(unittest.TestCase):
                 )
         self.assertFalse(
             problems,
-            "CSI: an unexpected exception after sync/init connected the store"
+            "CSI: an unexpected exception while locking the selected store"
             " must keep the catch-all's db/repo identity and real"
             " freshness:\n- " + "\n- ".join(problems),
         )
