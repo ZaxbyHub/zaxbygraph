@@ -52,5 +52,7 @@ jobs:
           tests/test_claim_unknown_post.py
           tests/test_claim_fences.py
           tests/test_claim_unknown_post_recovery.py
+          tests/test_poison_item_isolation.py
+          tests/test_detail_failure_controls.py
           -q
 

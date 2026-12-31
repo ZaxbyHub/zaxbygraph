@@ -51,6 +51,48 @@ class SyncError(RuntimeError):
     pass
 
 
+def _detail_status(exc: GitHubError) -> int | None:
+    status = exc.status if exc.status is not None else exc.response_status
+    return status if type(status) is int else None
+
+
+def _permanent_detail_error(exc: GitHubError) -> bool:
+    status = _detail_status(exc)
+    return (
+        not isinstance(exc, GitHubTransportError)
+        and getattr(exc, "rate_limit_remaining", None) is None
+        and getattr(exc, "rate_limit_reset", None) is None
+        and status is not None and 400 <= status < 500
+        and status not in (401, 403, 404, 410, 429)
+    )
+
+
+def _record_detail_failure(
+    conn: sqlite3.Connection, repo: str, number: int, exc: GitHubError,
+    failures: set[int],
+) -> None:
+    """Persist the retry, diagnostic, and error as one atomic observation."""
+    message = f"item #{number} detail failed: {_error_text(exc)}"[:2000]
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "INSERT INTO sync_pending(repo, number, reason, computed_at)"
+            " VALUES (?, ?, 'detail', ?)"
+            " ON CONFLICT(repo, number, reason) DO NOTHING",
+            (repo, number, utcnow()),
+        )
+        log_fetch(conn, repo, "item", str(number), note=message,
+                  status=_detail_status(exc))
+        set_last_error(conn, repo, message)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    failures.add(number)
+    if len(failures) >= 5:
+        raise SyncError(f"five distinct item detail failures; last: {message}")
+
+
 def _degradable_error(exc: BaseException) -> bool:
     """True when a GraphQL failure means the ENDPOINT is unavailable rather
     than the request being wrong (issue #65 AC3): a typed transport failure
@@ -1467,12 +1509,18 @@ def _retry_torn_pending(
     repo: str,
     numbers: list[int],
     include_patches: bool,
-    seen_numbers: set[int],
+    retry_protected: set[int],
     jsonl_handle: TextIO | None,
     run_floor: str | None,
+    detail_numbers: set[int],
+    detail_failures: set[int],
+    retry_ingested: set[int],
 ) -> tuple[int, bool]:
-    """Refresh the torn-pending numbers through the exact-number seam
-    (issue #66 AC5): a listing row that has caught up ingests normally and
+    """Replay torn rows and failed detail reads through the exact-number seam.
+
+    A number owing both is fetched once. Detail debt propagates run-wide
+    failures, while a torn-only child read keeps its historical diagnostic.
+    For issue #66 AC5, a listing row that has caught up ingests normally and
     leaves the pending set; one still skewed against its pull payload
     stays pending for the next run. A later healthy item's watermark
     advance can therefore never seal a skipped item.
@@ -1490,13 +1538,22 @@ def _retry_torn_pending(
     the malformed flag reaches the caller's finalization so the run cannot
     certify completeness. A pre-v12 store aborts loudly inside the recorder
     rather than finishing clean."""
+    # Missing retry replies are not evidence of absence. Protect the whole
+    # batch without promoting unlisted numbers to live deletion witnesses.
+    retry_protected.update(numbers)
     getter = getattr(source, "get_issues", None)
     if not callable(getter):
         return 0, False
     ingested = 0
     malformed_seen = False
     for n in numbers:
-        results = _call_with_rate_retry(getter, [n], retry_transient=True) or {}
+        try:
+            results = _call_with_rate_retry(getter, [n], retry_transient=True) or {}
+        except GitHubError as exc:
+            if not _permanent_detail_error(exc):
+                raise
+            _record_detail_failure(conn, repo, n, exc, detail_failures)
+            continue
         entry = results.get(n)
         row = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
             entry if isinstance(entry, dict) else None
@@ -1575,6 +1632,7 @@ def _retry_torn_pending(
                         conn.rollback()
                         raise
                 clear_pending(conn, repo, [n], "torn")
+                clear_pending(conn, repo, [n], "detail")
             continue  # unresolved (or gone, now resolved): nothing else to do
         try:
             (pull_raw, issue_comments, review_comments, reviews,
@@ -1583,6 +1641,11 @@ def _retry_torn_pending(
                 source, row, item_kind(row), include_patches,
             )
         except GitHubError as exc:
+            if _permanent_detail_error(exc):
+                _record_detail_failure(conn, repo, n, exc, detail_failures)
+                continue
+            if n in detail_numbers:
+                raise
             # The debt stays pending for the next run, but the failure is
             # never silent (PR #76 review PRR-004): one fetch_log row with
             # the real status names the fault, and last_error keeps the
@@ -1595,7 +1658,7 @@ def _retry_torn_pending(
                 log_fetch(
                     conn, repo, "item", str(n),
                     note=f"torn retry failed: {exc}",
-                    status=getattr(exc, "status", None),
+                    status=_detail_status(exc),
                 )
                 conn.commit()
             except Exception:
@@ -1648,7 +1711,8 @@ def _retry_torn_pending(
             include_patches=include_patches,
         )
         clear_pending(conn, repo, [n], "torn")
-        seen_numbers.add(n)
+        clear_pending(conn, repo, [n], "detail")
+        retry_ingested.add(n)
         ingested += 1
     return ingested, malformed_seen
 
@@ -1692,13 +1756,15 @@ def _deletion_pass(
     jsonl_handle: TextIO | None = None,
     *,
     derive_new: bool = True,
+    retry_protected: set[int] | None = None,
 ) -> None:
     """Consult the source's deletion oracle after a drained full listing.
 
     Only a run that started at since=None may derive NEW candidates: absence
     from an incremental listing means "not updated", never "gone". The
     candidate set is stored, unmarked items minus everything seen across the
-    whole run (including rate-limit restarts), unioned with any numbers a
+    whole run (including rate-limit restarts) and any exact retry obligations,
+    unioned with any numbers a
     previous run left pending (issue #66 AC4: a pass that did not complete
     retries from the durable set, never from a laundered clean state).
 
@@ -1724,7 +1790,8 @@ def _deletion_pass(
             (repo,),
         ).fetchall()
         candidates = sorted(
-            ({int(r["number"]) for r in rows} - set(seen_numbers)) | pending
+            ({int(r["number"]) for r in rows} - seen_numbers - (retry_protected or set()))
+            | pending
         )
     else:
         # Retry shape: only the durable set, so an incremental window's
@@ -2196,6 +2263,8 @@ def sync_repo(
             full = since is None or pending_at_start
             started_full = since is None
         seen_numbers: set[int] = set()
+        retry_protected: set[int] = set()
+        detail_failures: set[int] = set()
         # Issue #88: the run-local malformed-row obligation. `malformed_seen`
         # gates the deletion oracle, the clean-finish stamps and the floor
         # clear; `run_state` carries the flag out of the targeted generator.
@@ -2221,18 +2290,23 @@ def sync_repo(
         # Pending retry (issue #66 AC5): numbers an earlier run could not
         # resolve are refreshed first, through the exact-number seam, so
         # the advancing watermark can never seal them.
+        # A targeted run can clear an existing detail obligation on a
+        # requested item. Only ordinary runs replay outstanding numbers.
+        # A legacy store without sync_pending has no detail rows to clear.
+        pending_detail = set(pending_numbers(conn, repo, "detail")["detail"])
         if numbers is None:
             pending_torn = pending_numbers(conn, repo, "torn")["torn"]
-            if pending_torn:
+            pending_retry = sorted(set(pending_torn) | pending_detail)
+            if pending_retry:
+                retry_ingested: set[int] = set()
                 added, torn_malformed = _retry_torn_pending(
-                    conn, source, repo, pending_torn, include_patches,
-                    seen_numbers, jsonl_handle, since,
+                    conn, source, repo, pending_retry, include_patches,
+                    retry_protected, jsonl_handle, since, pending_detail, detail_failures,
+                    retry_ingested,
                 )
                 ingested += added
                 malformed_seen = malformed_seen or torn_malformed
-                for n in pending_torn:
-                    if n in seen_numbers and n not in ingested_numbers:
-                        ingested_numbers.add(n)
+                ingested_numbers.update(retry_ingested)
 
         # Capability probe (issue #23): hydrate the cached field map or run
         # the introspection once per host+gh-version, so a schema drift never
@@ -2383,6 +2457,9 @@ def sync_repo(
                         seen_numbers.add(number)
                         pass_numbers.add(number)
                         pass_counts[number] = pass_counts.get(number, 0) + 1
+                        if number in detail_failures:
+                            last_number = number
+                            continue
                         if _already_covered(
                             number,
                             ingested_versions.get(number),
@@ -2452,6 +2529,10 @@ def sync_repo(
                                 )
                             )
                         except GitHubError as exc:
+                            if _permanent_detail_error(exc):
+                                _record_detail_failure(conn, repo, number, exc, detail_failures)
+                                last_number = number
+                                continue
                             if exc.status in (404, 410):
                                 # Same rule as the replayed-gone branch: the
                                 # mark applies to every live 404/410
@@ -2548,7 +2629,14 @@ def sync_repo(
                             ):
                                 last_number = number
                                 continue
-                            refreshed = _resolve_torn_row(source, list_raw, pull_ts)
+                            try:
+                                refreshed = _resolve_torn_row(source, list_raw, pull_ts)
+                            except GitHubError as exc:
+                                if not _permanent_detail_error(exc):
+                                    raise
+                                _record_detail_failure(conn, repo, number, exc, detail_failures)
+                                last_number = number
+                                continue
                             if refreshed is None:
                                 # The listing never caught up: skip the item,
                                 # leave its stored row byte-unchanged, and
@@ -2720,6 +2808,12 @@ def sync_repo(
                                     str(number),
                                     note="truncated at GitHub 3000-file cap",
                                 )
+                            if number in pending_detail:
+                                conn.execute(
+                                    "DELETE FROM sync_pending WHERE repo = ?"
+                                    " AND number = ? AND reason = 'detail'",
+                                    (repo, number),
+                                )
                             conn.commit()
                         except BaseException:
                             conn.rollback()
@@ -2838,6 +2932,7 @@ def sync_repo(
                     # stored items absent; independently pending deletion
                     # retries (derive_new=False) keep their own semantics.
                     derive_new=started_full and not malformed_seen,
+                    retry_protected=retry_protected,
                 )
 
         # Fields the capability probe dropped from the page queries

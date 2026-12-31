@@ -903,7 +903,8 @@ the durable retry set, keyed `(repo, number, reason)`.
 | `number` | INTEGER | The unresolved item. |
 | `reason` | TEXT | `torn` — the listing row stayed older than the
  pull payload after the bounded refresh; `deletion` — a deletion
- pass that did not complete. |
+ pass that did not complete; `detail` — a permanent item-specific detail
+ request failed. |
 | `computed_at` | TEXT | When this obligation was FIRST recorded
  (issue #66); it never moves (`ON CONFLICT DO NOTHING`), so a row pending
  for weeks says so. NULL only on a row written by an intermediate build of
@@ -924,13 +925,22 @@ only clears the obligation and records a fetch_log note (there is
 nothing to mark). This narrows the plan's "every sync run (full, incremental,
 targeted)" — the shipped behaviour keeps targeted runs' one-job contract
 and is the defensible reading; recorded in 02-reproduction.md. `sync_state.last_error` and `full_sync_pending` are held by
-an open `sync_pending` row of ANY reason (`torn` or `deletion`) — neither
+an open `sync_pending` row of ANY reason (`torn`, `detail`, or `deletion`) — neither
 the non-targeted nor the `--numbers`
 finalizer may launder it, and a torn debt that used to finish clean now
 keeps the incomplete marker too (PR #76 review). `doctor --consolidate`
 keeps the store's open rows (unioning the candidate's in) and re-imposes
 the marker, so an adopted corpus keeps the
 debts it owes.
+
+Detail failures retain the prior item and children. The pending row, bounded
+fetch log entry with HTTP status, and last error are committed together. A
+run stops after recording its fifth distinct detail failure. Ordinary sync
+retries detail and torn obligations once per number before listing; an omitted
+exact-number response is not a deletion. Without an exact-number getter the
+debt remains until a successful listing refresh. `status` reports sorted
+`detail_pending` per repository and marks that repository incomplete while
+any detail obligation remains, including when `last_error` is absent.
 
 ## fetch_log
 
