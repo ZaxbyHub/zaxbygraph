@@ -211,6 +211,59 @@ class OccurrenceSource(FakeGitHubSource):
         return super().list_pr_files(number)
 
 
+class SC8Source(FakeGitHubSource):
+    """Two deliveries of number 2 with the SAME updated_at but DISTINCT,
+    disjoint comment sets (issue #229 SC-8). list_issue_comments(2) serves the
+    first delivery's comments on its first call and the second delivery's on its
+    second call, so the two occurrences carry different children. `raise_on`
+    makes the Nth call for number 2 fail, to interrupt a run before the second
+    delivery commits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.detail_calls: list[int] = []
+        self.comment_call = 0
+        self.raise_on: int | None = None
+        self.duplicate: dict | None = None
+
+    def list_issues(self, since: str | None):
+        items = sorted(
+            self.issues.values(), key=lambda rec: (rec["updated_at"], rec["number"])
+        )
+        for stored in items:
+            if since is not None and stored["updated_at"] < since:
+                continue
+            yield deepcopy(stored)
+        if self.duplicate is not None:
+            yield deepcopy(self.duplicate)
+
+    def list_issue_comments(self, number: int) -> list[dict]:
+        if number == 2:
+            self.comment_call += 1
+            if self.raise_on is not None and self.comment_call == self.raise_on:
+                raise GitHubError("transient detail failure", status=500)
+            if self.comment_call == 1:
+                return [comment(900_001, "A-one"), comment(900_002, "A-two")]
+            return [comment(900_010, "B-one"), comment(900_011, "B-two")]
+        return super().list_issue_comments(number)
+
+    def get_pull(self, number: int) -> dict:
+        self.detail_calls.append(int(number))
+        return super().get_pull(number)
+
+    def list_reviews(self, number: int) -> list[dict]:
+        self.detail_calls.append(int(number))
+        return super().list_reviews(number)
+
+    def list_review_comments(self, number: int) -> list[dict]:
+        self.detail_calls.append(int(number))
+        return super().list_review_comments(number)
+
+    def list_pr_files(self, number: int) -> list[dict]:
+        self.detail_calls.append(int(number))
+        return super().list_pr_files(number)
+
+
 class DeletingResumeSource(RecordingDetailSource):
     """Full-listing source with a deletion oracle for the skip+deletion
     scenario."""
@@ -2304,6 +2357,124 @@ def _scenario_u2028_title_round_trips() -> None:
     td.cleanup()
 
 
+def _scenario_shared_sidecar_other_repo_preserves_committed_bundle() -> None:
+    """R22/SC-4: a sidecar shared by two repositories must not let the second
+    truncate the first's committed bundle. Repo A commits item 1 and loses its
+    acknowledgement; repo B opens the SAME sidecar for a different repository;
+    A's committed bundle survives (B only appends) and replays."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    # Repo A commits item 1 and loses its acknowledgement.
+    src_a = FakeGitHubSource()
+    src_a.add_issue(issue(1, title="a", updated_at="2026-01-01T00:00:00Z"))
+    real_ack = sync_mod._acknowledge_sidecar_bundle
+
+    def lose_ack(handle, token):
+        raise OSError("acknowledgement lost")
+
+    sync_mod._acknowledge_sidecar_bundle = lose_ack
+    try:
+        try:
+            sync_repo(conn, src_a, REPO, jsonl_path=shared)
+        except OSError:
+            pass
+    finally:
+        sync_mod._acknowledge_sidecar_bundle = real_ack
+    events = shared / "events.jsonl"
+    before = events.read_text(encoding="utf-8")
+    assert '"item_bundle"' in before, "A must have committed a bundle"
+    # Repo B opens the SAME sidecar for a DIFFERENT repository.
+    src_b = FakeGitHubSource()
+    src_b.add_issue(issue(2, title="b", updated_at="2026-01-02T00:00:00Z"))
+    sync_repo(conn, src_b, "other/repo", jsonl_path=shared)
+    after = events.read_text(encoding="utf-8")
+    # B must only APPEND: A's committed bundle is not B's orphan to truncate.
+    assert after.startswith(before), "B must not truncate A's committed bundle"
+    # A's bundle still replays into its own repository.
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        assert replay_db.execute(
+            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone() is not None, "A's committed bundle must survive and replay"
+    finally:
+        replay_db.close()
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_memo_displacement_refetches_later_occurrence() -> None:
+    """SC-8: a memo must not outlive the child rows it certifies. Two deliveries
+    of one number (same updated_at, disjoint comments) are ingested in run 1;
+    run 2 re-ingests the first with patches off and stops before the second;
+    run 3 re-ingests the first with patches on and must RE-FETCH the second, so
+    the store ends with the second delivery's children, not the first's."""
+    from zaxbygraph import sync as sync_mod
+
+    def _ids(conn) -> set[int]:
+        return {row[0] for row in conn.execute(
+            "SELECT github_id FROM comments WHERE repo = ? AND number = 2", (REPO,)
+        )}
+
+    td, conn = _open_store()
+    try:
+        # Run 1: patches ON, commit both deliveries, fail before finish.
+        src = SC8Source()
+        _seed(src, 3)
+        dup = deepcopy(src.issues[2])
+        dup["updated_at"] = src.issues[2]["updated_at"]
+        src.duplicate = dup
+        real_finish = sync_mod.mark_sync_finished
+
+        def suppress_finish(*args, **kwargs):
+            raise RuntimeError("finish suppressed")
+
+        sync_mod.mark_sync_finished = suppress_finish
+        try:
+            try:
+                sync_repo(conn, src, REPO, include_patches=True)
+            except RuntimeError:
+                pass
+        finally:
+            sync_mod.mark_sync_finished = real_finish
+        assert _pending(conn) == 1, "run 1 must stay pending (finish suppressed)"
+        assert _ids(conn) == {900_010, 900_011}, f"run 1 must store B: {_ids(conn)}"
+
+        # Run 2: patches OFF, re-ingest the first delivery, stop before the second.
+        src2 = SC8Source()
+        _seed(src2, 3)
+        dup2 = deepcopy(src2.issues[2])
+        dup2["updated_at"] = src2.issues[2]["updated_at"]
+        src2.duplicate = dup2
+        src2.raise_on = 2  # second call for number 2 fails -> occ 2 not committed
+        try:
+            sync_repo(conn, src2, REPO, include_patches=False)
+        except Exception:
+            pass
+        assert _pending(conn) == 1, "run 2 must stay pending"
+        assert _ids(conn) == {900_001, 900_002}, f"run 2 must store A: {_ids(conn)}"
+
+        # Run 3: patches ON, complete. The first delivery is re-fetched (profile
+        # changed); the second must be RE-FETCHED too, not skipped on its stale
+        # patches-on memo.
+        src3 = SC8Source()
+        _seed(src3, 3)
+        dup3 = deepcopy(src3.issues[2])
+        dup3["updated_at"] = src3.issues[2]["updated_at"]
+        src3.duplicate = dup3
+        sync_repo(conn, src3, REPO, include_patches=True)
+        assert _ids(conn) == {900_010, 900_011}, (
+            f"run 3 must end with B's comments, not A's: {_ids(conn)}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -2349,10 +2520,12 @@ def test_skips_completed() -> None:
     _scenario_token_overwrite_without_sidecar()
     _scenario_gone_bundle_orphan_refused()
     _scenario_two_sidecars_preserve_committed_bundle()
+    _scenario_shared_sidecar_other_repo_preserves_committed_bundle()
     _scenario_inband_sentinel_blocks_settlement()
     _scenario_malformed_interior_blocks_settlement()
     _scenario_gone_fold_no_live_shell_without_verdict()
     _scenario_u2028_title_round_trips()
+    _scenario_memo_displacement_refetches_later_occurrence()
     _scenario_targeted_refresh_invalidates_memo()
     _scenario_torn_ordinal_persisted()
     _scenario_replay_fully_covered_cursor()

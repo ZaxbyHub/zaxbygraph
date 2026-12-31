@@ -561,6 +561,19 @@ def _record_attempt_item(
     children_complete map is recorded provenance, not a live REST fetch (PC-4)."""
     if attempt is None:
         return
+    # Issue #229 SC-8: child rows are item-scoped (store.replace_item_children
+    # deletes by (repo, number), not occurrence), so re-ingesting one occurrence
+    # displaces the children another occurrence's memo certifies. Invalidate the
+    # competing POSITIVE occurrences of this number in the SAME transaction, so
+    # a displaced occurrence is re-fetched instead of skipped on a stale memo.
+    # Reserved occurrence 0 (targeted refresh / torn retry) is preserved: the
+    # listing gate never consults it.
+    conn.execute(
+        "DELETE FROM sync_attempt_items"
+        " WHERE repo = ? AND number = ? AND attempt = ?"
+        " AND occurrence > 0 AND occurrence <> ?",
+        (repo, number, attempt, occurrence),
+    )
     conn.execute(
         """
         INSERT INTO sync_attempt_items
@@ -1288,13 +1301,16 @@ def _write_gone_bundle(
     gone_note: str,
     verdict: str = "deleted",
     token: str | None = None,
+    owner: str | None = None,
 ) -> None:
     """Record a deletion in the sidecar so replay reproduces the final state
     (PR #37 review: every real deletion shape must reach the replay). A
     deletion with no recoverable payload (item never stored) has nothing to
     resurrect and gets no record. `token` binds the bundle to the mark's commit
     (issue #229 SC-5) so a crash before the mark cannot leave replay deleting an
-    item the store still holds live."""
+    item the store still holds live. `owner` binds the bundle to its
+    repository+database (issue #229 SC-4/R22) so settlement never truncates it
+    as another owner's orphan."""
     if list_raw is None:
         return
     _write_jsonl(
@@ -1318,6 +1334,7 @@ def _write_gone_bundle(
             "gone_status": None,
             "gone_note": gone_note,
             "gone_verdict": verdict,
+            "owner": owner,
         },
     )
 
@@ -1359,6 +1376,7 @@ def _ingest_and_mark_gone(
     # ingest / watermark bump, and the acknowledgement follows the commit.
     _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
     _sidecar_dir = _sidecar_dir_of(jsonl_handle)
+    _gone_owner = _sidecar_owner(conn, repo)
     if not exists:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1374,7 +1392,8 @@ def _ingest_and_mark_gone(
             _mark_gone_stmts(conn, repo, number, verdict, gone_note)
             if _gone_token is not None and _sidecar_dir is not None:
                 set_meta(conn, _sidecar_token_key(repo, _sidecar_dir), _gone_token)
-            _write_gone_bundle(jsonl_handle, number, list_raw, gone_note, token=_gone_token)
+            _write_gone_bundle(jsonl_handle, number, list_raw, gone_note,
+                               token=_gone_token, owner=_gone_owner)
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -1395,7 +1414,8 @@ def _ingest_and_mark_gone(
             # An already-stored deletion must reach the sidecar too, or replay
             # resurrects the deleted item (PR #37 review): the listing payload in
             # hand IS the item's last recorded list payload.
-            _write_gone_bundle(jsonl_handle, number, list_raw, gone_note, token=_gone_token)
+            _write_gone_bundle(jsonl_handle, number, list_raw, gone_note,
+                               token=_gone_token, owner=_gone_owner)
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -1540,7 +1560,7 @@ def _numbered_payloads(
                 _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
                 _write_gone_bundle(
                     jsonl_handle, n, _stored_list_raw(conn, repo, n), gone_note,
-                    token=_gone_token,
+                    token=_gone_token, owner=_sidecar_owner(conn, repo),
                 )
                 _mark_gone(conn, repo, n, "deleted", gone_note, sidecar_token=_gone_token,
                            sidecar_dir=_sidecar_dir_of(jsonl_handle))
@@ -1612,7 +1632,7 @@ def _numbered_payloads(
             _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
             _write_gone_bundle(
                 jsonl_handle, n, _stored_list_raw(conn, repo, n), gone_note,
-                token=_gone_token,
+                token=_gone_token, owner=_sidecar_owner(conn, repo),
             )
             _mark_gone(conn, repo, n, "deleted", gone_note, sidecar_token=_gone_token,
                        sidecar_dir=_sidecar_dir_of(jsonl_handle))
@@ -1781,7 +1801,7 @@ def _retry_torn_pending(
                     _write_gone_bundle(
                         jsonl_handle, n, stored, gone_note,
                         "deleted" if status == 404 else "transferred",
-                        token=_gone_token,
+                        token=_gone_token, owner=_sidecar_owner(conn, repo),
                     )
                     _mark_gone(conn, repo, n,
                                "deleted" if status == 404 else "transferred",
@@ -1907,6 +1927,7 @@ def _retry_torn_pending(
                     links, links_incomplete, pr_commits, children_complete,
                     include_patches=include_patches,
                     token=_sidecar_token,
+                    owner=_sidecar_owner(conn, repo),
                 )
                 # Bind the commit token in the SAME transaction as the ingest, so
                 # it commits (or rolls back) with the item (issue #229). Only a
@@ -2075,7 +2096,7 @@ def _deletion_pass(
         _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
         _write_gone_bundle(
             jsonl_handle, number, _stored_list_raw(conn, repo, number), gone_note,
-            verdict=verdict, token=_gone_token,
+            verdict=verdict, token=_gone_token, owner=_sidecar_owner(conn, repo),
         )
         _mark_gone(conn, repo, number, verdict, gone_note, sidecar_token=_gone_token,
                    sidecar_dir=_sidecar_dir_of(jsonl_handle))
@@ -2153,6 +2174,31 @@ def _sidecar_dir_of(handle: TextIO | None) -> Path | None:
     return Path(handle.name).parent if handle is not None else None
 
 
+def _db_identity(conn: sqlite3.Connection) -> str:
+    """A stable identity for the database a connection is bound to (issue #229
+    SC-4/R22). Two databases in one directory share the default sidecar dir, so
+    the sidecar owner must bind the repository AND the database, not just the
+    repository. An in-memory or unnamed database yields the empty string."""
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+    except sqlite3.Error:
+        return ""
+    if row is None or not row[2]:
+        return ""
+    try:
+        return str(Path(row[2]).resolve())
+    except (OSError, ValueError):
+        return str(row[2])
+
+
+def _sidecar_owner(conn: sqlite3.Connection, repo: str) -> str:
+    """The owner identity stamped on every sidecar bundle this connection writes
+    (issue #229 SC-4/R22). Settlement truncates a trailing bundle only when the
+    bundle's owner is the connecting repository+database, so a committed bundle
+    another repository or database wrote is never mistaken for an orphan."""
+    return f"{repo}\x1f{_db_identity(conn)}"
+
+
 def _acknowledge_sidecar_bundle(handle: TextIO | None, token: str | None) -> None:
     """Append the post-commit acknowledgement for a flushed bundle (issue
     #229). Written after conn.commit() so it lands only once the item and its
@@ -2188,7 +2234,9 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
         )
     _recover_torn_tail(events)
     committed_token = get_meta(conn, _sidecar_token_key(repo, jsonl_path))
+    current_owner = _sidecar_owner(conn, repo)
     last_token: str | None = None
+    last_owner: str | None = None
     last_start = 0
     acked: set[str] = set()
     with events.open("r", encoding="utf-8") as fh:
@@ -2222,12 +2270,19 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
                 tok = payload.get("token")
                 if isinstance(tok, str):
                     last_token = tok
+                    last_owner = payload.get("owner")
                     last_start = start
             elif resource == "item_bundle_commit" and isinstance(payload, dict):
                 tok = payload.get("token")
                 if isinstance(tok, str):
                     acked.add(tok)
     if last_token is None or last_token in acked:
+        return
+    # A trailing bundle owned by another repository or database is not ours to
+    # settle (issue #229 SC-4/R22): leave it for its owner rather than
+    # truncating a committed bundle we cannot prove is an orphan. An unknown
+    # owner (a pre-SC-4 tokenized bundle) is also left alone.
+    if last_owner != current_owner:
         return
     if committed_token is not None and committed_token == last_token:
         # Committed but un-acked: re-append the acknowledgement.
@@ -2268,6 +2323,7 @@ def _write_item_bundle(
     *,
     include_patches: bool,
     token: str | None = None,
+    owner: str | None = None,
 ) -> None:
     """One replayable item_bundle from the listing loop or torn-pending retry.
 
@@ -2315,6 +2371,11 @@ def _write_item_bundle(
             "children_complete": children_complete,
             "gone": False,
             "gone_status": None,
+            # The repository+database that owns this bundle (issue #229
+            # SC-4/R22): settlement truncates a trailing bundle only when the
+            # owner matches, so a committed bundle another repository or
+            # database wrote is never mistaken for an orphan.
+            "owner": owner,
         },
     )
 
@@ -3375,6 +3436,7 @@ def sync_repo(
                                     timeline, links, links_incomplete, pr_commits,
                                     children_complete, include_patches=include_patches,
                                     token=_sidecar_token,
+                                    owner=_sidecar_owner(conn, repo),
                                 )
                                 # Bind the commit token in the SAME transaction as
                                 # the ingest, so it commits (or rolls back) with the
