@@ -143,7 +143,12 @@ def enrich_open_prs(
                 created_at = item["created_at"]
                 rows[number]["created_at"] = created_at if isinstance(created_at, str) else None
 
-    if "edges" in tables:
+    edge_columns = (
+        {c[0] for c in conn.execute("SELECT * FROM edges LIMIT 0").description}
+        if "edges" in tables
+        else set()
+    )
+    if "source" in edge_columns:
         closes_by_number: dict[int, set[int]] = {number: set() for number in numbers}
         keyword_by_number: dict[int, set[int]] = {number: set() for number in numbers}
         for start in range(0, len(numbers), _BATCH_SIZE):

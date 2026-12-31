@@ -7,6 +7,7 @@ import sqlite3
 import time
 import unicodedata
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -1053,6 +1054,19 @@ def _status_payload(raw: object) -> dict:
     return {"name": name, "category": category, "observed_at": "unknown"}
 
 
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection):
+    """Own a read transaction only when the caller has none."""
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if owned:
+            conn.rollback()
+
+
 def issue_statuses(conn: sqlite3.Connection, repo: str, numbers, *, item_row=None) -> dict[int, dict]:
     """Current display data only. Never feed this projection into scoring."""
     numbers = sorted(set(numbers))
@@ -1060,6 +1074,11 @@ def issue_statuses(conn: sqlite3.Connection, repo: str, numbers, *, item_row=Non
         "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='asof_meta'"
     ).fetchone():
         return {}
+    with _read_snapshot(conn):
+        return _project_issue_statuses(conn, repo, numbers, item_row=item_row)
+
+
+def _project_issue_statuses(conn: sqlite3.Connection, repo: str, numbers, *, item_row=None) -> dict[int, dict]:
     results = {}
     if item_row is not None:
         results[item_row["number"]] = _status_payload(item_row.get("raw_json"))
@@ -1118,19 +1137,20 @@ def item(
         # exclude_bots on a pre-v12 store answers the same structured
         # bad_request as search/brief, never a misleading not_found.
         _require_bot_flags(conn)
-    if repo:
-        row = conn.execute(
-            "SELECT * FROM items WHERE repo = ? AND number = ?", (repo, number)
-        ).fetchone()
-    else:
-        row = conn.execute("SELECT * FROM items WHERE number = ?", (number,)).fetchone()
-    if row is None:
-        return None
-    rec = _row_to_dict(row)
-    if _include_status and rec["kind"] == "issue":
-        statuses = issue_statuses(conn, rec["repo"], [number], item_row=rec)
-        if number in statuses:
-            rec["issue_status"] = statuses[number]
+    with _read_snapshot(conn):
+        if repo:
+            row = conn.execute(
+                "SELECT * FROM items WHERE repo = ? AND number = ?", (repo, number)
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM items WHERE number = ?", (number,)).fetchone()
+        if row is None:
+            return None
+        rec = _row_to_dict(row)
+        if _include_status and rec["kind"] == "issue":
+            statuses = issue_statuses(conn, rec["repo"], [number], item_row=rec)
+            if number in statuses:
+                rec["issue_status"] = statuses[number]
     rec.pop("raw_json", None)
     r = rec["repo"]
     n = rec["number"]
