@@ -3842,6 +3842,70 @@ def _scenario_release_replaced_under_open_handle_refused() -> None:
     td.cleanup()
 
 
+def _scenario_release_settlement_refusal_leaves_state_uncommitted() -> None:
+    """R36/SC-4: another writer leaves an unresolved FOREIGN bundle in the
+    recording (same file identity, no replacement) after this run's last item.
+    The release run's handle check passes, but settlement refuses before
+    recording any release, so the release and finish transaction must NOT commit
+    — publication is gated on settlement, not just on the handle binding."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    src.releases = [{"id": 900, "tag_name": "v9", "author": {"login": "alice"},
+                     "body": "notes", "created_at": ts(1), "published_at": ts(2),
+                     "html_url": "https://x/r"}]
+
+    # Another writer flushes a FOREIGN-owned bundle (no commit ack) during the
+    # release fetch, leaving the file identity unchanged. Settlement must refuse
+    # it before any release is recorded.
+    real_list = src.list_releases
+    injected = [False]
+
+    def list_with_foreign():
+        if not injected[0]:
+            injected[0] = True
+            with events.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "resource": "item_bundle",
+                    "payload": {"number": 98, "token": "foreignX",
+                                "item": {"number": 98},
+                                "owner": "foreignrepo\x1fdeadbeef"},
+                }) + "\n")
+                fh.flush()
+        return real_list()
+
+    src.list_releases = list_with_foreign
+    raised = None
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=shared)
+    except BaseException as exc:
+        raised = exc
+
+    assert raised is not None, (
+        "an unresolved foreign tail must refuse the release run"
+    )
+    rel_committed = conn.execute(
+        "SELECT COUNT(*) FROM releases WHERE repo = ? AND id = 900", (REPO,)
+    ).fetchone()[0]
+    assert rel_committed == 0, "a refused release run must not commit releases"
+    fin = conn.execute(
+        "SELECT last_full_sync_at FROM sync_state WHERE repo = ?", (REPO,)
+    ).fetchone()
+    assert fin is None or fin[0] is None, (
+        "a refused release run must not stamp the finish"
+    )
+    conn.close()
+    td.cleanup()
+
+
 def _scenario_mixed_live_gone_settlement_cost_is_bounded() -> None:
     """SC-12: a mixed live/gone targeted run must not rescan the recording per
     item. The gone path's acknowledgement updates the SAME validated state the
@@ -4083,5 +4147,6 @@ def test_skips_completed() -> None:
     _scenario_sidecar_same_size_rewrite_settles_orphan()
     _scenario_sidecar_replaced_under_open_handle_refused()
     _scenario_release_replaced_under_open_handle_refused()
+    _scenario_release_settlement_refusal_leaves_state_uncommitted()
     _scenario_mixed_live_gone_settlement_cost_is_bounded()
     _scenario_bulk_omitted_payload_drop_consumed()

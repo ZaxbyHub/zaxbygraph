@@ -4070,6 +4070,24 @@ def sync_repo(
             # the source observed (GraphQLSource tracks it per page query).
             rate_window = _source_budget_floor(source)
 
+        # Publish the release records to the sidecar UNDER the lock BEFORE the
+        # release transaction commits, validating the active handle AND settling
+        # any unresolved tail at the protected write boundary, so a binding or
+        # settlement refusal leaves the release/finish state uncommitted rather
+        # than committed-but-absent from the visible recording (R36/SC-4). The
+        # owner stamp is recording metadata for replay's mixed-repository check;
+        # replay strips it before storage so it never enters releases.raw_json
+        # (SC-9).
+        with _sidecar_write_lock(jsonl_handle):
+            _require_sidecar_handle_matches(jsonl_handle, jsonl_path)
+            if jsonl_path is not None:
+                _settle_sidecar(conn, jsonl_path, repo)
+            for rec in releases:
+                _write_jsonl(
+                    jsonl_handle, "release",
+                    {**rec, "owner": _sidecar_owner(conn, repo)},
+                )
+
         conn.execute("BEGIN IMMEDIATE")
         try:
             if numbers is None:
@@ -4095,32 +4113,10 @@ def sync_repo(
                     (repo,),
                 )
             recount(conn, repo)
-            # Verify the recording BEFORE committing the release and finish
-            # state, so a replaced or unlinked recording refuses before the DB
-            # commit rather than leaving committed releases absent from the
-            # recording (R36/SC-4). A pure fstat/stat, so it needs no lock; the
-            # settle and append stay under the lock below.
-            _require_sidecar_handle_matches(jsonl_handle, jsonl_path)
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
-        # Release records are sidecar appends too, so they share the same write
-        # lock as items and gone bundles (issue #229 SC-4/R29). The owner stamp
-        # is recording metadata for replay's mixed-repository check; replay
-        # strips it before storage so it never enters releases.raw_json (SC-9).
-        with _sidecar_write_lock(jsonl_handle):
-            # Settle any unresolved tail from another writer UNDER the lock
-            # before appending releases, so a committed release is never buried
-            # behind (or truncated with) another writer's orphan (R30/SC-4).
-            # Full settlement finds an unresolved bundle of any size.
-            if jsonl_path is not None:
-                _settle_sidecar(conn, jsonl_path, repo)
-            for rec in releases:
-                _write_jsonl(
-                    jsonl_handle, "release",
-                    {**rec, "owner": _sidecar_owner(conn, repo)},
-                )
         # Best-effort planner maintenance (issue #22): SQLite decides what to
         # analyze (observed: the FTS shadow tables on this schema). The data,
         # counts, and finish stamps above are already durably committed, and
