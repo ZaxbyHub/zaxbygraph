@@ -2499,37 +2499,52 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
         fh.truncate()
 
 
-# Per-sidecar-directory recording size after the last settle or append, kept
-# under the sidecar write lock (issue #229 SC-12/R34). Every append path checks
-# it before a full rescan, so a batch of gone/torn/targeted appends does not
-# rescan the growing recording once per item.
-_SIDECAR_SETTLED_SIZE: dict[Path, int] = {}
+# Per-sidecar-directory recording IDENTITY (size, mtime_ns, inode) after the
+# last settle or append, kept under the sidecar write lock (issue #229
+# SC-12/R34/R35). Every append path checks it before a full rescan, so a batch
+# of gone/torn/targeted appends does not rescan the growing recording once per
+# item. Equal byte length alone is NOT sufficient: a same-size rewrite or a
+# replaced file changes mtime/inode, which invalidates the entry.
+_SIDECAR_SETTLED: dict[Path, tuple[int, int, int]] = {}
+
+
+def _sidecar_recording_identity(jsonl_path: Path | None):
+    """(size, mtime_ns, inode) of the sidecar recording, or None when there is
+    no sidecar or it cannot be stat'd."""
+    if jsonl_path is None:
+        return None
+    try:
+        st = (jsonl_path / "events.jsonl").stat()
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns, st.st_ino)
 
 
 def _sidecar_note_settled(jsonl_path: Path | None) -> None:
-    """Record the current recording size as settled for this sidecar directory.
-    Call under the sidecar write lock after a settle or an append+ack."""
+    """Record the current recording identity as settled for this sidecar
+    directory. Call under the sidecar write lock after a settle or an append+ack."""
     if jsonl_path is None:
         return
-    size = _sidecar_file_size(jsonl_path)
-    if size is not None:
-        _SIDECAR_SETTLED_SIZE[jsonl_path] = size
+    identity = _sidecar_recording_identity(jsonl_path)
+    if identity is not None:
+        _SIDECAR_SETTLED[jsonl_path] = identity
 
 
 def _settle_sidecar_bounded(
     conn: sqlite3.Connection, jsonl_path: Path, repo: str
 ) -> None:
     """Settle the sidecar tail under the caller's write lock, skipping the full
-    scan when the recording has not grown since the last settle/append for this
-    directory. The recovery marker is a SEPARATE file and is checked
-    independently (R33). Bounds repeated settlement work for batches of appends
-    (R34) while keeping the verify-under-the-lock rule."""
+    scan only when the recording identity is unchanged since the last
+    settle/append for this directory. The recovery marker is a SEPARATE file and
+    is checked independently (R33). Bounds repeated settlement work for batches
+    of appends (R34) and is not fooled by a same-size rewrite or replacement
+    (R35), while keeping the verify-under-the-lock rule."""
     if _sidecar_recovery_marker(jsonl_path).exists():
         raise ValueError(
             "sidecar has an unresolved truncation recovery obligation"
         )
-    size = _sidecar_file_size(jsonl_path)
-    if size is not None and size == _SIDECAR_SETTLED_SIZE.get(jsonl_path):
+    identity = _sidecar_recording_identity(jsonl_path)
+    if identity is not None and identity == _SIDECAR_SETTLED.get(jsonl_path):
         return
     _settle_sidecar(conn, jsonl_path, repo)
     _sidecar_note_settled(jsonl_path)
@@ -3066,12 +3081,6 @@ def sync_repo(
             "target_unavailable": target_unavailable,
         }
         rate_window: tuple[int, str] | None = None
-        # Issue #229 SC-12: the sidecar file size after the last settle or
-        # append by THIS writer. The per-item settlement only rescans when the
-        # file has grown since then, so a single writer does O(1) work per item
-        # instead of O(file) per item, and settlement cost stays proportional
-        # to the data written rather than quadratic in the item count.
-        _sidecar_seen: int | None = None
         # Sidecar setup is a failure path too (e.g. the target path is a
         # regular file). The finally guard tolerates a half-failed setup
         # because jsonl_handle is None until it opens. It opens BEFORE the
@@ -3087,11 +3096,10 @@ def sync_repo(
             # (issue #229 SC-4).
             with _sidecar_write_lock(jsonl_handle):
                 _settle_sidecar(conn, jsonl_path, repo)
-                # Capture the baseline size UNDER THE LOCK so a concurrent
-                # writer cannot grow the recording in the gap between settlement
-                # and the baseline capture and have that growth absorbed as
-                # "already seen" (issue #229 SC-12/R32).
-                _sidecar_seen = _sidecar_file_size(jsonl_path)
+                # Record the settled recording identity UNDER THE LOCK so the
+                # per-item bounded settlement skips a rescan unless the recording
+                # changed on any path (issue #229 SC-12/R32/R34).
+                _sidecar_note_settled(jsonl_path)
         # Pending retry (issue #66 AC5): numbers an earlier run could not
         # resolve are refreshed first, through the exact-number seam, so
         # the advancing watermark can never seal them.
@@ -3593,24 +3601,14 @@ def sync_repo(
                             # bundle behind its own (R30/SC-4). Fail-closed: a
                             # settlement fault propagates and the finally below
                             # still releases the lock. A sidecar-less run has
-                            # nothing to settle. Settlement is SKIPPED only when
-                            # the recording has not grown since this writer last
-                            # settled or appended UNDER THE LOCK (SC-12), so a
-                            # single writer does O(1) work per item; any growth
-                            # is settled in full, which finds an unresolved
-                            # bundle of any size (R30). The recovery marker is a
-                            # SEPARATE file: another writer can create it without
-                            # changing events.jsonl size, so it must be honored
-                            # even when the size shortcut would skip full
-                            # settlement (R33/SC-4).
+                            # nothing to settle. The bounded helper honors the
+                            # recovery marker independently (R33) and skips the
+                            # full rescan only when the recording identity is
+                            # unchanged since the last settle/append on ANY path
+                            # (SC-12/R34), so a mixed live/gone listing does not
+                            # rescan after every gone bundle.
                             if jsonl_path is not None:
-                                if _sidecar_recovery_marker(jsonl_path).exists():
-                                    raise ValueError(
-                                        "sidecar has an unresolved truncation "
-                                        "recovery obligation"
-                                    )
-                                if _sidecar_file_size(jsonl_path) != _sidecar_seen:
-                                    _settle_sidecar(conn, jsonl_path, repo)
+                                _settle_sidecar_bounded(conn, jsonl_path, repo)
                             conn.execute("BEGIN IMMEDIATE")
                             partial_observation = change_tracking.run_tracked(conn, lambda: ingest_item(
                                 conn,
@@ -3862,15 +3860,11 @@ def sync_repo(
                         # not masked (issue #229 R27/SC-11).
                         try:
                             if jsonl_handle is not None:
+                                # The acknowledgement records the post-append
+                                # recording identity UNDER THE LOCK, so the next
+                                # append on any path skips a rescan only when the
+                                # recording is unchanged (issue #229 SC-12/R32/R34).
                                 _acknowledge_sidecar_bundle(jsonl_handle, _sidecar_token)
-                            # Record the post-append size UNDER THE LOCK, before
-                            # release, so the next item's settlement is skipped
-                            # only when no other writer grew the recording after
-                            # this capture (issue #229 SC-12/R32). Sampling it
-                            # after release would let another writer's append in
-                            # the gap be absorbed as "already seen".
-                            if jsonl_path is not None:
-                                _sidecar_seen = _sidecar_file_size(jsonl_path)
                         finally:
                             _sidecar_lock.__exit__(None, None, None)
                         if target_numbers is not None:

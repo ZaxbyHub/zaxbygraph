@@ -3409,26 +3409,27 @@ def _scenario_sidecar_marker_without_growth_refuses() -> None:
     src = FakeGitHubSource()
     src.add_issue(issue(1, title="one", updated_at=ts(10)))
 
-    # B's open settlement captures a baseline size (the first size probe).
-    # Writer A then creates the sibling recovery marker WITHOUT growing
-    # events.jsonl, so the size shortcut alone would skip settlement.
-    real_size = sync_mod._sidecar_file_size
-    size_calls = [0]
+    # B's open settlement records the recording identity (the first identity
+    # probe). Writer A then creates the sibling recovery marker WITHOUT
+    # changing events.jsonl, so the identity shortcut alone would skip
+    # settlement; the bounded helper must still honor the marker.
+    real_ident = sync_mod._sidecar_recording_identity
+    ident_calls = [0]
 
-    def psize(jp):
-        size_calls[0] += 1
-        if size_calls[0] == 1:
+    def pident(jp):
+        ident_calls[0] += 1
+        if ident_calls[0] == 1:
             sync_mod._record_sidecar_recovery(jp, 0)
-        return real_size(jp)
+        return real_ident(jp)
 
-    sync_mod._sidecar_file_size = psize
+    sync_mod._sidecar_recording_identity = pident
     raised = None
     try:
         sync_repo(conn, src, REPO, jsonl_path=shared)
     except BaseException as exc:
         raised = exc
     finally:
-        sync_mod._sidecar_file_size = real_size
+        sync_mod._sidecar_recording_identity = real_ident
 
     assert raised is not None, (
         "B must refuse before appending when a recovery marker exists, even "
@@ -3517,7 +3518,7 @@ def _scenario_targeted_gone_settlement_cost_is_bounded() -> None:
         sync_repo(conn, src, REPO, jsonl_path=shared)  # store n items
         # A fresh writer has not settled this sidecar yet: clear the per-directory
         # cache so the first gone append does a full settle, then the rest skip.
-        sync_mod._SIDECAR_SETTLED_SIZE.clear()
+        sync_mod._SIDECAR_SETTLED.clear()
         gone = GoneSource()
         scanned = [0]
         real_full = sync_mod._settle_sidecar
@@ -3549,6 +3550,123 @@ def _scenario_targeted_gone_settlement_cost_is_bounded() -> None:
     # batch size. Per-item full scans would ~quadruple it.
     assert large <= 3 * small + 4096, (
         f"targeted-gone settlement grew super-linearly: 40={small}, 80={large}"
+    )
+
+
+def _scenario_sidecar_same_size_rewrite_settles_orphan() -> None:
+    """R35: the settled cache must be bound to recording IDENTITY (size, mtime,
+    inode), not just byte length. A same-size rewrite that swaps in an
+    unresolved orphan bundle must not be skipped as 'already settled'; the next
+    item must settle it rather than append behind it."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    src.add_issue(issue(2, title="two", updated_at=ts(20)))
+
+    # Run 1 stores item 1 and populates the settled cache for this directory.
+    sync_repo(conn, src, REPO, jsonl_path=shared, numbers=[1])
+    size_after_1 = events.stat().st_size
+
+    # Writer A swaps events.jsonl for a SAME-SIZE file holding an unresolved
+    # orphan bundle (no commit ack). No handle is open now, so the replace
+    # changes inode AND mtime while the byte length is unchanged. Equal size
+    # alone must not authorize skipping settlement.
+    owner = sync_mod._sidecar_owner(conn, REPO)
+    orphan = json.dumps({
+        "resource": "item_bundle",
+        "payload": {"number": 99, "token": "orphanR35",
+                    "item": {"number": 99}, "owner": owner},
+    })
+    pad = size_after_1 - len(orphan) - 1
+    assert pad >= 0, "fixture must leave room for the orphan line"
+    staged = shared / "events.jsonl.staged"
+    # Binary write: no newline translation, so the byte length is exact.
+    staged.write_bytes((orphan + " " * pad + "\n").encode("utf-8"))
+    os.replace(staged, events)
+    assert events.stat().st_size == size_after_1, "rewrite must be same-size"
+
+    # The next bounded settlement — the exact cache-check path — must see the
+    # changed recording identity and settle the orphan, not skip it.
+    sync_mod._settle_sidecar_bounded(conn, shared, REPO)
+
+    text = events.read_text(encoding="utf-8")
+    assert '"orphanR35"' not in text, (
+        "a same-size rewrite must not be skipped as already settled"
+    )
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_mixed_live_gone_settlement_cost_is_bounded() -> None:
+    """SC-12: a mixed live/gone targeted run must not rescan the recording per
+    item. The gone path's acknowledgement updates the SAME validated state the
+    next live append reads, so settlement bytes stay bounded as the batch
+    doubles instead of ~quadrupling."""
+    from zaxbygraph import sync as sync_mod
+
+    class MixedSource(RecordingDetailSource):
+        def __init__(self, seed_src):
+            super().__init__()
+            self._seed_src = seed_src
+
+        def get_issues(self, numbers):
+            out = {}
+            for n in numbers:
+                n = int(n)
+                if n % 2 == 0:
+                    out[n] = (None, 404)  # gone: marked deleted
+                else:
+                    out[n] = (self._seed_src.issues[n], 200)  # live: re-ingest
+            return out
+
+        def probe_repository(self) -> bool:
+            return True
+
+    def run_batch(n: int) -> int:
+        td, conn = _open_store()
+        root = Path(td.name)
+        shared = root / "s"
+        src = RecordingDetailSource()
+        _seed(src, n)
+        sync_repo(conn, src, REPO, jsonl_path=shared)  # store n items
+        # A fresh writer has not settled this sidecar yet: clear the per-directory
+        # cache so the first append does a full settle, then the rest skip.
+        sync_mod._SIDECAR_SETTLED.clear()
+        mixed = MixedSource(src)
+        scanned = [0]
+        real_full = sync_mod._settle_sidecar
+
+        def wrap_full(c, jp, r):
+            try:
+                scanned[0] += (jp / "events.jsonl").stat().st_size
+            except OSError:
+                pass
+            return real_full(c, jp, r)
+
+        sync_mod._settle_sidecar = wrap_full
+        try:
+            sync_repo(conn, mixed, REPO, numbers=list(range(1, n + 1)),
+                      jsonl_path=shared)
+        finally:
+            sync_mod._settle_sidecar = real_full
+        conn.close()
+        td.cleanup()
+        return scanned[0]
+
+    small = run_batch(40)
+    large = run_batch(80)
+    # Bounded: one settle per phase, independent of batch size. Per-item scans
+    # (or a gone ack that the next live item does not see) would ~quadruple it.
+    assert large <= 3 * small + 4096, (
+        f"mixed live/gone settlement grew super-linearly: 40={small}, 80={large}"
     )
 
 
@@ -3725,4 +3843,6 @@ def test_skips_completed() -> None:
     _scenario_sidecar_marker_without_growth_refuses()
     _scenario_deletion_settlement_cost_is_bounded()
     _scenario_targeted_gone_settlement_cost_is_bounded()
+    _scenario_sidecar_same_size_rewrite_settles_orphan()
+    _scenario_mixed_live_gone_settlement_cost_is_bounded()
     _scenario_bulk_omitted_payload_drop_consumed()
