@@ -3967,17 +3967,23 @@ def _scenario_release_transaction_failure_excludes_uncommitted_snapshot() -> Non
     )
     conn.close()
 
-    # Replay must EXCLUDE the uncommitted snapshot (issue #229 R38).
+    # Replay must REFUSE the unresolved recording: the snapshot's commit status
+    # is unknown (it may have committed with its acknowledgement lost, or rolled
+    # back), so replay must not present a stale set (issue #229 R38/SC-15).
     replay_db = connect(root / "replay.db")
     init_schema(replay_db)
+    raised = None
     try:
-        sync_repo(replay_db, JsonlReplaySource(events), REPO)
-        replayed = replay_db.execute(
-            "SELECT COUNT(*) FROM releases WHERE repo = ? AND id = 900", (REPO,)
-        ).fetchone()[0]
-        assert replayed == 0, (
-            "replay must exclude a release snapshot whose transaction never "
+        try:
+            sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        except ValueError as exc:
+            raised = exc
+        assert raised is not None, (
+            "replay must refuse a recording whose release snapshot never "
             "committed"
+        )
+        assert "unacknowledged release_bundle" in str(raised), (
+            f"the refusal must name the unresolved snapshot: {raised!r}"
         )
     finally:
         replay_db.close()
@@ -4134,6 +4140,100 @@ def _scenario_empty_release_snapshot_replays_empty() -> None:
         ).fetchone()[0]
         assert replayed == 0, (
             "replay must reproduce a committed empty release snapshot"
+        )
+    finally:
+        replay_db.close()
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_empty_snapshot_lost_ack_refuses_until_settled() -> None:
+    """SC-15: a committed empty release snapshot whose acknowledgement is lost
+    must not be replayed as a stale set. The writer commits before it emits the
+    release_bundle_commit; a stop in that window leaves the source at zero
+    releases with an unacknowledged snapshot. Replay cannot tell that from a
+    rollback, so it must REFUSE the unresolved recording before settlement, and
+    return zero releases after settlement re-acknowledges the committed tail."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    src.releases = [{"id": 900, "tag_name": "v9", "author": {"login": "alice"},
+                     "body": "notes", "created_at": ts(1), "published_at": ts(2),
+                     "html_url": "https://x/r"}]
+    sync_repo(conn, src, REPO, jsonl_path=shared)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM releases WHERE repo = ? AND id = 900", (REPO,)
+    ).fetchone()[0] == 1, "the nonempty snapshot must commit"
+
+    # Commit an EMPTY replacement but LOSE its acknowledgement: drop the
+    # release_bundle_commit append so the writer stops between conn.commit()
+    # and the acknowledgement.
+    src.releases = []
+    real_write = sync_mod._write_jsonl
+
+    def drop_ack(handle, resource, payload):
+        if resource == "release_bundle_commit":
+            return
+        return real_write(handle, resource, payload)
+
+    sync_mod._write_jsonl = drop_ack
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=shared)
+    finally:
+        sync_mod._write_jsonl = real_write
+
+    assert conn.execute(
+        "SELECT COUNT(*) FROM releases WHERE repo = ?", (REPO,)
+    ).fetchone()[0] == 0, "the committed empty snapshot must clear releases"
+    text = events.read_text(encoding="utf-8")
+    assert text.count('"resource": "release_bundle_commit"') == 1, (
+        "only the FIRST snapshot is acknowledged; the empty one lost its ack"
+    )
+
+    # Before settlement, replay must REFUSE the unresolved recording.
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    raised = None
+    try:
+        try:
+            sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        except ValueError as exc:
+            raised = exc
+        assert raised is not None, (
+            "replay must refuse a recording whose empty snapshot committed but "
+            "was never acknowledged"
+        )
+        assert "unacknowledged release_bundle" in str(raised), (
+            f"the refusal must name the unresolved snapshot: {raised!r}"
+        )
+    finally:
+        replay_db.close()
+
+    # Settlement re-acknowledges the committed tail.
+    sync_mod._settle_sidecar(conn, shared, REPO)
+    text = events.read_text(encoding="utf-8")
+    assert text.count('"resource": "release_bundle_commit"') == 2, (
+        "settlement must re-acknowledge the committed empty snapshot"
+    )
+
+    # After settlement, replay reproduces the empty set.
+    replay_db = connect(root / "replay.db2")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        replayed = replay_db.execute(
+            "SELECT COUNT(*) FROM releases WHERE repo = ?", (REPO,)
+        ).fetchone()[0]
+        assert replayed == 0, (
+            "after settlement replay must reproduce the committed empty set"
         )
     finally:
         replay_db.close()
@@ -4431,6 +4531,7 @@ def test_skips_completed() -> None:
     _scenario_release_transaction_failure_excludes_uncommitted_snapshot()
     _scenario_two_writer_release_ordering_matches_commit_order()
     _scenario_empty_release_snapshot_replays_empty()
+    _scenario_empty_snapshot_lost_ack_refuses_until_settled()
     _scenario_mixed_legacy_new_release_order_preserved()
     _scenario_mixed_live_gone_settlement_cost_is_bounded()
     _scenario_bulk_omitted_payload_drop_consumed()

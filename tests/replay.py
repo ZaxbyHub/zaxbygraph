@@ -223,20 +223,27 @@ class JsonlReplaySource:
                     "sidecar has an unacknowledged item_bundle "
                     "(orphaned before its commit)"
                 )
-        # Apply the release events in FILE ORDER (issue #229 R38/R41). A legacy
-        # record accumulates; an ACKED bundle is a full replace of the release
-        # set (matching replace_releases), so the last acked bundle wins and an
-        # unacked one is excluded — an uncommitted release transaction never
-        # produces replayable release records. A tokenless (legacy) bundle is
-        # accepted. Sharing one ordered sequence keeps a legacy record that
-        # follows a snapshot from being silently discarded.
+        # Apply the release events in FILE ORDER (issue #229 R38/R41/SC-15). A
+        # legacy record accumulates; an ACKED bundle is a full replace of the
+        # release set (matching replace_releases), so the last acked bundle wins.
+        # An UNACKED bundle is ambiguous: it may have committed with its
+        # release_bundle_commit acknowledgement lost, or rolled back before its
+        # token. Replay cannot tell the two apart, so it must not present a stale
+        # snapshot as current — it REFUSES the unresolved recording instead of
+        # skipping the snapshot. Settlement re-acknowledges a committed tail (or
+        # truncates an orphan) before the next replay. A tokenless (legacy)
+        # bundle is accepted. Sharing one ordered sequence keeps a legacy record
+        # that follows a snapshot from being silently discarded.
         for ev in release_events:
             if ev[0] == "legacy":
                 releases[ev[1].get("id")] = ev[1]
                 continue
             _, tok, rels = ev
             if tok is not None and tok not in release_acked:
-                continue
+                raise ValueError(
+                    "sidecar has an unacknowledged release_bundle "
+                    "(commit status unknown)"
+                )
             releases.clear()
             for rel in rels:
                 if isinstance(rel, dict):
