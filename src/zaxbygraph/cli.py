@@ -4551,7 +4551,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Omit bot-authored comments and reviews (actors.is_bot=1),"
         " filtered in the query before omission counting; reports"
-        " bots_omitted (excluded comment+review rows)",
+        " bots_omitted (excluded live rows). Historical views also omit"
+        " deleted child text and report deleted_histories_omitted.",
     )
     sp.add_argument(
         "--history",
@@ -4563,7 +4564,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_of",
         default=None,
         metavar="T",
-        help="Reconstruct the item's text entities as of GitHub time T (ISO-8601)",
+        help="Reconstruct text and undo later dated closures and merges at T (ISO-8601)",
     )
     sp.set_defaults(func=cmd_item)
 

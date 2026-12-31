@@ -1276,6 +1276,17 @@ _AS_OF_BASIS = {
         " validity starts at the latest revision's valid_to by sequence,"
         " else the entity's current-version timestamp"
     ),
+    "state": (
+        "Undo a closure or merge dated after T. A later reopen can erase"
+        " closed_at, so an item that was closed at T can appear open."
+        " Missing or invalid dates cannot establish a prior state."
+    ),
+    "current_fields": (
+        "Unversioned fields remain current, including labels, labels_text,"
+        " milestone, files, assignees, draft, locked, comment_count, updated_at,"
+        " reactions, and author metadata. State reason and merge metadata are"
+        " current unless cleared with a later close or merge."
+    ),
     "first_sighting": (
         "a store-recorded version is treated as valid from its GitHub"
         " current-version time; text first seen later than T is absent at T"
@@ -1363,6 +1374,60 @@ def _versioned_text(
     return None, {"version_source": None, "origin": "no_version"}
 
 
+def _item_revisions(
+    conn: sqlite3.Connection,
+    rec: dict,
+    *,
+    exclude_bots: bool,
+    at: datetime | None = None,
+    absent: list[dict] | None = None,
+) -> list[sqlite3.Row]:
+    """Filter historical children, preserving absence evidence without their text."""
+    repo, number = rec["repo"], rec["number"]
+    rows = _revision_rows(conn, repo, number)
+    if not exclude_bots:
+        return rows
+
+    # Revisions have no author. Only a child retained by item() can supply
+    # text. Comment IDs are scoped by kind, and reviews have a separate ID space.
+    visible = {("comment", c["github_id"], c["kind"]) for c in rec["comments"]}
+    visible.update(("review", rv["id"], None) for rv in rec["reviews"])
+    kept = []
+    withheld = defaultdict(list)
+    for row in rows:
+        key = (row["entity"], row["entity_id"], row["kind"])
+        if row["entity"] in ("comment", "review") and key not in visible:
+            withheld[key].append(row)
+        else:
+            kept.append(row)
+
+    # A filtered live bot is already counted by bots_omitted. Distinguish
+    # it from a deleted child using IDs alone, without reading excluded text.
+    if withheld:
+        for identity in conn.execute(
+            "SELECT 'comment', github_id, kind FROM comments WHERE repo = ? AND number = ?"
+            " UNION ALL SELECT 'review', id, NULL FROM reviews WHERE repo = ? AND number = ?",
+            (repo, number, repo, number),
+        ):
+            withheld.pop(tuple(identity), None)
+    omitted = 0
+    for (entity, entity_id, kind), versions in withheld.items():
+        if at is None or _matching_revision(versions, at) is not None:
+            omitted += 1
+        elif absent is not None:
+            # No version was valid at T. Preserve the same metadata as the
+            # unfiltered view without returning any deleted revision text.
+            absent.append({
+                "entity": entity, "entity_id": entity_id, "kind": kind,
+                "version": None, "origin": versions[-1]["origin"],
+            })
+    rec["deleted_histories_omitted"] = omitted
+    return kept
+
+
+# Both historical reads must see the same snapshot for retained authors,
+# their revisions and omission counts, even when sync commits between SELECTs.
+@snapshot_read
 def item_history(
     conn: sqlite3.Connection,
     number: int,
@@ -1394,11 +1459,12 @@ def item_history(
             "valid_from": row["valid_from"],
             "valid_to": row["valid_to"],
         }
-        for row in _revision_rows(conn, rec["repo"], rec["number"])
+        for row in _item_revisions(conn, rec, exclude_bots=exclude_bots)
     ]
     return rec
 
 
+@snapshot_read
 def item_as_of(
     conn: sqlite3.Connection,
     number: int,
@@ -1421,6 +1487,25 @@ def item_as_of(
     rec: dict = {k: v for k, v in base.items() if k not in ("edges", "index_stale")}
     rec["as_of"] = at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rec["as_of_basis"] = dict(_AS_OF_BASIS)
+    # A later reopen can erase the earlier close. Only undo changes that
+    # have a usable date, even on stores that predate text revisions.
+    closed_at = rec.get("closed_at")
+    merged_at = rec.get("merged_at")
+    closed = _parse_instant_lenient(closed_at)
+    merged = _parse_instant_lenient(merged_at)
+    # The listing owns closed_at and the pull owns merged_at. They can
+    # describe different instants, so roll back each dated fact separately.
+    later_close = closed is not None and closed > at
+    later_merge = merged is not None and merged > at
+    if later_close or (closed_at is None and later_merge):
+        rec["closed_at"] = None
+        rec["state_reason"] = None
+        if merged_at is None or later_merge:
+            rec["state"] = "open"
+    if later_merge:
+        rec["merged_at"] = None
+        rec["merged_by"] = None
+        rec["merge_commit"] = None
     user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if user_version < _V8_USER_VERSION:
         rec["history_note"] = _HISTORY_NOTE
@@ -1429,13 +1514,15 @@ def item_as_of(
         return rec
     r = rec["repo"]
     n = rec["number"]
-    revisions = _revision_rows(conn, r, n)
+    absent: list[dict] = []
+    revisions = _item_revisions(
+        conn, rec, exclude_bots=exclude_bots, at=at, absent=absent,
+    )
     by_entity: dict = defaultdict(list)
     for row in revisions:
         key = (row["entity"], row["entity_id"], row["kind"])
         by_entity[key].append(row)
 
-    absent: list[dict] = []
     title_text, title_version = _versioned_text(
         by_entity[("item_title", None, None)], rec.get("title"),
         rec.get("updated_at") or rec.get("created_at"), at,
