@@ -1887,6 +1887,12 @@ def _retry_torn_pending(
         _sidecar_lock.__enter__()
         _bundle_offset = None
         try:
+            # Settle any unresolved tail from another writer UNDER the lock
+            # before appending, so an already-open writer cannot bury an
+            # unacknowledged bundle (R30/SC-4). Fail-closed. A sidecar-less run
+            # has nothing to settle.
+            if jsonl_path is not None:
+                _settle_sidecar(conn, jsonl_path, repo)
             conn.execute("BEGIN IMMEDIATE")
             ingest_partial = change_tracking.run_tracked(conn, lambda: ingest_item(
                 conn, repo, row,
@@ -1968,23 +1974,31 @@ def _retry_torn_pending(
             )
             conn.commit()
         except BaseException:
-            conn.rollback()
-            if jsonl_handle is not None and _bundle_offset is not None:
-                try:
-                    _truncate_jsonl_bundle(jsonl_handle, _bundle_offset)
-                except OSError:
+            # Cleanup runs under its own guard so a rollback or recovery-marker
+            # fault can neither mask the original failure nor skip the lock
+            # release: the finally releases the lock unconditionally and the bare
+            # `raise` re-raises the ORIGINAL exception (R31/SC-11).
+            try:
+                conn.rollback()
+                if jsonl_handle is not None and _bundle_offset is not None:
                     try:
-                        jsonl_handle.write(json.dumps({
-                            "recovery": "sidecar-truncation-failed",
-                            "offset": _bundle_offset,
-                        }) + "\n")
-                        jsonl_handle.flush()
+                        _truncate_jsonl_bundle(jsonl_handle, _bundle_offset)
                     except OSError:
-                        # In-band sentinel failed too: persist the obligation in
-                        # a sibling file so a later process still sees it.
-                        if jsonl_path is not None:
-                            _record_sidecar_recovery(jsonl_path, _bundle_offset)
-            _sidecar_lock.__exit__(None, None, None)
+                        try:
+                            jsonl_handle.write(json.dumps({
+                                "recovery": "sidecar-truncation-failed",
+                                "offset": _bundle_offset,
+                            }) + "\n")
+                            jsonl_handle.flush()
+                        except OSError:
+                            # In-band sentinel failed too: persist the obligation
+                            # in a sibling file so a later process still sees it.
+                            if jsonl_path is not None:
+                                _record_sidecar_recovery(jsonl_path, _bundle_offset)
+            except BaseException:
+                pass
+            finally:
+                _sidecar_lock.__exit__(None, None, None)
             raise
         # Post-commit acknowledgement: OUTSIDE the rollback path, so a failed ack
         # never truncates an already-committed bundle (R13). Settlement re-acks.
@@ -3470,6 +3484,15 @@ def sync_repo(
                         _sidecar_lock.__enter__()
                         _bundle_offset = None
                         try:
+                            # Settle any unresolved tail from another writer
+                            # UNDER the lock before this writer appends, so an
+                            # already-open writer cannot bury an unacknowledged
+                            # bundle behind its own (R30/SC-4). Fail-closed: a
+                            # settlement fault propagates and the finally below
+                            # still releases the lock. A sidecar-less run has
+                            # nothing to settle.
+                            if jsonl_path is not None:
+                                _settle_sidecar(conn, jsonl_path, repo)
                             conn.execute("BEGIN IMMEDIATE")
                             partial_observation = change_tracking.run_tracked(conn, lambda: ingest_item(
                                 conn,
@@ -3514,12 +3537,16 @@ def sync_repo(
                             # this delivery's payload (issue #229 R24/SC-10): a
                             # bulk-fetched item uses the per-occurrence map the
                             # helper snapshotted, because a later fetch_children
-                            # call resets source.last_fetch_drops. A per-item
-                            # item has no bulk drop map, so it keeps the legacy
-                            # global read (empty for REST-only items).
-                            if isinstance(provided, dict):
-                                dropped = drops_map.get((number, occurrence), [])
-                            else:
+                            # call resets source.last_fetch_drops. Prefer the
+                            # occurrence snapshot whenever that occurrence has
+                            # one, REGARDLESS of whether the payload is present:
+                            # a fetch can report a dropped section while omitting
+                            # the payload entirely, and that drop must still mark
+                            # the memo incomplete (R24). Only a per-item item with
+                            # no bulk drop map falls back to the legacy global
+                            # read (empty for REST-only items).
+                            dropped = drops_map.get((number, occurrence))
+                            if dropped is None:
                                 dropped = (
                                     getattr(source, "last_fetch_drops", None) or {}
                                 ).get(number, [])
@@ -3669,26 +3696,35 @@ def sync_repo(
                                 set_meta(conn, _sidecar_token_key(repo, jsonl_path), _sidecar_token)
                             conn.commit()
                         except BaseException:
-                            conn.rollback()
-                            if jsonl_handle is not None and _bundle_offset is not None:
-                                try:
-                                    _truncate_jsonl_bundle(jsonl_handle, _bundle_offset)
-                                except OSError:
+                            # Cleanup runs under its own guard so a rollback or
+                            # recovery-marker fault can neither mask the original
+                            # failure nor skip the lock release: the finally
+                            # releases the lock unconditionally and the bare
+                            # `raise` re-raises the ORIGINAL exception (R31/SC-11).
+                            try:
+                                conn.rollback()
+                                if jsonl_handle is not None and _bundle_offset is not None:
                                     try:
-                                        jsonl_handle.write(json.dumps({
-                                            "recovery": "sidecar-truncation-failed",
-                                            "offset": _bundle_offset,
-                                        }) + "\n")
-                                        jsonl_handle.flush()
+                                        _truncate_jsonl_bundle(jsonl_handle, _bundle_offset)
                                     except OSError:
-                                        # In-band sentinel failed too: persist the
-                                        # obligation in a sibling file so a later
-                                        # process still sees it (issue #229 R15).
-                                        if jsonl_path is not None:
-                                            _record_sidecar_recovery(
-                                                jsonl_path, _bundle_offset
-                                            )
-                            _sidecar_lock.__exit__(None, None, None)
+                                        try:
+                                            jsonl_handle.write(json.dumps({
+                                                "recovery": "sidecar-truncation-failed",
+                                                "offset": _bundle_offset,
+                                            }) + "\n")
+                                            jsonl_handle.flush()
+                                        except OSError:
+                                            # In-band sentinel failed too: persist
+                                            # the obligation in a sibling file so a
+                                            # later process still sees it (#229 R15).
+                                            if jsonl_path is not None:
+                                                _record_sidecar_recovery(
+                                                    jsonl_path, _bundle_offset
+                                                )
+                            except BaseException:
+                                pass
+                            finally:
+                                _sidecar_lock.__exit__(None, None, None)
                             raise
                         # Post-commit acknowledgement: OUTSIDE the rollback path, so
                         # a failed ack never truncates an already-committed bundle
@@ -3871,6 +3907,11 @@ def sync_repo(
         # is recording metadata for replay's mixed-repository check; replay
         # strips it before storage so it never enters releases.raw_json (SC-9).
         with _sidecar_write_lock(jsonl_handle):
+            # Settle any unresolved tail from another writer UNDER the lock
+            # before appending releases, so a committed release is never buried
+            # behind (or truncated with) another writer's orphan (R30/SC-4).
+            if jsonl_path is not None:
+                _settle_sidecar(conn, jsonl_path, repo)
             for rec in releases:
                 _write_jsonl(
                     jsonl_handle, "release",

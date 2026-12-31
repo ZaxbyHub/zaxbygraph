@@ -3042,6 +3042,168 @@ def _scenario_replay_wrong_repo_refused_without_expected_repo() -> None:
     td.cleanup()
 
 
+def _scenario_sidecar_settles_before_append() -> None:
+    """R30/SC-4: an already-open writer must settle (or refuse) an unresolved
+    tail UNDER the write lock before appending, so it cannot bury another
+    writer's orphan behind its own records. Writer B opens and settles a clean
+    sidecar; writer A then appends an orphaned bundle (flushed, never
+    committed). B's next item settles that orphan under the lock before B
+    appends, so the orphan is truncated rather than buried, and replay stays
+    valid."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+
+    real_settle = sync_mod._settle_sidecar
+    calls = [0]
+
+    def psettle(c, jp, r):
+        real_settle(c, jp, r)
+        calls[0] += 1
+        if calls[0] == 1:
+            # After B's open-time settlement, writer A appends an orphan.
+            with events.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "resource": "item_bundle",
+                    "payload": {"number": 99, "token": "orphanA",
+                                "item": {"number": 99},
+                                "owner": sync_mod._sidecar_owner(c, r)},
+                }) + "\n")
+                fh.flush()
+
+    sync_mod._settle_sidecar = psettle
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=shared)
+    finally:
+        sync_mod._settle_sidecar = real_settle
+
+    text = events.read_text(encoding="utf-8")
+    assert '"orphanA"' not in text, (
+        "writer B must settle A's orphan under the lock before appending"
+    )
+    assert conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 1, (
+        "B's own item must still be ingested"
+    )
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_sidecar_cleanup_fault_preserves_original() -> None:
+    """R31/SC-11: a fault raised while rolling back or persisting the recovery
+    marker must not mask the original failure nor retain the sidecar lock. The
+    original exception propagates and the next writer can acquire the lock."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    dir_x = root / "x"
+    dir_x.mkdir(parents=True, exist_ok=True)
+    events = dir_x / "events.jsonl"
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    real_write = sync_mod._write_item_bundle
+    real_trunc = sync_mod._truncate_jsonl_bundle
+
+    def boom_write(*a, **k):
+        # The original fault fires AFTER the offset capture, so the rollback
+        # path runs with a real _bundle_offset and reaches the cleanup guard.
+        raise RuntimeError("original bundle-write fault")
+
+    def bad_trunc(*a, **k):
+        # A non-OSError cleanup fault escapes the inner truncation handlers and
+        # reaches the outer cleanup guard, the exact path R31/SC-11 covers.
+        raise ValueError("truncate fault during cleanup")
+
+    sync_mod._write_item_bundle = boom_write
+    sync_mod._truncate_jsonl_bundle = bad_trunc
+    raised = None
+    try:
+        try:
+            sync_repo(conn, src, REPO, jsonl_path=dir_x)
+        except BaseException as exc:
+            raised = exc
+    finally:
+        sync_mod._write_item_bundle = real_write
+        sync_mod._truncate_jsonl_bundle = real_trunc
+
+    assert raised is not None, "the original fault must propagate"
+    assert not isinstance(raised, ValueError), (
+        f"cleanup fault masked the original failure: {raised!r}"
+    )
+    assert isinstance(raised, RuntimeError), (
+        f"the original fault must propagate, not a cleanup error: {raised!r}"
+    )
+    # The lock must be free despite the cleanup fault.
+    h = events.open("a", encoding="utf-8")
+    with sync_mod._sidecar_write_lock(h):
+        pass
+    h.close()
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_bulk_omitted_payload_drop_consumed() -> None:
+    """R24: a bulk fetch can report a dropped section while OMITTING the payload
+    entirely. The per-occurrence drop snapshot must still be consumed (and the
+    memo kept incomplete) even though the bulk payload is absent, instead of
+    falling through to the shared map that a later fetch has reset."""
+    from fixtures_bulk import PageShapedBulkSource
+
+    class OmitDupSource(PageShapedBulkSource):
+        def __init__(self):
+            super().__init__()
+            self.fail_releases = True
+
+        def list_releases(self):
+            if self.fail_releases:
+                raise GitHubError("transient releases failure", status=500)
+            return super().list_releases()
+
+        def list_issues(self, since):
+            yield [deepcopy(self.issues[2]), deepcopy(self.issues[2]),
+                   deepcopy(self.issues[1])]
+
+        def fetch_children(self, items):
+            out = super().fetch_children(items)
+            nums = {int(r["number"]) for r in items}
+            if 2 in nums:
+                # Report a drop but OMIT the payload entirely.
+                for raw in items:
+                    out.pop(int(raw["number"]), None)
+                self.last_fetch_drops = {2: [("timelineItems", "FIELD_ERROR", "x")]}
+            else:
+                # The singleton's fetch succeeds and RESETS the shared map.
+                self.last_fetch_drops = {}
+            return out
+
+    td, conn = _open_store()
+    try:
+        src = OmitDupSource()
+        src.add_issue(issue(1, title="one", updated_at=ts(10)))
+        src.add_issue(issue(2, title="two", updated_at=ts(10)))
+        _expect_interrupted(conn, src)
+        row = conn.execute(
+            "SELECT details_complete FROM sync_attempt_items"
+            " WHERE repo = ? AND number = 2",
+            (REPO,),
+        ).fetchone()
+        assert row is not None and row[0] == 0, (
+            f"an omitted-payload drop must keep its memo incomplete, got {row}"
+        )
+    finally:
+        conn.close()
+        td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -3108,3 +3270,6 @@ def test_skips_completed() -> None:
     _scenario_sidecar_lock_cleanup_preserves_fault()
     _scenario_replay_release_raw_json_fidelity()
     _scenario_replay_wrong_repo_refused_without_expected_repo()
+    _scenario_sidecar_settles_before_append()
+    _scenario_sidecar_cleanup_fault_preserves_original()
+    _scenario_bulk_omitted_payload_drop_consumed()
