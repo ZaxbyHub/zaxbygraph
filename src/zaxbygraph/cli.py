@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import difflib
 import errno
 import json
@@ -49,6 +50,7 @@ from zaxbygraph.query import (
     item,
     item_as_of,
     item_history,
+    _read_snapshot,
     issue_statuses,
     open_items,
     path_between,
@@ -1763,37 +1765,42 @@ def cmd_item(args: argparse.Namespace) -> int:
             # input order — unstored numbers answer per-row not_found entries
             # instead of failing the call (all-missing included), and every
             # row gets the same --max-comments/--max-body-chars treatment.
-            rows: list[dict] = []
-            truncated = False
-            for number in numbers:
-                if at is not None:
-                    row = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
-                elif getattr(args, "history", False):
-                    row = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
-                else:
-                    row = item(conn, number, repo=repo, exclude_bots=exclude_bots, _include_status=False)
-                if row is None:
-                    rows.append(_item_not_found_row(number))
-                    continue
-                row_cut = _truncate_bodies(row, args.max_body_chars)
-                row_cut = apply_item_bounds(
-                    row,
-                    repo,
-                    max_body_chars=args.max_body_chars,
-                    max_comments=getattr(args, "max_comments", None),
-                ) or row_cut
-                truncated = truncated or row_cut
-                rows.append(row)
-            if at is None and not getattr(args, "history", False):
-                by_repo: dict[str, list[dict]] = {}
-                for row in rows:
-                    if row.get("kind") == "issue":
-                        by_repo.setdefault(row["repo"], []).append(row)
-                for row_repo, issues in by_repo.items():
-                    statuses = issue_statuses(conn, row_repo, (r["number"] for r in issues))
-                    for row in issues:
-                        if row["number"] in statuses:
-                            row["issue_status"] = statuses[row["number"]]
+            with (
+                _read_snapshot(conn)
+                if at is None and not getattr(args, "history", False)
+                else nullcontext()
+            ):
+                rows: list[dict] = []
+                truncated = False
+                for number in numbers:
+                    if at is not None:
+                        row = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
+                    elif getattr(args, "history", False):
+                        row = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
+                    else:
+                        row = item(conn, number, repo=repo, exclude_bots=exclude_bots, _include_status=False)
+                    if row is None:
+                        rows.append(_item_not_found_row(number))
+                        continue
+                    row_cut = _truncate_bodies(row, args.max_body_chars)
+                    row_cut = apply_item_bounds(
+                        row,
+                        repo,
+                        max_body_chars=args.max_body_chars,
+                        max_comments=getattr(args, "max_comments", None),
+                    ) or row_cut
+                    truncated = truncated or row_cut
+                    rows.append(row)
+                if at is None and not getattr(args, "history", False):
+                    by_repo: dict[str, list[dict]] = {}
+                    for row in rows:
+                        if row.get("kind") == "issue":
+                            by_repo.setdefault(row["repo"], []).append(row)
+                    for row_repo, issues in by_repo.items():
+                        statuses = issue_statuses(conn, row_repo, (r["number"] for r in issues))
+                        for row in issues:
+                            if row["number"] in statuses:
+                                row["issue_status"] = statuses[row["number"]]
             data = rows
             fresh = _freshness(conn, repo)
             line = _identity_line(conn, repo, db_path)

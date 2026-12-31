@@ -1920,57 +1920,58 @@ def open_items(
         # LIMIT is not valid SQLite syntax.
         sql += " LIMIT -1 OFFSET ?"
         params.append(offset)
-    rows = [_row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
+    with _read_snapshot(conn):
+        rows = [_row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
 
-    # Row enrichment, batched per repo over the returned page only.
-    labels_by: dict[tuple[str, int], list[str]] = {}
-    assignees_by: dict[tuple[str, int], list[str]] = {}
-    linked_by: dict[tuple[str, int], list[int]] = {}
-    page: dict[tuple[str, int], dict] = {(r["repo"], r["number"]): r for r in rows}
-    by_repo: dict[str, list[int]] = {}
-    for row_repo, number in page:
-        by_repo.setdefault(row_repo, []).append(number)
-    # The enrichment tables are v7/v10 additions; reads never migrate, so a
-    # store several slots behind keeps the base listing with empty enrichment
-    # instead of failing the whole command (db.py's reads-never-migrate rule).
-    have_enrichment = conn.execute(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
-        " AND name IN ('assignees', 'item_signatures')"
-    ).fetchone()[0] >= 2
-    for row_repo, numbers in by_repo.items():
-        pr_rows = {n: page[row_repo, n] for n in numbers if page[row_repo, n]["kind"] == "pr"}
-        enrich_open_prs(conn, row_repo, pr_rows)
-        issue_numbers = [n for n in numbers if page[row_repo, n]["kind"] == "issue"]
-        for n, status in issue_statuses(conn, row_repo, issue_numbers).items():
-            page[row_repo, n]["issue_status"] = status
-        if not have_enrichment:
-            continue
-        for start in range(0, len(numbers), 400):
-            chunk = numbers[start : start + 400]
-            placeholders = ",".join("?" * len(chunk))
-            for lr in conn.execute(
-                "SELECT number, name FROM labels"
-                f" WHERE repo = ? AND number IN ({placeholders})"
-                " ORDER BY number, name",
-                [row_repo, *chunk],
-            ):
-                labels_by.setdefault((row_repo, lr["number"]), []).append(lr["name"])
-            for ar in conn.execute(
-                "SELECT number, login FROM assignees"
-                f" WHERE repo = ? AND number IN ({placeholders})"
-                " ORDER BY number, login",
-                [row_repo, *chunk],
-            ):
-                assignees_by.setdefault((row_repo, ar["number"]), []).append(
-                    ar["login"]
-                )
-        for number, prs in _linked_open_pr_numbers(conn, row_repo, numbers).items():
-            linked_by[(row_repo, number)] = prs
-    for key, row in page.items():
-        row["labels"] = labels_by.get(key, [])
-        row["assignees"] = assignees_by.get(key, [])
-        row["linked_open_prs"] = linked_by.get(key, [])
-    return rows
+        # Row enrichment, batched per repo over the returned page only.
+        labels_by: dict[tuple[str, int], list[str]] = {}
+        assignees_by: dict[tuple[str, int], list[str]] = {}
+        linked_by: dict[tuple[str, int], list[int]] = {}
+        page: dict[tuple[str, int], dict] = {(r["repo"], r["number"]): r for r in rows}
+        by_repo: dict[str, list[int]] = {}
+        for row_repo, number in page:
+            by_repo.setdefault(row_repo, []).append(number)
+        # The enrichment tables are v7/v10 additions; reads never migrate, so a
+        # store several slots behind keeps the base listing with empty enrichment
+        # instead of failing the whole command (db.py's reads-never-migrate rule).
+        have_enrichment = conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
+            " AND name IN ('assignees', 'item_signatures')"
+        ).fetchone()[0] >= 2
+        for row_repo, numbers in by_repo.items():
+            pr_rows = {n: page[row_repo, n] for n in numbers if page[row_repo, n]["kind"] == "pr"}
+            enrich_open_prs(conn, row_repo, pr_rows)
+            issue_numbers = [n for n in numbers if page[row_repo, n]["kind"] == "issue"]
+            for n, status in issue_statuses(conn, row_repo, issue_numbers).items():
+                page[row_repo, n]["issue_status"] = status
+            if not have_enrichment:
+                continue
+            for start in range(0, len(numbers), 400):
+                chunk = numbers[start : start + 400]
+                placeholders = ",".join("?" * len(chunk))
+                for lr in conn.execute(
+                    "SELECT number, name FROM labels"
+                    f" WHERE repo = ? AND number IN ({placeholders})"
+                    " ORDER BY number, name",
+                    [row_repo, *chunk],
+                ):
+                    labels_by.setdefault((row_repo, lr["number"]), []).append(lr["name"])
+                for ar in conn.execute(
+                    "SELECT number, login FROM assignees"
+                    f" WHERE repo = ? AND number IN ({placeholders})"
+                    " ORDER BY number, login",
+                    [row_repo, *chunk],
+                ):
+                    assignees_by.setdefault((row_repo, ar["number"]), []).append(
+                        ar["login"]
+                    )
+            for number, prs in _linked_open_pr_numbers(conn, row_repo, numbers).items():
+                linked_by[(row_repo, number)] = prs
+        for key, row in page.items():
+            row["labels"] = labels_by.get(key, [])
+            row["assignees"] = assignees_by.get(key, [])
+            row["linked_open_prs"] = linked_by.get(key, [])
+        return rows
 
 
 #: Relations the `path` BFS traverses. Every relation the extractors emit

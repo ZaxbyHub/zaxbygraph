@@ -50,7 +50,7 @@ from pathlib import Path, PurePosixPath
 from zaxbygraph import claims as _claims
 from zaxbygraph.extract import _MAX_REF_DIGITS
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
-from zaxbygraph.query import _clamp_limit, issue_statuses
+from zaxbygraph.query import _clamp_limit, _read_snapshot, issue_statuses
 from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, snapshot_read
 
 #: Default per-signal weights. Overrides live in ``[derive]`` tables of
@@ -3408,10 +3408,11 @@ def triage(
                            _analog_admissions=_analog_admissions)
         finally:
             drop_snapshot(conn)
-    return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
-                   include_gated, weights, claims_explicit=config,
-                   explain=explain, route=route, _visible_paths=_visible_paths,
-                   _analog_admissions=_analog_admissions)
+    with _read_snapshot(conn):
+        return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
+                       include_gated, weights, claims_explicit=config,
+                       explain=explain, route=route, _visible_paths=_visible_paths,
+                       _analog_admissions=_analog_admissions)
 
 
 def _triage(
@@ -5509,14 +5510,14 @@ def brief(
 ) -> dict:
     """Build the work packet, then do optional live enrichment outside the lock."""
     if not live:
-        with _SCORING_LOCK:
+        with _SCORING_LOCK, _read_snapshot(conn):
             return _brief(
                 conn, repo, number, budget_tokens, config, False, gh_path,
                 weights, exclude_bots, view,
             )
 
     live_prs: list[int] = []
-    with _SCORING_LOCK:
+    with _SCORING_LOCK, _read_snapshot(conn):
         packet = _brief(
             conn, repo, number, budget_tokens, config, True, gh_path,
             weights, exclude_bots, view, _live_prs_out=live_prs,
