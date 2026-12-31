@@ -2151,26 +2151,30 @@ def _deletion_pass(
         if number in allowed and text in ("deleted", "transferred"):
             clean[number] = text
     # Every chunk succeeded: apply the buffered verdicts and clear the set.
-    for number, verdict in sorted(clean.items()):
-        gone_note = "reported by source deletion check after a completed full listing"
-        # Oracle deletions must reach the sidecar too, or replay resurrects
-        # the deleted item (PR #37 review): the stored payload is the item's
-        # last recorded list payload. The verdict travels with the bundle so
-        # replay reproduces 'transferred' as well as 'deleted'. The bundle is
-        # bound to the mark's commit by a token (issue #229 SC-5), so a crash
-        # before the mark leaves it unacknowledged and replay refuses it.
-        _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
-        # Share the sidecar write lock with every other writer (SC-4).
-        with _sidecar_write_lock(jsonl_handle):
-            # Settle any unresolved tail from another writer UNDER the lock
-            # before appending the oracle deletion (R30/SC-4). Cheap tail-only.
-            _settle_sidecar_for_handle(conn, jsonl_handle, repo)
+    # Hold the sidecar write lock for the WHOLE deletion pass and settle ONCE,
+    # so a deletion-heavy run does one full settlement instead of one per verdict
+    # (R34/SC-12). The lock also keeps another writer from interleaving, so the
+    # single settle-before-append satisfies "append only after verifying the tail
+    # under the lock" for every bundle in the pass.
+    _gone_sidecar_dir = _sidecar_dir_of(jsonl_handle)
+    with _sidecar_write_lock(jsonl_handle):
+        if jsonl_handle is not None and _gone_sidecar_dir is not None:
+            _settle_sidecar(conn, _gone_sidecar_dir, repo)
+        for number, verdict in sorted(clean.items()):
+            gone_note = "reported by source deletion check after a completed full listing"
+            # Oracle deletions must reach the sidecar too, or replay resurrects
+            # the deleted item (PR #37 review): the stored payload is the item's
+            # last recorded list payload. The verdict travels with the bundle so
+            # replay reproduces 'transferred' as well as 'deleted'. The bundle is
+            # bound to the mark's commit by a token (issue #229 SC-5), so a crash
+            # before the mark leaves it unacknowledged and replay refuses it.
+            _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
             _write_gone_bundle(
                 jsonl_handle, number, _stored_list_raw(conn, repo, number), gone_note,
                 verdict=verdict, token=_gone_token, owner=_sidecar_owner(conn, repo),
             )
             _mark_gone(conn, repo, number, verdict, gone_note, sidecar_token=_gone_token,
-                       sidecar_dir=_sidecar_dir_of(jsonl_handle))
+                       sidecar_dir=_gone_sidecar_dir)
             if jsonl_handle is not None:
                 _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
     clear_pending(conn, repo, reason="deletion")
@@ -3555,8 +3559,17 @@ def sync_repo(
                             # settled or appended UNDER THE LOCK (SC-12), so a
                             # single writer does O(1) work per item; any growth
                             # is settled in full, which finds an unresolved
-                            # bundle of any size (R30).
+                            # bundle of any size (R30). The recovery marker is a
+                            # SEPARATE file: another writer can create it without
+                            # changing events.jsonl size, so it must be honored
+                            # even when the size shortcut would skip full
+                            # settlement (R33/SC-4).
                             if jsonl_path is not None:
+                                if _sidecar_recovery_marker(jsonl_path).exists():
+                                    raise ValueError(
+                                        "sidecar has an unresolved truncation "
+                                        "recovery obligation"
+                                    )
                                 if _sidecar_file_size(jsonl_path) != _sidecar_seen:
                                     _settle_sidecar(conn, jsonl_path, repo)
                             conn.execute("BEGIN IMMEDIATE")

@@ -3392,6 +3392,109 @@ def _scenario_sidecar_size_race_settles_concurrent_orphan() -> None:
     td.cleanup()
 
 
+def _scenario_sidecar_marker_without_growth_refuses() -> None:
+    """R33/SC-4: the unchanged-size fast path must still honor a sibling
+    recovery marker. Writer A creates events.jsonl.recovery WITHOUT changing
+    events.jsonl size; B's next item must refuse before appending, not skip
+    settlement just because the recording size matches its baseline."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+
+    # B's open settlement captures a baseline size (the first size probe).
+    # Writer A then creates the sibling recovery marker WITHOUT growing
+    # events.jsonl, so the size shortcut alone would skip settlement.
+    real_size = sync_mod._sidecar_file_size
+    size_calls = [0]
+
+    def psize(jp):
+        size_calls[0] += 1
+        if size_calls[0] == 1:
+            sync_mod._record_sidecar_recovery(jp, 0)
+        return real_size(jp)
+
+    sync_mod._sidecar_file_size = psize
+    raised = None
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=shared)
+    except BaseException as exc:
+        raised = exc
+    finally:
+        sync_mod._sidecar_file_size = real_size
+
+    assert raised is not None, (
+        "B must refuse before appending when a recovery marker exists, even "
+        "though events.jsonl size is unchanged"
+    )
+    assert conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0, (
+        "the refused item must not be ingested"
+    )
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_deletion_settlement_cost_is_bounded() -> None:
+    """R34/SC-12: a deletion-heavy run must not rescan the whole recording for
+    every gone verdict. Total settlement bytes stay bounded as the number of
+    oracle deletions doubles, because the deletion pass settles once under the
+    lock instead of once per verdict."""
+    from zaxbygraph import sync as sync_mod
+
+    def run_deletions(n_gone: int) -> int:
+        td, conn = _open_store()
+        root = Path(td.name)
+        shared = root / "s"
+        src = DeletingResumeSource()
+        _seed(src, n_gone + 2)
+        # Interrupt before the releases fetch so the next run is a full RESUME
+        # (an incremental run never derives deletions).
+        src.fail_releases = True
+        _expect_interrupted(conn, src)
+        # The last n_gone items go away upstream and the oracle reports them.
+        for i in range(2, n_gone + 2):
+            del src.issues[i]
+            src.deletions[i] = "deleted"
+        src.fail_releases = False
+        scanned = [0]
+        real_full = sync_mod._settle_sidecar
+
+        def wrap_full(c, jp, r):
+            try:
+                scanned[0] += (jp / "events.jsonl").stat().st_size
+            except OSError:
+                pass
+            return real_full(c, jp, r)
+
+        sync_mod._settle_sidecar = wrap_full
+        try:
+            sync_repo(conn, src, REPO, jsonl_path=shared)
+        finally:
+            sync_mod._settle_sidecar = real_full
+        deleted = conn.execute(
+            "SELECT COUNT(*) FROM items WHERE state='deleted'"
+        ).fetchone()[0]
+        conn.close()
+        td.cleanup()
+        assert deleted == n_gone, f"expected {n_gone} deletions, got {deleted}"
+        return scanned[0]
+
+    small = run_deletions(40)
+    large = run_deletions(80)
+    # One settlement per run (open + the deletion pass), independent of the
+    # number of deletions. Quadratic per-verdict settlement would ~quadruple it.
+    assert large <= 3 * small + 4096, (
+        f"deletion settlement grew super-linearly: 40={small}, 80={large}"
+    )
+
+
 def _scenario_settlement_cost_is_linear() -> None:
     """SC-12: per-item sidecar settlement must not rescan the whole recording
     for every item. Total settlement work over a recorded full sync grows
@@ -3562,4 +3665,6 @@ def test_skips_completed() -> None:
     _scenario_settlement_cost_is_linear()
     _scenario_sidecar_settles_oversized_orphan()
     _scenario_sidecar_size_race_settles_concurrent_orphan()
+    _scenario_sidecar_marker_without_growth_refuses()
+    _scenario_deletion_settlement_cost_is_bounded()
     _scenario_bulk_omitted_payload_drop_consumed()
