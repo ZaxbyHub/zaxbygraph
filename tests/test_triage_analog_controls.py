@@ -1,7 +1,6 @@
 """Adversarial selection controls for the one-result analog search (#222)."""
 from __future__ import annotations
 
-import math
 import random
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -86,23 +85,57 @@ class AnalogControlTests(TempDBTest):
         weights["lexical"] = 1e-15
         self.assert_top(ctx, [3], weights)
 
+    def test_unsupported_analog_inputs_use_reference_route(self):
+        ctx = _context(_item(1, {"x"}), _item(2, {"y"}))
+        ctx.update(
+            coupling_support={
+                "x": [("y", 0.5, 1)], "y": [("x", 0.5, 1)],
+            },
+            coupling_filesupport={"x": 2, "y": 2},
+            coupling_population=10,
+            hub_share_of_population={"x": 0.1},
+        )
+        weights = derive.load_weights()
+        cases = (
+            ("scoped", weights, frozenset(), True, []),
+            ("suppressed", weights, frozenset({"cochange"}), False, []),
+            ("weight", dict(weights, lexical=-1.0), frozenset(), False, [2]),
+        )
+
+        for name, case_weights, suppressed, scoped, expected in cases:
+            args = (ctx, case_weights, 1, 1, suppressed, scoped, True)
+            reference = derive._rank_candidates_reference(*args)
+            with self.subTest(case=name):
+                with patch.object(
+                    derive, "_best_merged_pr",
+                    side_effect=AssertionError("ineligible input used the analog fast path"),
+                ) as fast_path:
+                    actual = derive._rank_candidates(*args)
+                fast_path.assert_not_called()
+                self.assertEqual(actual, reference)
+                self.assertEqual([row["number"] for row in actual], expected)
+
     def test_lexical_bound_allows_sum_roundoff(self):
-        # A mathematically exact ceiling of 1.0 is insufficient. A few ulps
-        # become visible at the supported 1e9 weight, even after rounding.
+        # The lexical allowance must cover more than the outer-score guard.
+        # Use many tokens and a lower weight so removing the lexical allowance
+        # makes the bound round to the incumbent and prune the true winner.
         ctx = _context(_item(1, {"x"}), _item(2, {"x"}), _item(3, {"x"}))
+        for item in ctx["items"].values():
+            item.tokens.clear()
+            item.tokens.update(f"item{item.number}-term{index}" for index in range(200))
         weights = derive.load_weights()
         weights.update(dict.fromkeys(derive.DEFAULT_WEIGHTS, 0.0))
-        weights["lexical"] = 1e9
+        weights["lexical"] = 1e6
 
         def roundoff(a, b, _ctx):
-            return (1.0 if b.number == 2 else 1.0 + 8 * math.ulp(1.0)), {"case"}
+            return (1.0 if b.number == 2 else 1.0 + 6e-13), {"case"}
 
         with patch.object(derive, "_lexical_score", roundoff):
             result = derive._rank_candidates(
                 ctx, weights, 1, 1, frozenset(), False, merged_prs_only=True,
             )
         self.assertEqual(result[0]["number"], 3)
-        self.assertGreater(result[0]["total_score"], 1e9)
+        self.assertGreater(result[0]["total_score"], 1e6)
 
     def test_mixed_populations_match_the_exhaustive_winner(self):
         # Cover both branches of the partner lookup, variable file masses,
