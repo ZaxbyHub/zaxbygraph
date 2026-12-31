@@ -98,7 +98,14 @@ class JsonlReplaySource:
             raise ValueError("sidecar has an unresolved truncation recovery obligation")
         text = self._path.read_text(encoding="utf-8")
         ends_with_newline = text.endswith("\n")
-        lines = text.splitlines()
+        # Split on PHYSICAL newlines only (issue #229 SC-7): str.splitlines()
+        # also breaks at U+2028/U+2029 and other line boundaries inside a JSON
+        # string, and the writer uses ensure_ascii=False, so a valid title or
+        # comment containing one of those characters would be misread as a
+        # malformed record.
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
         for idx, raw in enumerate(lines):
             line = raw.strip()
             if not line:

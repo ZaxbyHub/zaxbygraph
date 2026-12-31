@@ -1649,8 +1649,8 @@ def _scenario_sidecar_postcommit_unacked_is_preserved() -> None:
             "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
         ).fetchone() is not None, "the committed item must survive the crash"
         token = conn.execute(
-            "SELECT value FROM meta WHERE key = ?",
-            (f"sidecar_commit_token:{REPO}",),
+            "SELECT value FROM meta WHERE key LIKE ?",
+            (f"sidecar_commit_token:{REPO}:%",),
         ).fetchone()
         assert token is not None, "the commit token must be durable with the item"
     finally:
@@ -2131,6 +2131,179 @@ def _scenario_gone_bundle_orphan_refused() -> None:
     td.cleanup()
 
 
+def _scenario_two_sidecars_preserve_committed_bundle() -> None:
+    """R21/SC-4: two sidecars for one repo must not share a token slot. Sidecar
+    A commits a bundle and loses its ack; sidecar B commits its own; reopening A
+    must still settle A's committed bundle, not truncate it on B's token."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    dir_a = root / "a"
+    dir_b = root / "b"
+    # Sidecar A: item 1, acknowledgement lost after the commit.
+    src_a = FakeGitHubSource()
+    src_a.add_issue(issue(1, title="a", updated_at="2026-01-01T00:00:00Z"))
+    real_ack = sync_mod._acknowledge_sidecar_bundle
+
+    def lose_ack(handle, token):
+        raise OSError("acknowledgement lost")
+
+    sync_mod._acknowledge_sidecar_bundle = lose_ack
+    try:
+        try:
+            sync_repo(conn, src_a, REPO, jsonl_path=dir_a)
+        except OSError:
+            pass
+    finally:
+        sync_mod._acknowledge_sidecar_bundle = real_ack
+    # Sidecar B: item 2, completes fully under its own token slot.
+    src_b = FakeGitHubSource()
+    src_b.add_issue(issue(2, title="b", updated_at="2026-01-02T00:00:00Z"))
+    sync_repo(conn, src_b, REPO, jsonl_path=dir_b)
+    # Reopen A: settlement must preserve A's committed bundle.
+    src_a2 = FakeGitHubSource()
+    src_a2.add_issue(issue(1, title="a", updated_at="2026-01-01T00:00:00Z"))
+    sync_repo(conn, src_a2, REPO, jsonl_path=dir_a)
+    events_a = dir_a / "events.jsonl"
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events_a), REPO)
+        assert replay_db.execute(
+            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone() is not None, "A's committed bundle must survive B's token"
+    finally:
+        replay_db.close()
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_inband_sentinel_blocks_settlement() -> None:
+    """R15: an in-band sidecar-truncation-failed sentinel must stop a sidecar
+    sync before any append, exactly as the sibling marker does."""
+    td, conn = _open_store()
+    root = Path(td.name)
+    events_dir = root / "jsonl"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    (events_dir / "events.jsonl").write_text(
+        '{"recovery": "sidecar-truncation-failed", "offset": 0}\n', encoding="utf-8"
+    )
+    src = RecordingDetailSource()
+    src.add_issue(issue(1, title="one"))
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=events_dir)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an in-band sentinel must block a sidecar sync")
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_malformed_interior_blocks_settlement() -> None:
+    """R18: a malformed INTERIOR line must stop a sidecar sync before any append,
+    not be silently skipped."""
+    td, conn = _open_store()
+    root = Path(td.name)
+    events_dir = root / "jsonl"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    valid = (
+        '{"resource": "item_bundle", "payload": {"number": 1, "item": '
+        '{"number": 1, "updated_at": "2026-01-01T00:00:00Z", "title": "x", '
+        '"state": "open", "pull_request": null}, "children_complete": {}, '
+        '"gone": false}}'
+    )
+    (events_dir / "events.jsonl").write_text(
+        valid + "\n" + '{"resource": "item_bund' + "\n" + valid + "\n",
+        encoding="utf-8",
+    )
+    src = RecordingDetailSource()
+    src.add_issue(issue(1, title="one"))
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=events_dir)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("interior corruption must block a sidecar sync")
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_gone_fold_no_live_shell_without_verdict() -> None:
+    """SC-5: a 404 first-sighting folds the verdict into the ingest transaction.
+    A crash after the bundle flush but before the commit must leave no durable
+    live shell/watermark without a verdict, and the orphan gone bundle is
+    refused by replay."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    events_dir = root / "jsonl"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    list_raw = issue(1, title="gone", updated_at="2026-01-01T00:00:00Z")
+    real_write = sync_mod._write_gone_bundle
+
+    def write_then_crash(*args, **kwargs):
+        real_write(*args, **kwargs)
+        raise OSError("crash after bundle flush, before commit")
+
+    sync_mod._write_gone_bundle = write_then_crash
+    handle = (events_dir / "events.jsonl").open("a", encoding="utf-8")
+    try:
+        try:
+            sync_mod._ingest_and_mark_gone(
+                conn, REPO, list_raw, 1, 404,
+                include_patches=False, jsonl_handle=handle,
+                advance_watermark=True,
+            )
+        except OSError:
+            pass
+    finally:
+        sync_mod._write_gone_bundle = real_write
+        handle.close()
+    # No durable live shell without a verdict: the item must not exist.
+    assert conn.execute(
+        "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+    ).fetchone() is None, "a crashed 404 must not leave a live shell without verdict"
+    # The orphan gone bundle (flushed, unacked) is refused by replay.
+    events = events_dir / "events.jsonl"
+    try:
+        JsonlReplaySource(events)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("the orphan gone bundle must be refused")
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_u2028_title_round_trips() -> None:
+    """SC-7: a title containing U+2028 must survive record and replay unchanged.
+    The writer uses ensure_ascii=False, and replay must split on physical
+    newlines, not str.splitlines() (which also breaks at U+2028)."""
+    td, conn = _open_store()
+    root = Path(td.name)
+    events_dir = root / "jsonl"
+    title = "line\u2028break"
+    src = RecordingDetailSource()
+    src.add_issue(issue(1, title=title, updated_at="2026-01-01T00:00:00Z"))
+    sync_repo(conn, src, REPO, jsonl_path=events_dir)
+    events = events_dir / "events.jsonl"
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        got = replay_db.execute(
+            "SELECT title FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone()[0]
+        assert got == title, f"U+2028 title must round-trip: {got!r}"
+    finally:
+        replay_db.close()
+    conn.close()
+    td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -2175,6 +2348,11 @@ def test_skips_completed() -> None:
     _scenario_recovery_marker_blocks_sync()
     _scenario_token_overwrite_without_sidecar()
     _scenario_gone_bundle_orphan_refused()
+    _scenario_two_sidecars_preserve_committed_bundle()
+    _scenario_inband_sentinel_blocks_settlement()
+    _scenario_malformed_interior_blocks_settlement()
+    _scenario_gone_fold_no_live_shell_without_verdict()
+    _scenario_u2028_title_round_trips()
     _scenario_targeted_refresh_invalidates_memo()
     _scenario_torn_ordinal_persisted()
     _scenario_replay_fully_covered_cursor()
