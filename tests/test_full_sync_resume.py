@@ -4095,6 +4095,97 @@ def _scenario_two_writer_release_ordering_matches_commit_order() -> None:
     td.cleanup()
 
 
+def _scenario_empty_release_snapshot_replays_empty() -> None:
+    """R40/SC-15: an empty committed release snapshot is a deletion, not a
+    no-op. After a nonempty snapshot followed by a committed empty snapshot, the
+    database and replay must both have zero releases."""
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    src.releases = [{"id": 900, "tag_name": "v9", "author": {"login": "alice"},
+                     "body": "notes", "created_at": ts(1), "published_at": ts(2),
+                     "html_url": "https://x/r"}]
+    sync_repo(conn, src, REPO, jsonl_path=shared)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM releases WHERE repo = ? AND id = 900", (REPO,)
+    ).fetchone()[0] == 1, "the nonempty snapshot must commit"
+
+    # An ordinary sync whose source now returns NO releases commits an empty
+    # replacement: the database must drop release 900.
+    src.releases = []
+    sync_repo(conn, src, REPO, jsonl_path=shared)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM releases WHERE repo = ?", (REPO,)
+    ).fetchone()[0] == 0, "a committed empty snapshot must clear releases"
+
+    # Replay must reproduce the empty set, not resurrect release 900.
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        replayed = replay_db.execute(
+            "SELECT COUNT(*) FROM releases WHERE repo = ?", (REPO,)
+        ).fetchone()[0]
+        assert replayed == 0, (
+            "replay must reproduce a committed empty release snapshot"
+        )
+    finally:
+        replay_db.close()
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_mixed_legacy_new_release_order_preserved() -> None:
+    """R41: legacy release records and new-format snapshots share one file order.
+    A legacy record that follows an acknowledged snapshot must not be silently
+    discarded; replay applies events chronologically."""
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    owner = f"{REPO}\x1fdeadbeef"
+
+    def rel(rid, tag):
+        return {"id": rid, "tag_name": tag, "author": {"login": "alice"},
+                "body": "n", "created_at": ts(1), "published_at": ts(2),
+                "html_url": "https://x/r"}
+
+    # An acknowledged new-format snapshot (release 900) FOLLOWED by a legacy
+    # release record (release 901).
+    lines = [
+        json.dumps({"resource": "release_bundle",
+                    "payload": {"token": "tR41", "owner": owner,
+                                "releases": [rel(900, "v9")]}}),
+        json.dumps({"resource": "release_bundle_commit",
+                    "payload": {"token": "tR41"}}),
+        json.dumps({"resource": "release", "payload": {**rel(901, "v10"),
+                                                        "owner": owner}}),
+    ]
+    events.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    conn.close()
+
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        replayed = {r[0] for r in replay_db.execute(
+            "SELECT id FROM releases WHERE repo = ?", (REPO,))}
+        assert replayed == {900, 901}, (
+            "a legacy record after a snapshot must be applied in file order, "
+            f"not discarded: got {replayed}"
+        )
+    finally:
+        replay_db.close()
+    td.cleanup()
+
+
 def _scenario_mixed_live_gone_settlement_cost_is_bounded() -> None:
     """SC-12: a mixed live/gone targeted run must not rescan the recording per
     item. The gone path's acknowledgement updates the SAME validated state the
@@ -4339,5 +4430,7 @@ def test_skips_completed() -> None:
     _scenario_release_settlement_refusal_leaves_state_uncommitted()
     _scenario_release_transaction_failure_excludes_uncommitted_snapshot()
     _scenario_two_writer_release_ordering_matches_commit_order()
+    _scenario_empty_release_snapshot_replays_empty()
+    _scenario_mixed_legacy_new_release_order_preserved()
     _scenario_mixed_live_gone_settlement_cost_is_bounded()
     _scenario_bulk_omitted_payload_drop_consumed()

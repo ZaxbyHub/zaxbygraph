@@ -89,10 +89,13 @@ class JsonlReplaySource:
         observations: dict[int, list[dict]] = {}
         last_identity: dict[int, bytes] = {}
         releases: dict[object, dict] = {}
-        # Release snapshots are tokenized bundles too (issue #229 R38): collect
-        # each with its token and apply it only once its release_bundle_commit
-        # acknowledges it, so an uncommitted snapshot is never replayed.
-        release_bundles: list[tuple[object, list]] = []
+        # Release events are collected in FILE ORDER and applied in one
+        # chronological sequence after the scan (issue #229 R38/R41): a legacy
+        # "release" record accumulates, a tokenized "release_bundle" replaces the
+        # set once its release_bundle_commit acknowledges it. Sharing one ordered
+        # list keeps a legacy record that follows a snapshot from being silently
+        # discarded, and an uncommitted snapshot is never replayed.
+        release_events: list[tuple] = []
         release_acked: set[str] = set()
         # Commit-token protocol (issue #229): each item_bundle carries the token
         # bound to it in the same SQLite transaction; a post-commit
@@ -190,7 +193,7 @@ class JsonlReplaySource:
                 rel_owner = rel.pop("owner", None)
                 if isinstance(rel_owner, str) and "\x1f" in rel_owner:
                     owner_repos.add(rel_owner.split("\x1f", 1)[0])
-                releases[payload.get("id")] = rel
+                release_events.append(("legacy", rel))
             elif resource == "release_bundle" and isinstance(payload, dict):
                 # A release snapshot is a tokenized bundle (issue #229 R38):
                 # collect it with its token; it is applied only once its
@@ -203,7 +206,7 @@ class JsonlReplaySource:
                     owner_repos.add(rel_owner.split("\x1f", 1)[0])
                 rels = payload.get("releases")
                 if isinstance(rels, list):
-                    release_bundles.append((payload.get("token"), rels))
+                    release_events.append(("bundle", payload.get("token"), rels))
             elif resource == "release_bundle_commit" and isinstance(payload, dict):
                 tok = payload.get("token")
                 if isinstance(tok, str):
@@ -220,12 +223,18 @@ class JsonlReplaySource:
                     "sidecar has an unacknowledged item_bundle "
                     "(orphaned before its commit)"
                 )
-        # Apply the release snapshots in append order. Each ACKED bundle is a
-        # full replace of the release set (matching replace_releases), so the
-        # last acked bundle wins and an unacked one is excluded — an uncommitted
-        # release transaction never produces replayable release records (issue
-        # #229 R38). A tokenless (legacy) bundle is accepted.
-        for tok, rels in release_bundles:
+        # Apply the release events in FILE ORDER (issue #229 R38/R41). A legacy
+        # record accumulates; an ACKED bundle is a full replace of the release
+        # set (matching replace_releases), so the last acked bundle wins and an
+        # unacked one is excluded — an uncommitted release transaction never
+        # produces replayable release records. A tokenless (legacy) bundle is
+        # accepted. Sharing one ordered sequence keeps a legacy record that
+        # follows a snapshot from being silently discarded.
+        for ev in release_events:
+            if ev[0] == "legacy":
+                releases[ev[1].get("id")] = ev[1]
+                continue
+            _, tok, rels = ev
             if tok is not None and tok not in release_acked:
                 continue
             releases.clear()

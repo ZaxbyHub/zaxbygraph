@@ -4142,8 +4142,16 @@ def sync_repo(
             _require_sidecar_handle_matches(jsonl_handle, jsonl_path)
             if jsonl_path is not None:
                 _settle_sidecar(conn, jsonl_path, repo)
+            # Record EVERY committed full release replacement, including an
+            # EMPTY one: replace_releases deletes the repository's releases even
+            # for an empty list, so an empty snapshot is a deletion replay must
+            # reproduce, not a no-op (issue #229 R40/SC-15). A targeted refresh
+            # (numbers is not None) never re-drains the listing and must not
+            # publish an empty replacement.
             _release_token = (
-                uuid.uuid4().hex if (jsonl_handle is not None and releases) else None
+                uuid.uuid4().hex
+                if (jsonl_handle is not None and numbers is None)
+                else None
             )
             if _release_token is not None:
                 _write_release_bundle(
