@@ -3273,6 +3273,125 @@ def _scenario_gone_append_settles_orphan() -> None:
     td.cleanup()
 
 
+def _scenario_sidecar_settles_oversized_orphan() -> None:
+    """R30/SC-4: settlement must find an unresolved bundle LARGER than any
+    bounded scan window, not just one that fits a tail chunk. Writer A leaves an
+    oversized orphaned bundle after B's open settlement; B's next item must
+    settle (truncate) it rather than append behind it."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+
+    # Writer B's open settlement captures a baseline size (first size probe).
+    # Writer A then appends an OVERSIZED orphaned bundle (a single JSON line far
+    # beyond any 64 KiB window), observed as growth by the next size probe.
+    real_size = sync_mod._sidecar_file_size
+    size_calls = [0]
+    big_body = "x" * 200_000
+
+    def psize(jp):
+        size_calls[0] += 1
+        if size_calls[0] == 2:
+            with events.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "resource": "item_bundle",
+                    "payload": {"number": 99, "token": "orphanBig",
+                                "item": {"number": 99, "body": big_body},
+                                "owner": sync_mod._sidecar_owner(conn, REPO)},
+                }) + "\n")
+                fh.flush()
+        return real_size(jp)
+
+    sync_mod._sidecar_file_size = psize
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=shared)
+    finally:
+        sync_mod._sidecar_file_size = real_size
+
+    text = events.read_text(encoding="utf-8")
+    assert '"orphanBig"' not in text, (
+        "settlement must find an oversized unresolved bundle, not just a tail chunk"
+    )
+    assert conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 1, (
+        "B's own item must still be ingested"
+    )
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_sidecar_size_race_settles_concurrent_orphan() -> None:
+    """SC-12/R32: the post-append size baseline must be sampled UNDER the lock,
+    so a concurrent writer's orphan appended after this writer's item is not
+    absorbed as 'already seen'. Writer A appends an orphan at B's first lock
+    release; B's next item must settle it rather than append behind it."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    src.add_issue(issue(2, title="two", updated_at=ts(20)))
+
+    real_lock = sync_mod._sidecar_write_lock
+    releases = [0]
+
+    class _Wrapped:
+        def __init__(self, cm):
+            self._cm = cm
+
+        def __enter__(self):
+            return self._cm.__enter__()
+
+        def __exit__(self, *exc):
+            result = self._cm.__exit__(*exc)
+            releases[0] += 1
+            if releases[0] == 2:
+                # Writer A appends an orphan at B's first ITEM lock release
+                # (after B committed item 1 and sampled its post-append baseline
+                # under the lock). B's item 2 must settle it, not append behind it.
+                with events.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "resource": "item_bundle",
+                        "payload": {"number": 99, "token": "orphanA",
+                                    "item": {"number": 99},
+                                    "owner": sync_mod._sidecar_owner(conn, REPO)},
+                    }) + "\n")
+                    fh.flush()
+            return result
+
+    def patched_lock(handle):
+        return _Wrapped(real_lock(handle))
+
+    sync_mod._sidecar_write_lock = patched_lock
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=shared)
+    finally:
+        sync_mod._sidecar_write_lock = real_lock
+
+    text = events.read_text(encoding="utf-8")
+    assert '"orphanA"' not in text, (
+        "B must settle A's orphan appended at B's lock release, not append behind it"
+    )
+    assert conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 2, (
+        "both of B's items must still be ingested"
+    )
+    conn.close()
+    td.cleanup()
+
+
 def _scenario_settlement_cost_is_linear() -> None:
     """SC-12: per-item sidecar settlement must not rescan the whole recording
     for every item. Total settlement work over a recorded full sync grows
@@ -3288,7 +3407,6 @@ def _scenario_settlement_cost_is_linear() -> None:
             src.add_issue(issue(i, title=f"t{i}", updated_at=ts(1000 + i)))
         scanned = [0]
         real_full = sync_mod._settle_sidecar
-        real_tail = sync_mod._settle_sidecar_tail
 
         def wrap_full(c, jp, r):
             try:
@@ -3297,23 +3415,11 @@ def _scenario_settlement_cost_is_linear() -> None:
                 pass
             return real_full(c, jp, r)
 
-        def wrap_tail(c, jp, r):
-            try:
-                scanned[0] += min(
-                    (jp / "events.jsonl").stat().st_size,
-                    sync_mod._TAIL_SCAN_BYTES,
-                )
-            except OSError:
-                pass
-            return real_tail(c, jp, r)
-
         sync_mod._settle_sidecar = wrap_full
-        sync_mod._settle_sidecar_tail = wrap_tail
         try:
             sync_repo(conn, src, REPO, jsonl_path=shared)
         finally:
             sync_mod._settle_sidecar = real_full
-            sync_mod._settle_sidecar_tail = real_tail
         stored = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
         conn.close()
         td.cleanup()
@@ -3454,4 +3560,6 @@ def test_skips_completed() -> None:
     _scenario_outer_rollback_fault_preserves_original()
     _scenario_gone_append_settles_orphan()
     _scenario_settlement_cost_is_linear()
+    _scenario_sidecar_settles_oversized_orphan()
+    _scenario_sidecar_size_race_settles_concurrent_orphan()
     _scenario_bulk_omitted_payload_drop_consumed()

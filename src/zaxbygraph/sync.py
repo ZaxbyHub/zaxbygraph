@@ -1902,11 +1902,11 @@ def _retry_torn_pending(
         try:
             # Settle any unresolved tail from another writer UNDER the lock
             # before appending, so an already-open writer cannot bury an
-            # unacknowledged bundle (R30/SC-4). Cheap tail-only settlement
-            # (SC-12); the full validation ran at open. A sidecar-less run has
-            # nothing to settle.
+            # unacknowledged bundle (R30/SC-4). Full settlement finds an
+            # unresolved bundle of any size. A sidecar-less run has nothing to
+            # settle.
             if jsonl_path is not None:
-                _settle_sidecar_tail(conn, jsonl_path, repo)
+                _settle_sidecar(conn, jsonl_path, repo)
             conn.execute("BEGIN IMMEDIATE")
             ingest_partial = change_tracking.run_tracked(conn, lambda: ingest_item(
                 conn, repo, row,
@@ -2492,104 +2492,18 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
         fh.truncate()
 
 
-_TAIL_SCAN_BYTES = 1 << 16
-
-
-def _settle_sidecar_tail(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> None:
-    """Cheap tail-only settlement for the per-item append path (issue #229
-    SC-12).
-
-    The full validation in _settle_sidecar rescans the whole recording, which
-    is quadratic when run before every item of a long sync. The only bundle
-    that can be unresolved is the TAIL, so this scans just the last chunk for
-    the final item_bundle and any commits after it, then applies the same
-    re-ack / truncate / refuse logic. The whole-file malformed-interior and
-    in-band-sentinel checks stay in _settle_sidecar, which runs at open.
-    """
-    events = jsonl_path / "events.jsonl"
-    if not events.exists():
-        return
-    marker = _sidecar_recovery_marker(jsonl_path)
-    if marker.exists():
-        raise ValueError(
-            "sidecar has an unresolved truncation recovery obligation"
-        )
-    _recover_torn_tail(events)
-    committed_token = get_meta(conn, _sidecar_token_key(repo, jsonl_path))
-    current_owner = _sidecar_owner(conn, repo)
-    size = events.stat().st_size
-    chunk_start = max(0, size - _TAIL_SCAN_BYTES)
-    with events.open("rb") as fh:
-        fh.seek(chunk_start)
-        data = fh.read()
-    # When the chunk does not start at a line boundary, drop the leading
-    # partial line so offsets stay exact.
-    base = chunk_start
-    if chunk_start > 0:
-        nl = data.find(b"\n")
-        if nl == -1:
-            data = b""
-        else:
-            data = data[nl + 1:]
-            base = chunk_start + nl + 1
-    last_token: str | None = None
-    last_owner: str | None = None
-    last_start: int | None = None
-    acked: set[str] = set()
-    off = base
-    for raw in data.split(b"\n"):
-        line = raw.strip()
-        if not line:
-            off += len(raw) + 1
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            off += len(raw) + 1
-            continue
-        if record.get("recovery") == "sidecar-truncation-failed":
-            raise ValueError(
-                "sidecar has an unresolved truncation recovery obligation"
-            )
-        resource = record.get("resource")
-        payload = record.get("payload")
-        if resource == "item_bundle" and isinstance(payload, dict):
-            tok = payload.get("token")
-            if isinstance(tok, str):
-                last_token = tok
-                last_owner = payload.get("owner")
-                last_start = off
-        elif resource == "item_bundle_commit" and isinstance(payload, dict):
-            tok = payload.get("token")
-            if isinstance(tok, str):
-                acked.add(tok)
-        off += len(raw) + 1
-    if last_token is None or last_token in acked:
-        return
-    if last_owner != current_owner:
-        raise ValueError(
-            "sidecar has an unresolved item_bundle owned by another writer"
-        )
-    if committed_token is not None and committed_token == last_token:
-        with events.open("a", encoding="utf-8") as fh:
-            _write_jsonl(fh, "item_bundle_commit", {"token": last_token})
-        return
-    with events.open("r+", encoding="utf-8") as fh:
-        fh.seek(last_start)
-        fh.truncate()
-
-
 def _settle_sidecar_for_handle(
     conn: sqlite3.Connection, jsonl_handle: TextIO | None, repo: str
 ) -> None:
     """Settle the sidecar tail for a writer that only holds the append handle
     (the gone/release paths): derive the sidecar directory from the handle and
-    run the cheap tail settlement under the caller's write lock."""
+    run full settlement under the caller's write lock, so an unresolved bundle
+    of any size is found (R30)."""
     if jsonl_handle is None:
         return
     sidecar_dir = _sidecar_dir_of(jsonl_handle)
     if sidecar_dir is not None:
-        _settle_sidecar_tail(conn, sidecar_dir, repo)
+        _settle_sidecar(conn, sidecar_dir, repo)
 
 
 def _sidecar_file_size(jsonl_path: Path | None) -> int | None:
@@ -3130,7 +3044,11 @@ def sync_repo(
             # (issue #229 SC-4).
             with _sidecar_write_lock(jsonl_handle):
                 _settle_sidecar(conn, jsonl_path, repo)
-            _sidecar_seen = _sidecar_file_size(jsonl_path)
+                # Capture the baseline size UNDER THE LOCK so a concurrent
+                # writer cannot grow the recording in the gap between settlement
+                # and the baseline capture and have that growth absorbed as
+                # "already seen" (issue #229 SC-12/R32).
+                _sidecar_seen = _sidecar_file_size(jsonl_path)
         # Pending retry (issue #66 AC5): numbers an earlier run could not
         # resolve are refreshed first, through the exact-number seam, so
         # the advancing watermark can never seal them.
@@ -3632,13 +3550,15 @@ def sync_repo(
                             # bundle behind its own (R30/SC-4). Fail-closed: a
                             # settlement fault propagates and the finally below
                             # still releases the lock. A sidecar-less run has
-                            # nothing to settle. Cheap tail-only settlement
-                            # (SC-12), skipped when the recording has not grown
-                            # since this writer last settled or appended, so a
-                            # single writer does O(1) work per item.
+                            # nothing to settle. Settlement is SKIPPED only when
+                            # the recording has not grown since this writer last
+                            # settled or appended UNDER THE LOCK (SC-12), so a
+                            # single writer does O(1) work per item; any growth
+                            # is settled in full, which finds an unresolved
+                            # bundle of any size (R30).
                             if jsonl_path is not None:
                                 if _sidecar_file_size(jsonl_path) != _sidecar_seen:
-                                    _settle_sidecar_tail(conn, jsonl_path, repo)
+                                    _settle_sidecar(conn, jsonl_path, repo)
                             conn.execute("BEGIN IMMEDIATE")
                             partial_observation = change_tracking.run_tracked(conn, lambda: ingest_item(
                                 conn,
@@ -3891,13 +3811,16 @@ def sync_repo(
                         try:
                             if jsonl_handle is not None:
                                 _acknowledge_sidecar_bundle(jsonl_handle, _sidecar_token)
+                            # Record the post-append size UNDER THE LOCK, before
+                            # release, so the next item's settlement is skipped
+                            # only when no other writer grew the recording after
+                            # this capture (issue #229 SC-12/R32). Sampling it
+                            # after release would let another writer's append in
+                            # the gap be absorbed as "already seen".
+                            if jsonl_path is not None:
+                                _sidecar_seen = _sidecar_file_size(jsonl_path)
                         finally:
                             _sidecar_lock.__exit__(None, None, None)
-                        # Record the post-append size so the next item's
-                        # settlement is skipped unless another writer grew the
-                        # recording (issue #229 SC-12).
-                        if jsonl_path is not None:
-                            _sidecar_seen = _sidecar_file_size(jsonl_path)
                         if target_numbers is not None:
                             target_observed.add(number)
                             target_unavailable.discard(number)
@@ -4070,9 +3993,9 @@ def sync_repo(
             # Settle any unresolved tail from another writer UNDER the lock
             # before appending releases, so a committed release is never buried
             # behind (or truncated with) another writer's orphan (R30/SC-4).
-            # Cheap tail-only settlement (SC-12).
+            # Full settlement finds an unresolved bundle of any size.
             if jsonl_path is not None:
-                _settle_sidecar_tail(conn, jsonl_path, repo)
+                _settle_sidecar(conn, jsonl_path, repo)
             for rec in releases:
                 _write_jsonl(
                     jsonl_handle, "release",
