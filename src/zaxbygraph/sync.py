@@ -1199,11 +1199,15 @@ def _resolve_children(
 
 
 def _mark_gone(
-    conn: sqlite3.Connection, repo: str, number: int, verdict: str, note: str
+    conn: sqlite3.Connection, repo: str, number: int, verdict: str, note: str,
+    *, sidecar_token: str | None = None,
 ) -> None:
     """Record a deletion verdict in place (issue #5 AC5): items.state changes,
     the row stays (edges pointing at it survive), and a fetch_log trail names
-    the verdict with a null http_status (no fetch happened on this row)."""
+    the verdict with a null http_status (no fetch happened on this row).
+    `sidecar_token` binds a flushed gone bundle to this commit (issue #229
+    SC-5): the token is stored in the SAME transaction, so a crash before the
+    commit leaves the bundle unacknowledged and replay refuses it."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         def mark() -> None:
@@ -1222,6 +1226,8 @@ def _mark_gone(
             )
         record_unavailable_connections(conn, repo, number)
         log_fetch(conn, repo, "item", str(number), note=f"marked {verdict}: {note}", status=None)
+        if sidecar_token is not None:
+            set_meta(conn, _sidecar_token_key(repo), sidecar_token)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -1272,11 +1278,14 @@ def _write_gone_bundle(
     list_raw: dict | None,
     gone_note: str,
     verdict: str = "deleted",
+    token: str | None = None,
 ) -> None:
     """Record a deletion in the sidecar so replay reproduces the final state
     (PR #37 review: every real deletion shape must reach the replay). A
     deletion with no recoverable payload (item never stored) has nothing to
-    resurrect and gets no record."""
+    resurrect and gets no record. `token` binds the bundle to the mark's commit
+    (issue #229 SC-5) so a crash before the mark cannot leave replay deleting an
+    item the store still holds live."""
     if list_raw is None:
         return
     _write_jsonl(
@@ -1284,6 +1293,7 @@ def _write_gone_bundle(
         "item_bundle",
         {
             "number": number,
+            "token": token,
             "item": list_raw,
             "pull": None,
             "issue_comments": [],
@@ -1332,6 +1342,8 @@ def _ingest_and_mark_gone(
         (repo, number),
     ).fetchone() is not None
     gone_note = note or f"GitHub returned HTTP {exc_status} while fetching item data"
+    # Bind the gone bundle to the mark's commit by a token (issue #229 SC-5).
+    _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
     if not exists:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1348,7 +1360,7 @@ def _ingest_and_mark_gone(
         except BaseException:
             conn.rollback()
             raise
-        _write_gone_bundle(jsonl_handle, number, list_raw, gone_note)
+        _write_gone_bundle(jsonl_handle, number, list_raw, gone_note, token=_gone_token)
         ingested_here = 1
     else:
         ingested_here = 0
@@ -1367,8 +1379,10 @@ def _ingest_and_mark_gone(
         # An already-stored deletion must reach the sidecar too, or replay
         # resurrects the deleted item (PR #37 review): the listing payload in
         # hand IS the item's last recorded list payload.
-        _write_gone_bundle(jsonl_handle, number, list_raw, gone_note)
-    _mark_gone(conn, repo, number, verdict, gone_note)
+        _write_gone_bundle(jsonl_handle, number, list_raw, gone_note, token=_gone_token)
+    _mark_gone(conn, repo, number, verdict, gone_note, sidecar_token=_gone_token)
+    if jsonl_handle is not None:
+        _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
     return ingested_here
 
 
@@ -1504,10 +1518,14 @@ def _numbered_payloads(
                 # The recorded reason carries the REAL status the source
                 # reported — never a hardcoded one (issue #23 review).
                 gone_note = f"GitHub returned HTTP {status} while fetching item data"
+                _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
                 _write_gone_bundle(
-                    jsonl_handle, n, _stored_list_raw(conn, repo, n), gone_note
+                    jsonl_handle, n, _stored_list_raw(conn, repo, n), gone_note,
+                    token=_gone_token,
                 )
-                _mark_gone(conn, repo, n, "deleted", gone_note)
+                _mark_gone(conn, repo, n, "deleted", gone_note, sidecar_token=_gone_token)
+                if jsonl_handle is not None:
+                    _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
             elif exists:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
@@ -1571,10 +1589,14 @@ def _numbered_payloads(
         ).fetchone() is not None
         if exists and not malformed_seen:
             gone_note = "absent from the full listing during a requested refresh"
+            _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
             _write_gone_bundle(
-                jsonl_handle, n, _stored_list_raw(conn, repo, n), gone_note
+                jsonl_handle, n, _stored_list_raw(conn, repo, n), gone_note,
+                token=_gone_token,
             )
-            _mark_gone(conn, repo, n, "deleted", gone_note)
+            _mark_gone(conn, repo, n, "deleted", gone_note, sidecar_token=_gone_token)
+            if jsonl_handle is not None:
+                _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
             state["target_unavailable"].add(n)
         elif exists:
             conn.execute("BEGIN IMMEDIATE")
@@ -1732,13 +1754,19 @@ def _retry_torn_pending(
                 )
                 stored = _stored_list_raw(conn, repo, n)
                 if stored is not None:
+                    _gone_token = (
+                        uuid.uuid4().hex if jsonl_handle is not None else None
+                    )
                     _write_gone_bundle(
                         jsonl_handle, n, stored, gone_note,
                         "deleted" if status == 404 else "transferred",
+                        token=_gone_token,
                     )
                     _mark_gone(conn, repo, n,
                                "deleted" if status == 404 else "transferred",
-                               gone_note)
+                               gone_note, sidecar_token=_gone_token)
+                    if jsonl_handle is not None:
+                        _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
                 else:
                     conn.execute("BEGIN IMMEDIATE")
                     try:
@@ -1849,17 +1877,20 @@ def _retry_torn_pending(
             # The append-mode TextIOWrapper accepts its tell() cookie as a
             # truncate size, so rollback removes only this flushed bundle.
             _bundle_offset = jsonl_handle.tell() if jsonl_handle is not None else None
-            _sidecar_token = uuid.uuid4().hex
-            _write_item_bundle(
-                jsonl_handle, n, row, pull_raw,
-                issue_comments, review_comments, reviews, files, timeline,
-                links, links_incomplete, pr_commits, children_complete,
-                include_patches=include_patches,
-                token=_sidecar_token,
-            )
-            # Bind the commit token in the SAME transaction as the ingest, so it
-            # commits (or rolls back) with the item (issue #229).
-            set_meta(conn, _sidecar_token_key(repo), _sidecar_token)
+            _sidecar_token = uuid.uuid4().hex if jsonl_handle is not None else None
+            if jsonl_handle is not None:
+                _write_item_bundle(
+                    jsonl_handle, n, row, pull_raw,
+                    issue_comments, review_comments, reviews, files, timeline,
+                    links, links_incomplete, pr_commits, children_complete,
+                    include_patches=include_patches,
+                    token=_sidecar_token,
+                )
+                # Bind the commit token in the SAME transaction as the ingest, so
+                # it commits (or rolls back) with the item (issue #229). Only a
+                # sidecar run writes a token, so a sidecar-less run never
+                # overwrites the evidence an outstanding sidecar needs (R21).
+                set_meta(conn, _sidecar_token_key(repo), _sidecar_token)
             # Issue #229 SC-3: clear the torn debt in the SAME transaction as
             # the resolved item, so an interrupt cannot leave a committed item
             # whose pending row still forces a redundant re-fetch next run.
@@ -1869,7 +1900,6 @@ def _retry_torn_pending(
                 (repo, n),
             )
             conn.commit()
-            _acknowledge_sidecar_bundle(jsonl_handle, _sidecar_token)
         except BaseException:
             conn.rollback()
             if jsonl_handle is not None and _bundle_offset is not None:
@@ -1888,6 +1918,10 @@ def _retry_torn_pending(
                         if jsonl_path is not None:
                             _record_sidecar_recovery(jsonl_path, _bundle_offset)
             raise
+        # Post-commit acknowledgement: OUTSIDE the rollback path, so a failed ack
+        # never truncates an already-committed bundle (R13). Settlement re-acks.
+        if jsonl_handle is not None:
+            _acknowledge_sidecar_bundle(jsonl_handle, _sidecar_token)
         # A resolved torn item is as stored as any listing-ingested item,
         # so it records the same replayable bundle (PR #76 review PRR-011:
         # without it events.jsonl omits a row the store contains and replay
@@ -2013,12 +2047,17 @@ def _deletion_pass(
         # Oracle deletions must reach the sidecar too, or replay resurrects
         # the deleted item (PR #37 review): the stored payload is the item's
         # last recorded list payload. The verdict travels with the bundle so
-        # replay reproduces 'transferred' as well as 'deleted'.
+        # replay reproduces 'transferred' as well as 'deleted'. The bundle is
+        # bound to the mark's commit by a token (issue #229 SC-5), so a crash
+        # before the mark leaves it unacknowledged and replay refuses it.
+        _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
         _write_gone_bundle(
             jsonl_handle, number, _stored_list_raw(conn, repo, number), gone_note,
-            verdict=verdict,
+            verdict=verdict, token=_gone_token,
         )
-        _mark_gone(conn, repo, number, verdict, gone_note)
+        _mark_gone(conn, repo, number, verdict, gone_note, sidecar_token=_gone_token)
+        if jsonl_handle is not None:
+            _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
     clear_pending(conn, repo, reason="deletion")
 
 
@@ -2108,6 +2147,14 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
     events = jsonl_path / "events.jsonl"
     if not events.exists():
         return
+    # A durable recovery obligation written when truncation AND the in-band
+    # sentinel both failed (R15): refuse to append to an unresolved sidecar at
+    # every open, not only in replay, so the obligation cannot be buried.
+    marker = _sidecar_recovery_marker(jsonl_path)
+    if marker.exists():
+        raise ValueError(
+            "sidecar has an unresolved truncation recovery obligation"
+        )
     _recover_torn_tail(events)
     committed_token = get_meta(conn, _sidecar_token_key(repo))
     last_token: str | None = None
@@ -3277,21 +3324,24 @@ def sync_repo(
                             # This is the last JSONL write before commit; the
                             # append-mode TextIOWrapper can truncate to its cookie.
                             _bundle_offset = jsonl_handle.tell() if jsonl_handle is not None else None
-                            _sidecar_token = uuid.uuid4().hex
-                            _write_item_bundle(
-                                jsonl_handle, number, list_raw, pull_raw,
-                                issue_comments, review_comments, reviews, files,
-                                timeline, links, links_incomplete, pr_commits,
-                                children_complete, include_patches=include_patches,
-                                token=_sidecar_token,
-                            )
-                            # Bind the commit token in the SAME transaction as the
-                            # ingest, so it commits (or rolls back) with the item
-                            # (issue #229): the committed meta token is the
-                            # authority replay and reopen-recovery consult.
-                            set_meta(conn, _sidecar_token_key(repo), _sidecar_token)
+                            _sidecar_token = uuid.uuid4().hex if jsonl_handle is not None else None
+                            if jsonl_handle is not None:
+                                _write_item_bundle(
+                                    jsonl_handle, number, list_raw, pull_raw,
+                                    issue_comments, review_comments, reviews, files,
+                                    timeline, links, links_incomplete, pr_commits,
+                                    children_complete, include_patches=include_patches,
+                                    token=_sidecar_token,
+                                )
+                                # Bind the commit token in the SAME transaction as
+                                # the ingest, so it commits (or rolls back) with the
+                                # item (issue #229): the committed meta token is the
+                                # authority replay and reopen-recovery consult. Only
+                                # a sidecar run writes a token, so a sidecar-less run
+                                # never overwrites the evidence an outstanding sidecar
+                                # needs to settle (R21).
+                                set_meta(conn, _sidecar_token_key(repo), _sidecar_token)
                             conn.commit()
-                            _acknowledge_sidecar_bundle(jsonl_handle, _sidecar_token)
                         except BaseException:
                             conn.rollback()
                             if jsonl_handle is not None and _bundle_offset is not None:
@@ -3313,6 +3363,12 @@ def sync_repo(
                                                 jsonl_path, _bundle_offset
                                             )
                             raise
+                        # Post-commit acknowledgement: OUTSIDE the rollback path, so
+                        # a failed ack never truncates an already-committed bundle
+                        # (R13). The bundle and its token are durable; settlement
+                        # re-appends the lost acknowledgement on the next open.
+                        if jsonl_handle is not None:
+                            _acknowledge_sidecar_bundle(jsonl_handle, _sidecar_token)
                         if target_numbers is not None:
                             target_observed.add(number)
                             target_unavailable.discard(number)

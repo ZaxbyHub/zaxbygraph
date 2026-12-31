@@ -96,46 +96,59 @@ class JsonlReplaySource:
         recovery_marker = self._path.parent / "events.jsonl.recovery"
         if recovery_marker.exists():
             raise ValueError("sidecar has an unresolved truncation recovery obligation")
-        with self._path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
+        text = self._path.read_text(encoding="utf-8")
+        ends_with_newline = text.endswith("\n")
+        lines = text.splitlines()
+        for idx, raw in enumerate(lines):
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                # Only a demonstrably incomplete FINAL record is a torn write
+                # (R18): tolerate it. Any other malformed line is interior
+                # corruption and must fail closed, not be silently dropped.
+                if idx == len(lines) - 1 and not ends_with_newline:
                     continue
+                raise ValueError(
+                    "sidecar has a malformed record that is not an incomplete tail"
+                )
+            resource = record.get("resource")
+            payload = record.get("payload")
+            if record.get("recovery") == "sidecar-truncation-failed":
+                raise ValueError("sidecar has an unresolved truncation recovery obligation")
+            elif resource == "item_bundle" and isinstance(payload, dict):
                 try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    # A torn final write is an incomplete record, not a committed
-                    # observation; skip it instead of crashing replay (R18).
+                    number = int(payload.get("number"))
+                except (TypeError, ValueError):
                     continue
-                resource = record.get("resource")
-                payload = record.get("payload")
-                if record.get("recovery") == "sidecar-truncation-failed":
-                    raise ValueError("sidecar has an unresolved truncation recovery obligation")
-                elif resource == "item_bundle" and isinstance(payload, dict):
-                    try:
-                        number = int(payload.get("number"))
-                    except (TypeError, ValueError):
-                        continue
-                    if not isinstance(payload.get("children_complete"), dict):
-                        payload = {
-                            **payload,
-                            "children_complete": _absent_completeness(),
-                        }
-                    identity = _bundle_identity(
-                        {k: v for k, v in payload.items() if k != "token"}
-                    )
-                    if last_identity.get(number) == identity:
-                        continue
-                    last_identity[number] = identity
-                    observations.setdefault(number, []).append(payload)
-                    token = payload.get("token")
-                    last_bundle_token = token if isinstance(token, str) else None
-                elif resource == "item_bundle_commit" and isinstance(payload, dict):
-                    token = payload.get("token")
-                    if isinstance(token, str):
-                        acked_tokens.add(token)
-                elif resource == "release" and isinstance(payload, dict):
-                    releases[payload.get("id")] = payload
+                if not isinstance(payload.get("children_complete"), dict):
+                    payload = {
+                        **payload,
+                        "children_complete": _absent_completeness(),
+                    }
+                token = payload.get("token")
+                if isinstance(token, str):
+                    # Track EVERY tokenized bundle's token, not just the
+                    # deduplicated one, so an unacknowledged duplicate of an
+                    # earlier observation cannot hide the unresolved tail (R20).
+                    # Never reset to None: a later tokenless (legacy) bundle must
+                    # not clear the last tokenized token.
+                    last_bundle_token = token
+                identity = _bundle_identity(
+                    {k: v for k, v in payload.items() if k != "token"}
+                )
+                if last_identity.get(number) == identity:
+                    continue
+                last_identity[number] = identity
+                observations.setdefault(number, []).append(payload)
+            elif resource == "item_bundle_commit" and isinstance(payload, dict):
+                token = payload.get("token")
+                if isinstance(token, str):
+                    acked_tokens.add(token)
+            elif resource == "release" and isinstance(payload, dict):
+                releases[payload.get("id")] = payload
         # A trailing bundle whose token was never acknowledged is an orphan the
         # committed store never had (issue #229): refuse rather than replay it.
         # A legacy sidecar (token None) predates the protocol and is accepted.

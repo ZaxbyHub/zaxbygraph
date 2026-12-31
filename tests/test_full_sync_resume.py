@@ -1907,6 +1907,230 @@ def _scenario_sidecar_partial_line_tolerated() -> None:
     td.cleanup()
 
 
+def _scenario_ack_failure_preserves_committed_bundle() -> None:
+    """R13/SC-1: a post-commit acknowledgement that RAISES must not truncate the
+    committed bundle. The bundle and item stay durable; settlement re-acks."""
+    import json
+
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    events_dir = root / "jsonl"
+    src = RecordingDetailSource()
+    src.add_issue(issue(1, title="one"))
+    real_ack = sync_mod._acknowledge_sidecar_bundle
+
+    def fail_ack(handle, token):
+        raise OSError("forced acknowledgement write failure")
+
+    sync_mod._acknowledge_sidecar_bundle = fail_ack
+    try:
+        try:
+            sync_repo(conn, src, REPO, jsonl_path=events_dir)
+        except OSError as exc:
+            assert "acknowledgement" in str(exc), f"unexpected failure: {exc}"
+        else:
+            raise AssertionError("armed acknowledgement must raise")
+    finally:
+        sync_mod._acknowledge_sidecar_bundle = real_ack
+    # The item and its bundle are committed; only the ack is missing.
+    assert conn.execute(
+        "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+    ).fetchone() is not None, "the item must survive a failed acknowledgement"
+    events = events_dir / "events.jsonl"
+    # Reopen settles the tail: the committed token matches, so the ack is
+    # re-appended and replay accepts the bundle.
+    sync_repo(conn, src, REPO, jsonl_path=events_dir)
+    records = [json.loads(l) for l in events.read_text(encoding="utf-8").splitlines()]
+    assert any(r.get("resource") == "item_bundle_commit" for r in records), (
+        "settlement must re-append the lost acknowledgement"
+    )
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        assert replay_db.execute(
+            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone() is not None, "the committed bundle must replay"
+    finally:
+        replay_db.close()
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_unacked_duplicate_is_refused() -> None:
+    """R20: an unacknowledged bundle identical to a preceding acknowledged one
+    must not be hidden by deduplication — replay refuses the unresolved tail."""
+    import json
+
+    td, conn = _open_store()
+    conn.close()
+    events = Path(td.name) / "events.jsonl"
+    bundle = {"resource": "item_bundle", "payload": {
+        "number": 1, "token": "T1",
+        "item": {"number": 1, "updated_at": "2026-01-01T00:00:00Z",
+                 "title": "x", "state": "open", "pull_request": None},
+        "children_complete": {}, "gone": False}}
+    dup = {"resource": "item_bundle", "payload": {**bundle["payload"], "token": "T2"}}
+    events.write_text(
+        json.dumps(bundle) + "\n"
+        + json.dumps({"resource": "item_bundle_commit",
+                      "payload": {"token": "T1"}}) + "\n"
+        + json.dumps(dup) + "\n",
+        encoding="utf-8",
+    )
+    try:
+        JsonlReplaySource(events)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unacknowledged duplicate must be refused")
+    td.cleanup()
+
+
+def _scenario_interior_corruption_rejected() -> None:
+    """R18: a malformed INTERIOR line is corruption, not a torn tail — replay
+    must fail closed instead of silently dropping the observation."""
+    import json
+
+    td, conn = _open_store()
+    conn.close()
+    events = Path(td.name) / "events.jsonl"
+    valid = json.dumps({"resource": "item_bundle", "payload": {
+        "number": 1,
+        "item": {"number": 1, "updated_at": "2026-01-01T00:00:00Z",
+                 "title": "x", "state": "open", "pull_request": None},
+        "children_complete": {}, "gone": False}})
+    events.write_text(
+        valid + "\n" + '{"resource": "item_bund' + "\n" + valid + "\n",
+        encoding="utf-8",
+    )
+    try:
+        JsonlReplaySource(events)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("interior corruption must be rejected")
+    td.cleanup()
+
+
+def _scenario_recovery_marker_blocks_sync() -> None:
+    """R15: a durable sibling recovery marker must stop a sidecar sync before any
+    append, not only in replay."""
+    td, conn = _open_store()
+    root = Path(td.name)
+    events_dir = root / "jsonl"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    (events_dir / "events.jsonl").write_text("", encoding="utf-8")
+    (events_dir / "events.jsonl.recovery").write_text(
+        '{"recovery": "sidecar-truncation-failed", "offset": 0}\n', encoding="utf-8"
+    )
+    src = RecordingDetailSource()
+    src.add_issue(issue(1, title="one"))
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=events_dir)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a recovery marker must block a sidecar sync")
+    conn.close()
+    td.cleanup()
+
+
+def _scenario_token_overwrite_without_sidecar() -> None:
+    """R21/SC-4: a sidecar-less run must not overwrite the commit token an
+    outstanding sidecar needs. Kill after commit before ack, run a sidecar-less
+    sync, then reopen the original sidecar: the committed bundle is preserved."""
+    import os
+    import subprocess
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    conn.close()
+    db_path = root / "history.db"
+    events_dir = root / "jsonl"
+    child = "\n".join((
+        "import os, sys",
+        "from pathlib import Path",
+        "from zaxbygraph.db import connect, init_schema",
+        "from zaxbygraph.sync import sync_repo",
+        "from fixtures import REPO, FakeGitHubSource, issue",
+        "db, events = Path(sys.argv[1]), Path(sys.argv[2])",
+        "conn = connect(db)",
+        "init_schema(conn)",
+        "src = FakeGitHubSource()",
+        "src.add_issue(issue(1, title='committed', updated_at='2026-01-01T00:00:00Z'))",
+        "import zaxbygraph.sync as sm",
+        "def die_before_ack(*args, **kwargs):",
+        "    os._exit(72)",
+        "sm._acknowledge_sidecar_bundle = die_before_ack",
+        "sync_repo(conn, src, REPO, jsonl_path=events)",
+    ))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(_REPO_ROOT / "src"), str(_REPO_ROOT / "tests")]
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", child, str(db_path), str(events_dir)],
+        cwd=_REPO_ROOT, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert completed.returncode == 72, (
+        f"child must die after commit before ack: {completed.returncode}: {completed.stderr}"
+    )
+    # A sidecar-less run must not overwrite the outstanding token.
+    conn2 = connect(db_path)
+    try:
+        src2 = FakeGitHubSource()
+        src2.add_issue(issue(2, title="other", updated_at="2026-01-02T00:00:00Z"))
+        sync_repo(conn2, src2, REPO)
+    finally:
+        conn2.close()
+    # Reopen the original sidecar: settlement preserves the committed bundle.
+    conn3 = connect(db_path)
+    try:
+        src3 = FakeGitHubSource()
+        src3.add_issue(issue(1, title="committed", updated_at="2026-01-01T00:00:00Z"))
+        sync_repo(conn3, src3, REPO, jsonl_path=events_dir)
+    finally:
+        conn3.close()
+    events = events_dir / "events.jsonl"
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        assert replay_db.execute(
+            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone() is not None, "the committed bundle must be preserved"
+    finally:
+        replay_db.close()
+    td.cleanup()
+
+
+def _scenario_gone_bundle_orphan_refused() -> None:
+    """SC-5: a tokenized gone bundle with no ack (a crash between the bundle
+    flush and the DB mark) is refused by replay, so it cannot delete an item the
+    store still holds live."""
+    import json
+
+    td, conn = _open_store()
+    conn.close()
+    events = Path(td.name) / "events.jsonl"
+    gone = {"resource": "item_bundle", "payload": {
+        "number": 1, "token": "G1",
+        "item": {"number": 1, "updated_at": "2026-01-01T00:00:00Z",
+                 "title": "x", "state": "open", "pull_request": None},
+        "children_complete": {}, "gone": True, "gone_verdict": "deleted"}}
+    events.write_text(json.dumps(gone) + "\n", encoding="utf-8")
+    try:
+        JsonlReplaySource(events)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an orphan gone bundle must be refused")
+    td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -1945,6 +2169,12 @@ def test_skips_completed() -> None:
     _scenario_sidecar_truncation_failure_is_ineligible()
     _scenario_sidecar_double_failure_marker()
     _scenario_sidecar_partial_line_tolerated()
+    _scenario_ack_failure_preserves_committed_bundle()
+    _scenario_unacked_duplicate_is_refused()
+    _scenario_interior_corruption_rejected()
+    _scenario_recovery_marker_blocks_sync()
+    _scenario_token_overwrite_without_sidecar()
+    _scenario_gone_bundle_orphan_refused()
     _scenario_targeted_refresh_invalidates_memo()
     _scenario_torn_ordinal_persisted()
     _scenario_replay_fully_covered_cursor()
