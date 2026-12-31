@@ -42,6 +42,7 @@ jobs:
           tests/test_seams_extended.py
           tests/test_mcp_server.py
           tests/test_cursor_grammar.py
+          tests/test_cli_contract_gaps.py
           tests/test_triage_bounds.py
           tests/test_hint_fallback.py
           tests/test_as_of_current_fields.py
