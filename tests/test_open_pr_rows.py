@@ -77,7 +77,7 @@ def test_fields() -> None:
         assert not missing, f"missing fields: {missing}"
 
         assert row["draft"] is True
-        assert "created_at" in row
+        assert row["created_at"] == "2026-01-01T10:00:00Z"
         assert "closes_keyword" in row
         reported_closes = json.dumps(row["closes"], ensure_ascii=False)
         keyword_closes = json.dumps(row["closes_keyword"], ensure_ascii=False)
@@ -95,17 +95,13 @@ def test_latest_review() -> None:
 
         assert "latest_reviews" in row, "missing field: latest_reviews"
         latest = row["latest_reviews"]
-        assert isinstance(latest, (dict, list)), (
-            f"unexpected latest_reviews: {latest!r}"
-        )
+        assert isinstance(latest, list), latest
         assert len(latest) == 2, f"expected one latest review per reviewer: {latest!r}"
-        rendered = json.dumps(latest, ensure_ascii=False)
-        assert "bob" in rendered
-        assert "carol" in rendered
-        assert "APPROVED" in rendered
-        assert "2026-01-03T10:00:00Z" in rendered
-        assert "CHANGES_REQUESTED" not in rendered
-        assert "2026-01-02T10:00:00Z" not in rendered
+        by_author = {review["author"]: (review["state"], review["submitted_at"]) for review in latest}
+        assert by_author == {
+            "bob": ("APPROVED", "2026-01-03T10:00:00Z"),
+            "carol": ("COMMENTED", "2026-01-02T12:00:00Z"),
+        }
 
 
 _CHECKS = (test_fields, test_latest_review)

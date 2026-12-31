@@ -65,17 +65,13 @@ def test_as_of_omits_undated_status_from_untouched_item() -> None:
         db_path = Path(tmp) / "history.db"
         _build_status_store(db_path)
 
-        payload = _run_cli(
-            db_path,
-            "triage",
-            "--include-gated",
-            "--limit",
-            "20",
-            "--top-k",
-            "20",
-            "--as-of",
-            _AS_OF,
-        )
+        triage_args = ("triage", "--include-gated", "--limit", "20", "--top-k", "20")
+        current_rows = _run_cli(db_path, *triage_args)["data"]["rows"]
+        current = next(row for row in current_rows if row["number"] == 401)
+        assert current["issue_status"]["name"] == _OLDER_STATUS_NAME, current
+        assert current["issue_status"]["category"] == _OLDER_STATUS_CATEGORY, current
+
+        payload = _run_cli(db_path, *triage_args, "--as-of", _AS_OF)
         data = payload["data"]
         rows = data["rows"]
         assert any(row.get("number") == 401 for row in rows), (

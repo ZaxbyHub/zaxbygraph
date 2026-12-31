@@ -297,7 +297,7 @@ def _project(row: Any, fields: list[str]) -> Any:
 #: whose list is that command's row stream for --fields projection and
 #: --format jsonl. Commands whose data is already a bare list (open, churn,
 #: multi-number item) need no selector; payloads without an entry here keep
-#: their existing paths (single-number item stays a byte-identical object,
+#: their existing paths (single-number item stays an object with current fields,
 #: sql keeps its {columns, rows} projection).
 _LIST_KEY_BY_COMMAND = {
     "search": "items",
@@ -1736,8 +1736,8 @@ def cmd_item(args: argparse.Namespace) -> int:
         numbers = list(getattr(args, "number") or [])
         exclude_bots = bool(getattr(args, "no_bots", False))
         if len(numbers) <= 1:
-            # Single number: the historical object payload, byte-identical to
-            # the pre-v8 shape when neither evidence-history flag is passed.
+            # Single number: return the historical object payload when neither
+            # evidence-history flag is passed (including current issue fields).
             number = numbers[0] if numbers else None
             if at is not None:
                 data = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)

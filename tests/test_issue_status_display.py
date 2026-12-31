@@ -67,6 +67,21 @@ def _visible_json(payload) -> str:
     return json.dumps(without_raw_json(payload), ensure_ascii=False)
 
 
+def _assert_row_status_wording(label: str, payload: dict, number: int, expected: str) -> None:
+    pending = [payload]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if value.get("number") == number:
+                rendered = _visible_json(value).casefold()
+                assert expected in rendered, f"{label} item {number} did not say {expected!r}"
+                return
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    raise AssertionError(f"{label} did not contain item {number}")
+
+
 def _assert_status_words(label: str, payload: dict) -> None:
     rendered = _visible_json(payload)
     assert _STATUS_NAME in rendered, f"{label} did not show the status name"
@@ -105,9 +120,11 @@ def test_status_is_visible_on_cli_surfaces() -> None:
         )
         for label, payload in (("open", opened), ("triage", triaged)):
             _assert_status_words(label, payload)
-            rendered = _visible_json(payload).casefold()
-            assert "no status" in rendered, f"{label} did not say 'no status'"
-            assert "not observed" in rendered, f"{label} did not say 'not observed'"
+            for number, state in _STATUS_ITEMS:
+                if state == "present":
+                    continue
+                expected = "no status" if state == "null" else "not observed"
+                _assert_row_status_wording(label, payload, number, expected)
 
         for number, state in _STATUS_ITEMS:
             payload = _run_cli(db_path, "brief", str(number))
