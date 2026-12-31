@@ -296,7 +296,7 @@ Every command accepts:
 | `--rows objects\|array`, `--limit N` | `sql` only: row shape (objects by default) and row cap (default 200). |
 | `--max-body-chars N` | `item` only: truncate bodies to N chars and mark them `truncated: true`. `0` is the explicit uncapped override (the default 20 KiB body bound does not apply); a negative value is a usage error. The MCP `get_item` `max_body_chars` argument follows the same contract. |
 | `--max-comments K` | `item` only: cap the comment list to K entries (first, last, and maintainer comments preferred, survivors chronological) and report `comments_omitted`. Maintainer means the repo owner's login. |
-| `--no-bots` | `item`, `search`, `brief`: drop bot-authored rows in the query, before ranking, counting, or pagination, and report `bots_omitted`. `item` filters only the requested item's comments and reviews (the item itself is always returned); `search` also drops bot-authored items; `brief` also drops bot-authored linked PRs, and drops a bot-ranked analog AFTER ranking (a bot analog in the top slot leaves the packet analog-less rather than promoting the runner-up). The MCP twins take `exclude_bots`. |
+| `--no-bots` | `item`, `search`, `brief`: drop bot-authored rows in the query, before ranking, counting, or pagination, and report `bots_omitted`. `item` filters only the requested item's comments and reviews (the item itself is always returned); `search` also drops bot-authored items; `brief` also drops bot-authored linked PRs, and drops a bot-ranked analog AFTER ranking (a bot analog in the top slot leaves the packet analog-less rather than promoting the runner-up). With `item --history` or `item --as-of`, it also filters comment and review versions and withholds deleted-child text. The history views report withheld deleted comments and reviews in `deleted_histories_omitted`. The MCP twins take `exclude_bots`. |
 | `--offset N` | `search` only: walk the deduplicated strict-first stream from item N (issue #72 AC5). |
 | `--max-age D` | Reads: when the store is older than D seconds (or `Ns`/`Nm`/`Nh`/`Nd`), run one locked incremental sync first - waiting for a concurrent writer and re-checking before writing (pass `--wait-timeout SECONDS` to bound the lock wait) - and report `freshness.refreshed: true` when the store was refreshed during this invocation, by this process or by the writer it waited for. A failed refresh answers the sync error, never a stale payload. The refresh keeps the store's own patch retention and fetches from the store's recorded fetch source (issue #48: `sync_state.fetch_source`, stamped whenever a run explicitly states a source — `--source rest` or the refresh honoring the stored value; a `sync` that did not state a source never rewrites it, so a store deliberately kept on `--source rest` never profile-drifts). Both refresh settings are re-read under the sync lock, so a concurrent writer's changes are honored, never reverted. Without the flag reads never write. Accepted on the standard reads, the derived tier, and `schema`; absent from `sql`, `where`, the export/doctor writers, and `mcp` by design, and inert under `--repo ''` (a sync needs a repo to scope to). |
 
@@ -1011,6 +1011,20 @@ with `code: bad_as_of`. On pre-v8 stores neither flag fabricates history:
 `--history` returns an empty `revisions` list, and `--as-of` returns the
 current text unevaluated by any window — both carry `history_note` (and the
 pre-v8 `--as-of` payload has no `absent_entities` key).
+
+`--as-of T` also undoes a closure or merge dated after T. A timestamp equal
+to T still counts. GitHub can report the closure and merge in separate
+responses. A later merge does not erase a closure recorded at or before T.
+If a later reopen erased `closed_at`, the item can appear open even if it
+was closed at T. Check `as_of_basis` for these limits and the fields that
+still describe the current item, including labels, milestone and files.
+
+With `--no-bots`, both history views filter comment and review versions
+using the live author. A deleted child has no live row to establish its
+author, so its text is withheld. `deleted_histories_omitted` counts distinct
+deleted comments and reviews, once each across all versions for `--history`
+or only when a version covers T for `--as-of`. `bots_omitted` continues to
+count excluded live rows. A live row with a null author stays visible.
 
 ### `related` — neighborhood
 

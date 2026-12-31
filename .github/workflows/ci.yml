@@ -49,6 +49,9 @@ jobs:
           tests/test_blocker_unknown_total.py
           tests/test_overlap_blocker_controls.py
           tests/test_hint_fallback.py
+          tests/test_as_of_current_fields.py
+          tests/test_as_of_no_bots.py
+          tests/test_historical_item_controls.py
           tests/test_token_canonicalization.py
           tests/test_device_names_extended.py
           tests/test_db_uri_open.py::test_authorizer_denies_fts3_tokenizer
