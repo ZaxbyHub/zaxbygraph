@@ -211,6 +211,73 @@ class StatusPrecedenceTests(unittest.TestCase):
             f" status 410, got {gql_ctx.exception.status!r} for {text!r}",
         )
 
+    def test_statusless_detail_failure_preserves_existing_availability(self) -> None:
+        """Unconfirmed missing-status hints cannot make a stored item unavailable."""
+        cases = (
+            (404, "gh: request for issue 404 failed unexpectedly"),
+            (410, "gh: request for issue 410 failed unexpectedly"),
+            (403, "gh: lookup not found"),  # Item #403, with no HTTP status in the text.
+        )
+        for number, stderr_text in cases:
+            with self.subTest(stderr=stderr_text), tempfile.TemporaryDirectory() as td:
+                conn = connect(Path(td) / "history.db")
+                try:
+                    init_schema(conn)
+                    initial = FakeGitHubSource()
+                    record = issue(number, title="existing item", comments=1)
+                    initial.add_issue(record)
+                    sync_repo(conn, initial, REPO)
+                    before = conn.execute(
+                        "SELECT state, state_reason FROM items WHERE repo = ? AND number = ?",
+                        (REPO, number),
+                    ).fetchone()
+                    self.assertIsNotNone(before)
+                    self.assertEqual(before["state"], "open")
+                    source = _GoneSource(stderr_text)
+                    source.add_issue(record)
+                    failure = None
+                    try:
+                        sync_repo(conn, source, REPO, force=True)
+                    except (SyncError, GitHubError) as exc:
+                        failure = exc
+                    after = conn.execute(
+                        "SELECT state, state_reason FROM items WHERE repo = ? AND number = ?",
+                        (REPO, number),
+                    ).fetchone()
+                    last_error = conn.execute(
+                        "SELECT last_error FROM sync_state WHERE repo = ?", (REPO,)
+                    ).fetchone()["last_error"]
+                    self.assertIsNotNone(after)
+                    self.assertEqual(
+                        tuple(after), tuple(before),
+                        "statusless detail failure changed existing item availability",
+                    )
+                    self.assertIsNotNone(failure, "statusless detail failure must be reported")
+                    self.assertIn(stderr_text, str(failure))
+                    self.assertIsNotNone(last_error)
+                    self.assertIn(stderr_text, last_error)
+                finally:
+                    conn.close()
+
+    def test_true_item_410_marks_the_named_item_deleted(self) -> None:
+        """A confirmed HTTP 410 still marks the item unavailable."""
+        with tempfile.TemporaryDirectory() as td:
+            conn = connect(Path(td) / "history.db")
+            try:
+                init_schema(conn)
+                source = _GoneSource("gh: item 403 is gone (HTTP 410)")
+                source.add_issue(issue(403, title="a transferred issue", comments=1))
+                sync_repo(conn, source, REPO)
+                row = conn.execute(
+                    "SELECT state, state_reason FROM items WHERE repo = ? AND number = ?",
+                    (REPO, 403),
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row["state"], "deleted")
+                self.assertIn("HTTP 410", row["state_reason"])
+            finally:
+                conn.close()
+
     def test_true_item_404_marks_the_named_item_deleted(self) -> None:
         """A real per-item 404 for item 403 marks item 403 deleted - the
         stored state, not an error attribute."""
