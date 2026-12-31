@@ -1904,9 +1904,13 @@ def _retry_torn_pending(
             # before appending, so an already-open writer cannot bury an
             # unacknowledged bundle (R30/SC-4). Full settlement finds an
             # unresolved bundle of any size. A sidecar-less run has nothing to
-            # settle.
+            # settle. The bounded helper verifies the open append handle against
+            # the path here too, so a torn retry that settles by path while
+            # writing through a handle refuses a replaced recording (R36/SC-4).
             if jsonl_path is not None:
-                _settle_sidecar_bounded(conn, jsonl_path, repo)
+                _settle_sidecar_bounded(
+                    conn, jsonl_path, repo, handle=jsonl_handle
+                )
             conn.execute("BEGIN IMMEDIATE")
             ingest_partial = change_tracking.run_tracked(conn, lambda: ingest_item(
                 conn, repo, row,
@@ -2159,7 +2163,14 @@ def _deletion_pass(
     _gone_sidecar_dir = _sidecar_dir_of(jsonl_handle)
     with _sidecar_write_lock(jsonl_handle):
         if jsonl_handle is not None and _gone_sidecar_dir is not None:
-            _settle_sidecar_bounded(conn, _gone_sidecar_dir, repo)
+            # Pass the handle so the bounded helper verifies it against the path
+            # before settling: the deletion pass settles by path while writing
+            # gone bundles through a handle, so it must refuse a replaced
+            # recording rather than commit deletions to a file no longer at the
+            # path (R36/SC-4).
+            _settle_sidecar_bounded(
+                conn, _gone_sidecar_dir, repo, handle=jsonl_handle
+            )
         for number, verdict in sorted(clean.items()):
             gone_note = "reported by source deletion check after a completed full listing"
             # Oracle deletions must reach the sidecar too, or replay resurrects
@@ -2522,20 +2533,22 @@ def _sidecar_recording_identity(jsonl_path: Path | None):
 
 def _sidecar_handle_matches_path(handle: TextIO | None, jsonl_path: Path | None) -> bool:
     """True when the open append handle and the sidecar path identify the SAME
-    recording (issue #229 R36/SC-4). On a filesystem that permits replacing an
-    open file, the path can be repointed under a live handle: settlement and the
-    settled cache stat the PATH, while the bundle and acknowledgement are
-    written through the HANDLE. Without this check the item, watermark and memo
-    can commit while their bundle lands in a file no longer reachable as
-    events.jsonl. An unverifiable pair (no sidecar, or a stat that fails) is
-    treated as matching so a sidecar-less run is never blocked."""
+    recording (issue #229 R36/SC-4/R37). On a filesystem that permits replacing
+    or unlinking an open file, the path can be repointed under a live handle:
+    settlement and the settled cache stat the PATH, while the bundle and
+    acknowledgement are written through the HANDLE. Without this check the item,
+    watermark and memo can commit while their bundle lands in a file no longer
+    reachable as events.jsonl. A sidecar-less pair (no handle or no path) is
+    trivially matching so a sidecar-less run is never blocked; but a REAL handle
+    whose path cannot be stat'd (events.jsonl unlinked or replaced) must NOT
+    match — that is exactly the divergence this check exists to catch (R37)."""
     if handle is None or jsonl_path is None:
         return True
     try:
         hst = os.fstat(handle.fileno())
         pst = (jsonl_path / "events.jsonl").stat()
     except OSError:
-        return True
+        return False
     return (hst.st_ino, hst.st_dev) == (pst.st_ino, pst.st_dev)
 
 
@@ -2550,17 +2563,30 @@ def _sidecar_note_settled(jsonl_path: Path | None) -> None:
 
 
 def _settle_sidecar_bounded(
-    conn: sqlite3.Connection, jsonl_path: Path, repo: str
+    conn: sqlite3.Connection, jsonl_path: Path, repo: str,
+    handle: TextIO | None = None,
 ) -> None:
     """Settle the sidecar tail under the caller's write lock, skipping the full
     scan only when the recording identity is unchanged since the last
     settle/append for this directory. The recovery marker is a SEPARATE file and
     is checked independently (R33). Bounds repeated settlement work for batches
     of appends (R34) and is not fooled by a same-size rewrite or replacement
-    (R35), while keeping the verify-under-the-lock rule."""
+    (R35), while keeping the verify-under-the-lock rule. When the caller also
+    holds the open append handle, the handle is verified against the path HERE,
+    before any settle or append, so every path that settles by path while
+    writing through a handle (item, torn retry, gone helper, deletion pass)
+    refuses a replaced/unlinked recording instead of committing to a file no
+    longer at the path (issue #229 R36/SC-4/R37)."""
     if _sidecar_recovery_marker(jsonl_path).exists():
         raise ValueError(
             "sidecar has an unresolved truncation recovery obligation"
+        )
+    # The file verified under the lock must be the file that receives this
+    # bundle: refuse before the caller's transaction commits when the path was
+    # replaced or unlinked under the open append handle (R36/SC-4/R37).
+    if handle is not None and not _sidecar_handle_matches_path(handle, jsonl_path):
+        raise ValueError(
+            "sidecar recording was replaced under the open append handle"
         )
     identity = _sidecar_recording_identity(jsonl_path)
     if identity is not None and identity == _SIDECAR_SETTLED.get(jsonl_path):
@@ -2580,7 +2606,10 @@ def _settle_sidecar_for_handle(
         return
     sidecar_dir = _sidecar_dir_of(jsonl_handle)
     if sidecar_dir is not None:
-        _settle_sidecar_bounded(conn, sidecar_dir, repo)
+        # Pass the handle so the bounded helper verifies it against the path
+        # before settling: a gone append that settles by path while writing
+        # through a handle must refuse a replaced recording (R36/SC-4).
+        _settle_sidecar_bounded(conn, sidecar_dir, repo, handle=jsonl_handle)
 
 
 def _sidecar_file_size(jsonl_path: Path | None) -> int | None:
@@ -3627,20 +3656,13 @@ def sync_repo(
                             # (SC-12/R34), so a mixed live/gone listing does not
                             # rescan after every gone bundle.
                             if jsonl_path is not None:
-                                # The file verified under the lock must be the
-                                # file that receives this bundle: if the path was
-                                # replaced under the open append handle, refuse
-                                # before the item transaction commits rather than
-                                # commit to a recording no longer at the path
-                                # (issue #229 R36/SC-4).
-                                if not _sidecar_handle_matches_path(
-                                    jsonl_handle, jsonl_path
-                                ):
-                                    raise ValueError(
-                                        "sidecar recording was replaced under the "
-                                        "open append handle"
-                                    )
-                                _settle_sidecar_bounded(conn, jsonl_path, repo)
+                                # The bounded helper verifies the open append
+                                # handle against the path under the lock and
+                                # refuses a replaced/unlinked recording before
+                                # the item transaction commits (R36/SC-4/R37).
+                                _settle_sidecar_bounded(
+                                    conn, jsonl_path, repo, handle=jsonl_handle
+                                )
                             conn.execute("BEGIN IMMEDIATE")
                             partial_observation = change_tracking.run_tracked(conn, lambda: ingest_item(
                                 conn,
@@ -4071,8 +4093,17 @@ def sync_repo(
             # Settle any unresolved tail from another writer UNDER the lock
             # before appending releases, so a committed release is never buried
             # behind (or truncated with) another writer's orphan (R30/SC-4).
-            # Full settlement finds an unresolved bundle of any size.
+            # Full settlement finds an unresolved bundle of any size. The file
+            # verified under the lock must be the file that receives these
+            # release records: refuse when the path was replaced or unlinked
+            # under the open append handle rather than append to a recording no
+            # longer at the path (R36/SC-4/R37).
             if jsonl_path is not None:
+                if not _sidecar_handle_matches_path(jsonl_handle, jsonl_path):
+                    raise ValueError(
+                        "sidecar recording was replaced under the open append "
+                        "handle"
+                    )
                 _settle_sidecar(conn, jsonl_path, repo)
             for rec in releases:
                 _write_jsonl(

@@ -3608,11 +3608,14 @@ def _scenario_sidecar_same_size_rewrite_settles_orphan() -> None:
 
 
 def _scenario_sidecar_replaced_under_open_handle_refused() -> None:
-    """R36/SC-4: the file verified under the lock must be the file that receives
-    the bundle and acknowledgement. If events.jsonl is replaced while a writer
-    holds its append handle, the path-based settlement and the handle can point
-    at different recordings; the item path must refuse before commit (or keep
-    the committed bundle visible in the sidecar the path names)."""
+    """R36/SC-4/R37: the file verified under the lock must be the file that
+    receives the bundle and acknowledgement. If events.jsonl is replaced or
+    unlinked while a writer holds its append handle, the path-based settlement
+    and the handle can point at different recordings; every settle-by-path
+    writer must refuse before commit rather than commit to a recording no longer
+    at the path. The replacement here is CLEAN (a valid owner-tagged bundle
+    settlement would accept), so settlement cannot reject it independently —
+    only the handle/path check can catch the divergence (SC-14)."""
     from zaxbygraph import sync as sync_mod
 
     td, conn = _open_store()
@@ -3624,10 +3627,13 @@ def _scenario_sidecar_replaced_under_open_handle_refused() -> None:
     other = shared / "other.jsonl"
     other.write_text("", encoding="utf-8")
 
-    # The identity check must distinguish a handle over one recording from a
-    # path naming another, and agree when they are the same recording.
+    # Unit: the identity check must distinguish a handle over one recording from
+    # a path naming another, agree when they are the same recording, and refuse
+    # a REAL handle whose path has no stat-able events.jsonl (R37 fail-closed).
     h_other = other.open("a", encoding="utf-8")
     h_events = events.open("a", encoding="utf-8")
+    empty_dir = root / "empty"
+    empty_dir.mkdir()  # a sidecar directory with NO events.jsonl
     try:
         assert not sync_mod._sidecar_handle_matches_path(h_other, shared), (
             "a handle over other.jsonl must not match a path naming events.jsonl"
@@ -3635,32 +3641,65 @@ def _scenario_sidecar_replaced_under_open_handle_refused() -> None:
         assert sync_mod._sidecar_handle_matches_path(h_events, shared), (
             "a handle over events.jsonl must match a path naming events.jsonl"
         )
+        assert not sync_mod._sidecar_handle_matches_path(h_events, empty_dir), (
+            "a real handle whose path cannot be stat'd must not match (R37)"
+        )
     finally:
         h_other.close()
         h_events.close()
 
+    # Direct: the bounded helper must refuse a divergent append handle even when
+    # called outside sync_repo. This proves the guard is load-bearing on EVERY
+    # path that routes through it (item, torn retry, gone helper, deletion pass)
+    # on every platform, independent of whether the filesystem lets us replace an
+    # open file (SC-14).
+    h_div = other.open("a", encoding="utf-8")
+    try:
+        raised_direct = None
+        try:
+            sync_mod._settle_sidecar_bounded(conn, shared, REPO, handle=h_div)
+        except ValueError as exc:
+            raised_direct = exc
+        assert raised_direct is not None, (
+            "the bounded helper must refuse a divergent append handle"
+        )
+    finally:
+        h_div.close()
+
     # End-to-end: replace events.jsonl while the append handle is open, then let
-    # the next item commit. The item must be refused, or its bundle must be
-    # present in the sidecar the path names.
+    # the next item commit. The item must be refused, OR committed AND its bundle
+    # present in the sidecar the path names. A clean replacement means settlement
+    # would accept it, so a pass-without-refusal without the bundle visible proves
+    # the handle check never ran (SC-14).
     src = FakeGitHubSource()
     src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    owner = sync_mod._sidecar_owner(conn, REPO)
+    clean = json.dumps({
+        "resource": "item_bundle",
+        "payload": {"number": 99, "token": "cleanR36",
+                    "item": {"number": 99}, "owner": owner},
+    }).encode("utf-8") + b"\n"
     real_bounded = sync_mod._settle_sidecar_bounded
     swapped = [False]
 
-    def pbounded(c, jp, r):
+    def pbounded(c, jp, r, handle=None):
         if not swapped[0]:
             swapped[0] = True
             staged = jp / "events.jsonl.staged"
-            staged.write_bytes(
-                b'{"resource": "item_bundle", "payload": {"number": 99, '
-                b'"token": "replX", "item": {"number": 99}}}\n'
-            )
+            staged.write_bytes(clean)
             try:
                 os.replace(staged, jp / "events.jsonl")
             except OSError:
-                pass  # platform blocks replacing an open file; the unit check above
-                      # still proves the identity divergence is detected
-        return real_bounded(c, jp, r)
+                # Windows blocks replacing an open file; move the open file aside
+                # and create a fresh recording at the path so the handle and the
+                # path still diverge. If even that fails, the unit checks above
+                # still prove the identity divergence is detected.
+                try:
+                    os.rename(jp / "events.jsonl", jp / "events.jsonl.old")
+                    (jp / "events.jsonl").write_bytes(clean)
+                except OSError:
+                    pass
+        return real_bounded(c, jp, r, handle=handle)
 
     sync_mod._settle_sidecar_bounded = pbounded
     raised = None
@@ -3672,8 +3711,12 @@ def _scenario_sidecar_replaced_under_open_handle_refused() -> None:
         sync_mod._settle_sidecar_bounded = real_bounded
 
     text = events.read_text(encoding="utf-8")
-    assert raised is not None or '"number": 1' in text, (
-        "a replaced sidecar must refuse the item or keep its bundle visible"
+    item1_committed = conn.execute(
+        "SELECT COUNT(*) FROM items WHERE repo = ? AND number = 1", (REPO,)
+    ).fetchone()[0] == 1
+    assert raised is not None or (item1_committed and '"number": 1' in text), (
+        "a replaced sidecar must refuse the item, or commit it AND keep its "
+        "bundle visible in the sidecar the path names"
     )
     conn.close()
     td.cleanup()
