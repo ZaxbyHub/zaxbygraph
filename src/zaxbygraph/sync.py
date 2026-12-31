@@ -2255,6 +2255,14 @@ def _sidecar_token_key(repo: str, sidecar_dir: Path) -> str:
     return f"sidecar_commit_token:{repo}:{Path(sidecar_dir).resolve()}"
 
 
+def _sidecar_release_token_key(repo: str, sidecar_dir: Path) -> str:
+    # The release snapshot's commit token (issue #229 R38/SC-4), keyed exactly
+    # like the item token so two sidecars for one repo never share a slot. It
+    # commits (or rolls back) in the SAME transaction as the releases, and
+    # settlement re-acknowledges a committed-but-unacked release tail.
+    return f"sidecar_release_commit_token:{repo}:{Path(sidecar_dir).resolve()}"
+
+
 def _sidecar_dir_of(handle: TextIO | None) -> Path | None:
     """The sidecar directory an append-mode events.jsonl handle writes into."""
     return Path(handle.name).parent if handle is not None else None
@@ -2444,10 +2452,16 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
         )
     _recover_torn_tail(events)
     committed_token = get_meta(conn, _sidecar_token_key(repo, jsonl_path))
+    committed_release_token = get_meta(
+        conn, _sidecar_release_token_key(repo, jsonl_path)
+    )
     current_owner = _sidecar_owner(conn, repo)
     last_token: str | None = None
     last_owner: str | None = None
     last_start = 0
+    # "item" or "release": which tokenized record is the trailing bundle, so the
+    # re-acknowledgement writes the matching commit resource (issue #229 R38).
+    last_kind: str | None = None
     acked: set[str] = set()
     with events.open("r", encoding="utf-8") as fh:
         while True:
@@ -2482,7 +2496,22 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
                     last_token = tok
                     last_owner = payload.get("owner")
                     last_start = start
+                    last_kind = "item"
             elif resource == "item_bundle_commit" and isinstance(payload, dict):
+                tok = payload.get("token")
+                if isinstance(tok, str):
+                    acked.add(tok)
+            elif resource == "release_bundle" and isinstance(payload, dict):
+                # The release snapshot is a tokenized bundle too (issue #229
+                # R38): the trailing record can be a release whose transaction
+                # never committed, so settlement must settle it like an item.
+                tok = payload.get("token")
+                if isinstance(tok, str):
+                    last_token = tok
+                    last_owner = payload.get("owner")
+                    last_start = start
+                    last_kind = "release"
+            elif resource == "release_bundle_commit" and isinstance(payload, dict):
                 tok = payload.get("token")
                 if isinstance(tok, str):
                     acked.add(tok)
@@ -2497,12 +2526,16 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
     # is refused too: fail closed.
     if last_owner != current_owner:
         raise ValueError(
-            "sidecar has an unresolved item_bundle owned by another writer"
+            f"sidecar has an unresolved {last_kind}_bundle owned by another writer"
         )
-    if committed_token is not None and committed_token == last_token:
+    committed = committed_token if last_kind == "item" else committed_release_token
+    if committed is not None and committed == last_token:
         # Committed but un-acked: re-append the acknowledgement.
+        commit_resource = (
+            "item_bundle_commit" if last_kind == "item" else "release_bundle_commit"
+        )
         with events.open("a", encoding="utf-8") as fh:
-            _write_jsonl(fh, "item_bundle_commit", {"token": last_token})
+            _write_jsonl(fh, commit_resource, {"token": last_token})
         return
     # Orphaned by a crash before the commit: truncate the tail bundle back.
     with events.open("r+", encoding="utf-8") as fh:
@@ -2719,6 +2752,30 @@ def _write_item_bundle(
             # database wrote is never mistaken for an orphan.
             "owner": owner,
         },
+    )
+
+
+def _write_release_bundle(
+    handle: TextIO | None, releases: list[dict], *,
+    token: str | None = None, owner: str | None = None,
+) -> None:
+    """One replayable release_bundle: the WHOLE release snapshot as a single
+    atomic record, commit-bound by token (issue #229 R38/SC-4).
+
+    A single _write_jsonl call means a torn write can only leave an incomplete
+    final line, never a partial multi-release snapshot. The token is bound in
+    the SAME SQLite transaction as the releases and acknowledged by a
+    post-commit release_bundle_commit, so replay imports the snapshot only once
+    its transaction committed, and settlement can re-ack or truncate a tail the
+    store never committed. The owner stamp is recording metadata for replay's
+    mixed-repository check; the release dicts themselves carry no owner, so a
+    replayed releases.raw_json reproduces the original GitHub payload (SC-9)."""
+    if handle is None:
+        return
+    _write_jsonl(
+        handle,
+        "release_bundle",
+        {"token": token, "owner": owner, "releases": releases},
     )
 
 
@@ -4070,53 +4127,75 @@ def sync_repo(
             # the source observed (GraphQLSource tracks it per page query).
             rate_window = _source_budget_floor(source)
 
-        # Publish the release records to the sidecar UNDER the lock BEFORE the
-        # release transaction commits, validating the active handle AND settling
-        # any unresolved tail at the protected write boundary, so a binding or
-        # settlement refusal leaves the release/finish state uncommitted rather
-        # than committed-but-absent from the visible recording (R36/SC-4). The
-        # owner stamp is recording metadata for replay's mixed-repository check;
-        # replay strips it before storage so it never enters releases.raw_json
-        # (SC-9).
+        # Publish the release snapshot to the sidecar UNDER the lock and hold
+        # the lock across the release transaction, so publication and commit
+        # are serialized per writer (issue #229 R36/SC-4/R38/R39). One atomic
+        # release_bundle record means a torn write can only leave an incomplete
+        # line, never a partial snapshot; its token is bound in the SAME
+        # transaction as the releases and acknowledged after commit, so a
+        # binding or settlement refusal leaves the transaction uncommitted AND
+        # an uncommitted snapshot is never replayable. The owner stamp is
+        # recording metadata for replay's mixed-repository check; the release
+        # dicts carry no owner, so replayed releases.raw_json reproduces the
+        # original GitHub payload (SC-9).
         with _sidecar_write_lock(jsonl_handle):
             _require_sidecar_handle_matches(jsonl_handle, jsonl_path)
             if jsonl_path is not None:
                 _settle_sidecar(conn, jsonl_path, repo)
-            for rec in releases:
-                _write_jsonl(
-                    jsonl_handle, "release",
-                    {**rec, "owner": _sidecar_owner(conn, repo)},
-                )
-
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if numbers is None:
-                change_tracking.run_tracked(conn, lambda: replace_releases(conn, repo, releases))
-            mark_sync_finished(
-                conn,
-                repo,
-                rate_limit_remaining=None if rate_window is None else rate_window[0],
-                rate_limit_reset_at=None if rate_window is None else rate_window[1],
-                targeted=numbers is not None,
-                ingested_count=ingested,
-                malformed_open=malformed_seen,
+            _release_token = (
+                uuid.uuid4().hex if (jsonl_handle is not None and releases) else None
             )
-            if numbers is None and floor_cols and not malformed_seen:
-                # The listing quiesced, every row parsed, and the run
-                # finished clean: the recovery floor is resolved and cleared
-                # (a targeted refresh never re-drains the listing, so it
-                # never clears it; a run that skipped a malformed row keeps
-                # the pin until a skip-free run, issue #88).
-                conn.execute(
-                    "UPDATE sync_state SET listing_floor = NULL,"
-                    " listing_floor_active = 0 WHERE repo = ?",
-                    (repo,),
+            if _release_token is not None:
+                _write_release_bundle(
+                    jsonl_handle, releases,
+                    token=_release_token, owner=_sidecar_owner(conn, repo),
                 )
-            recount(conn, repo)
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if numbers is None:
+                    change_tracking.run_tracked(conn, lambda: replace_releases(conn, repo, releases))
+                if _release_token is not None:
+                    # Bind the commit token in the SAME transaction as the
+                    # releases, so it commits (or rolls back) with them
+                    # (issue #229 R38).
+                    set_meta(
+                        conn, _sidecar_release_token_key(repo, jsonl_path),
+                        _release_token,
+                    )
+                mark_sync_finished(
+                    conn,
+                    repo,
+                    rate_limit_remaining=None if rate_window is None else rate_window[0],
+                    rate_limit_reset_at=None if rate_window is None else rate_window[1],
+                    targeted=numbers is not None,
+                    ingested_count=ingested,
+                    malformed_open=malformed_seen,
+                )
+                if numbers is None and floor_cols and not malformed_seen:
+                    # The listing quiesced, every row parsed, and the run
+                    # finished clean: the recovery floor is resolved and cleared
+                    # (a targeted refresh never re-drains the listing, so it
+                    # never clears it; a run that skipped a malformed row keeps
+                    # the pin until a skip-free run, issue #88).
+                    conn.execute(
+                        "UPDATE sync_state SET listing_floor = NULL,"
+                        " listing_floor_active = 0 WHERE repo = ?",
+                        (repo,),
+                    )
+                recount(conn, repo)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            # Post-commit acknowledgement, OUTSIDE the rollback path: a failed
+            # ack never truncates an already-committed snapshot. The bundle and
+            # its token are durable; settlement re-appends the lost
+            # acknowledgement on the next open (issue #229 R38).
+            if _release_token is not None:
+                _write_jsonl(
+                    jsonl_handle, "release_bundle_commit", {"token": _release_token}
+                )
+                _sidecar_note_settled(jsonl_path)
         # Best-effort planner maintenance (issue #22): SQLite decides what to
         # analyze (observed: the FTS shadow tables on this schema). The data,
         # counts, and finish stamps above are already durably committed, and

@@ -89,6 +89,11 @@ class JsonlReplaySource:
         observations: dict[int, list[dict]] = {}
         last_identity: dict[int, bytes] = {}
         releases: dict[object, dict] = {}
+        # Release snapshots are tokenized bundles too (issue #229 R38): collect
+        # each with its token and apply it only once its release_bundle_commit
+        # acknowledges it, so an uncommitted snapshot is never replayed.
+        release_bundles: list[tuple[object, list]] = []
+        release_acked: set[str] = set()
         # Commit-token protocol (issue #229): each item_bundle carries the token
         # bound to it in the same SQLite transaction; a post-commit
         # item_bundle_commit record acknowledges it. A trailing bundle whose
@@ -186,6 +191,23 @@ class JsonlReplaySource:
                 if isinstance(rel_owner, str) and "\x1f" in rel_owner:
                     owner_repos.add(rel_owner.split("\x1f", 1)[0])
                 releases[payload.get("id")] = rel
+            elif resource == "release_bundle" and isinstance(payload, dict):
+                # A release snapshot is a tokenized bundle (issue #229 R38):
+                # collect it with its token; it is applied only once its
+                # release_bundle_commit acknowledges it. The owner stamp feeds
+                # the mixed-repository check; the release dicts carry no owner,
+                # so a replayed releases.raw_json reproduces the original
+                # GitHub payload (issue #229 SC-9).
+                rel_owner = payload.get("owner")
+                if isinstance(rel_owner, str) and "\x1f" in rel_owner:
+                    owner_repos.add(rel_owner.split("\x1f", 1)[0])
+                rels = payload.get("releases")
+                if isinstance(rels, list):
+                    release_bundles.append((payload.get("token"), rels))
+            elif resource == "release_bundle_commit" and isinstance(payload, dict):
+                tok = payload.get("token")
+                if isinstance(tok, str):
+                    release_acked.add(tok)
         # EVERY tokenized bundle whose token was never acknowledged is an orphan
         # the committed store never had (issue #229 SC-4): refuse rather than
         # replay it. Checking all tokens — not just the trailing one — means a
@@ -198,6 +220,18 @@ class JsonlReplaySource:
                     "sidecar has an unacknowledged item_bundle "
                     "(orphaned before its commit)"
                 )
+        # Apply the release snapshots in append order. Each ACKED bundle is a
+        # full replace of the release set (matching replace_releases), so the
+        # last acked bundle wins and an unacked one is excluded — an uncommitted
+        # release transaction never produces replayable release records (issue
+        # #229 R38). A tokenless (legacy) bundle is accepted.
+        for tok, rels in release_bundles:
+            if tok is not None and tok not in release_acked:
+                continue
+            releases.clear()
+            for rel in rels:
+                if isinstance(rel, dict):
+                    releases[rel.get("id")] = rel
         # A recording that mixes more than one owning repository cannot be
         # attributed to a single target, so replay refuses it rather than
         # importing another repository's evidence (issue #229 SC-9).

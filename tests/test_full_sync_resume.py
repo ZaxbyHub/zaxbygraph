@@ -3835,8 +3835,12 @@ def _scenario_release_replaced_under_open_handle_refused() -> None:
         # Success branch: the release records must be in the active recording
         # the path names (SC-14).
         assert rel_committed, "the release must be committed"
-        assert '"resource": "release"' in text, (
-            "the release record must be visible in the sidecar the path names"
+        assert '"resource": "release_bundle"' in text, (
+            "the release snapshot must be visible in the sidecar the path names"
+        )
+        assert '"resource": "release_bundle_commit"' in text, (
+            "the release acknowledgement must be visible in the sidecar the "
+            "path names"
         )
     conn.close()
     td.cleanup()
@@ -3903,6 +3907,191 @@ def _scenario_release_settlement_refusal_leaves_state_uncommitted() -> None:
         "a refused release run must not stamp the finish"
     )
     conn.close()
+    td.cleanup()
+
+
+def _scenario_release_transaction_failure_excludes_uncommitted_snapshot() -> None:
+    """R38: a release snapshot is commit-bound. If the release transaction fails
+    AFTER the snapshot was flushed, the snapshot must NOT be replayable — replay
+    excludes it because its commit token was never acknowledged, and the source
+    database keeps its old state."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="one", updated_at=ts(10)))
+    src.releases = [{"id": 900, "tag_name": "v9", "author": {"login": "alice"},
+                     "body": "notes", "created_at": ts(1), "published_at": ts(2),
+                     "html_url": "https://x/r"}]
+
+    # Fail the release transaction AFTER the snapshot was flushed: patch
+    # replace_releases so the transaction rolls back while the sidecar keeps the
+    # unacknowledged release_bundle.
+    real_replace = sync_mod.replace_releases
+
+    def boom_replace(*a, **k):
+        raise RuntimeError("release transaction fault")
+
+    sync_mod.replace_releases = boom_replace
+    raised = None
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=shared)
+    except BaseException as exc:
+        raised = exc
+    finally:
+        sync_mod.replace_releases = real_replace
+
+    assert raised is not None, "the release transaction fault must propagate"
+    text = events.read_text(encoding="utf-8")
+    assert '"resource": "release_bundle"' in text, (
+        "the flushed snapshot must be present in the sidecar"
+    )
+    assert '"resource": "release_bundle_commit"' not in text, (
+        "a rolled-back snapshot must not be acknowledged"
+    )
+    rel = conn.execute(
+        "SELECT COUNT(*) FROM releases WHERE repo = ? AND id = 900", (REPO,)
+    ).fetchone()[0]
+    assert rel == 0, "a rolled-back release transaction must not commit releases"
+    fin = conn.execute(
+        "SELECT last_full_sync_at FROM sync_state WHERE repo = ?", (REPO,)
+    ).fetchone()
+    assert fin is None or fin[0] is None, (
+        "a rolled-back release transaction must not stamp the finish"
+    )
+    conn.close()
+
+    # Replay must EXCLUDE the uncommitted snapshot (issue #229 R38).
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        replayed = replay_db.execute(
+            "SELECT COUNT(*) FROM releases WHERE repo = ? AND id = 900", (REPO,)
+        ).fetchone()[0]
+        assert replayed == 0, (
+            "replay must exclude a release snapshot whose transaction never "
+            "committed"
+        )
+    finally:
+        replay_db.close()
+    td.cleanup()
+
+
+def _scenario_two_writer_release_ordering_matches_commit_order() -> None:
+    """R39: release publication and commit are serialized by the sidecar write
+    lock, so two writers sharing one recording cannot publish in one order and
+    commit in another. Writer A is held inside its release transaction while
+    writer B runs; the lock makes B wait, so A's snapshot is acknowledged before
+    B settles and B never sees A's tail as an unresolved foreign bundle. Replay's
+    release snapshot matches the final committed database snapshot."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn_a = _open_store()
+    root = Path(td.name)
+    shared = root / "shared"
+    shared.mkdir()
+    events = shared / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+
+    def rel(rid, tag):
+        return {"id": rid, "tag_name": tag, "author": {"login": "alice"},
+                "body": "n", "created_at": ts(1), "published_at": ts(2),
+                "html_url": "https://x/r"}
+
+    src_a = FakeGitHubSource()
+    src_a.add_issue(issue(1, title="a", updated_at=ts(10)))
+    src_a.releases = [rel(900, "v9")]
+    src_b = FakeGitHubSource()
+    src_b.add_issue(issue(2, title="b", updated_at=ts(11)))
+    src_b.releases = [rel(901, "v10")]
+
+    # Force the interleaving deterministically. Writer A's release transaction
+    # is held open while writer B runs. In the serialized design A holds the
+    # sidecar lock across its commit, so B is blocked until A commits and
+    # acknowledges; A's wait for B times out and A commits first, then B. In an
+    # unsynchronized design A releases the lock after publishing, so B publishes
+    # AND commits while A is held, then A commits last — the database ends with
+    # A's snapshot while the sidecar's last snapshot is B's, and replay
+    # disagrees with the database.
+    b_committed = threading.Event()
+    real_replace = sync_mod.replace_releases
+    b_exc: list[BaseException] = []
+    conn_b_holder: list = []
+    tb_holder: list = []
+
+    def run_b():
+        # Create the connection INSIDE this thread: sqlite3 connections are
+        # thread-affine by default.
+        cb = connect(root / "b.db")
+        init_schema(cb)
+        conn_b_holder.append(cb)
+        try:
+            sync_repo(cb, src_b, REPO, jsonl_path=shared)
+            b_committed.set()
+        except BaseException as exc:  # noqa: BLE001 - captured for the assert
+            b_exc.append(exc)
+        finally:
+            cb.close()
+
+    def hold_replace(conn_arg, *rest, **kw):
+        if conn_arg is conn_a:
+            # Writer A is held inside its release transaction. Start writer B so
+            # it runs against the shared recording, then wait for B to commit (or
+            # time out): in the serialized design B is blocked on the lock A
+            # holds, so the wait times out and A commits first.
+            tb = threading.Thread(target=run_b)
+            tb_holder.append(tb)
+            tb.start()
+            b_committed.wait(3)
+        return real_replace(conn_arg, *rest, **kw)
+
+    sync_mod.replace_releases = hold_replace
+    # Writer A runs in the MAIN thread (conn_a is main-thread affine); its
+    # transaction hook starts writer B.
+    sync_repo(conn_a, src_a, REPO, jsonl_path=shared)
+    sync_mod.replace_releases = real_replace
+    tb = tb_holder[0]
+    tb.join(20)
+
+    assert not tb.is_alive(), "writer B must finish"
+    assert not b_exc, f"writer B must not see A's tail as foreign: {b_exc!r}"
+    # Re-open B's database in the MAIN thread for the assertions: B's connection
+    # is thread-affine to writer B's thread and is closed there.
+    conn_b = connect(root / "b.db")
+
+    # The sidecar carries both snapshots, acknowledged, in commit order (A then
+    # B); the final database is B's, and replay reproduces exactly that.
+    text = events.read_text(encoding="utf-8")
+    assert text.index('"id": 900') < text.index('"id": 901'), (
+        "snapshots must appear in commit order"
+    )
+    assert text.count('"resource": "release_bundle_commit"') == 2, (
+        "both snapshots must be acknowledged"
+    )
+    b_rels = {r[0] for r in conn_b.execute(
+        "SELECT id FROM releases WHERE repo = ?", (REPO,))}
+    assert b_rels == {901}, "the last writer's database holds its own snapshot"
+
+    replay_db = connect(root / "replay.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(events), REPO)
+        replayed = {r[0] for r in replay_db.execute(
+            "SELECT id FROM releases WHERE repo = ?", (REPO,))}
+        assert replayed == b_rels, (
+            "replay's release snapshot must match the final committed database"
+        )
+    finally:
+        replay_db.close()
+    conn_a.close()
+    conn_b.close()
     td.cleanup()
 
 
@@ -4148,5 +4337,7 @@ def test_skips_completed() -> None:
     _scenario_sidecar_replaced_under_open_handle_refused()
     _scenario_release_replaced_under_open_handle_refused()
     _scenario_release_settlement_refusal_leaves_state_uncommitted()
+    _scenario_release_transaction_failure_excludes_uncommitted_snapshot()
+    _scenario_two_writer_release_ordering_matches_commit_order()
     _scenario_mixed_live_gone_settlement_cost_is_bounded()
     _scenario_bulk_omitted_payload_drop_consumed()
