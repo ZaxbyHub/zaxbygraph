@@ -437,8 +437,10 @@ An unresolved open dependency keeps the issue out of a bundle even if all
 known open blockers are in its pool. A stale count alone does not reopen
 a fully accounted set of closed local blockers. In the decision view,
 `blocking.open_items` lists only known open local IDs. When the edge data
-is partial, `blocking.unresolved` explains the excess reported count. No
-foreign issue is looked up or treated as a local issue. Malformed or negative
+is partial, `blocking.unresolved` explains the excess reported count.
+For that result, `blocking.count` includes the unresolved excess and
+`blocking.source` is `dependencies_blocked_by`. No foreign issue is
+looked up or treated as a local issue. Malformed or negative
 dependency counts are unavailable. For older stores, the reader also checks
 counts against the original listing summary when the item still contains it.
 An omitted summary preserves prior counts. Known open blockers still apply.

@@ -466,7 +466,10 @@ answers a bare list of item rows. Conditional keys (`next_cursor`,
 `bots_omitted`, `warnings`, `window_only` (when true), and the `claims`
 command's `claims`/`stale_claims` listings — a live read that fails keeps its outcome
 payload and never fabricates an empty listing) are not listed; only
-always-present keys are.
+always-present keys are. `overlap` includes `unknown_rename_origins`
+when affected renames have no usable prior path. A decision view
+includes `blocking.unresolved` when the reported counts establish
+open dependencies beyond the known open local blockers.
 
 | command | data keys |
 | --- | --- |

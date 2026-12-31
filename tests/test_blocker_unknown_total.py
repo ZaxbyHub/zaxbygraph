@@ -34,10 +34,19 @@ def test_closed_local_alone_with_no_total_is_eligible():
         assert {501, 502} in fixture._bundle_members(path)
 
 
+def test_reported_open_exceeds_known_items_with_no_total():
+    with fixture._store() as (conn, path):
+        _closed_local(conn)
+        _set_counts(conn, 2, None)
+        conn.commit()
+        fixture._assert_held(path)
+
+
 def load_tests(loader, tests, pattern):
     for test in (
         test_explicit_unknown_with_closed_local_and_no_total,
         test_closed_local_alone_with_no_total_is_eligible,
+        test_reported_open_exceeds_known_items_with_no_total,
     ):
         tests.addTest(unittest.FunctionTestCase(test))
     return tests
