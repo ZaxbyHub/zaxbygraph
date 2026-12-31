@@ -1,11 +1,14 @@
 """Measure fixed-sample eval on independent synthetic stores (issue #197).
 
 Run with pytest -s to see the measurements. Each scale uses a fresh Python
-process so peak RSS is a per-run high-water mark, including fixture creation.
+process. RSS is reported by the platform helper; POSIX ru_maxrss may carry an
+inherited high-water floor, so values are descriptive and are not a
+child-isolated allocation measurement.
 """
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -55,7 +58,7 @@ def _seed(conn, count):
 def _measure(conn, count):
     """Count completed calls without keeping references to their arguments."""
     _seed(conn, count)
-    observed = {"cases": count, "snapshots": 0, "contexts": 0}
+    observed = {"snapshots": 0, "contexts": 0}
 
     def count_call(fn, metric):
         def instrumented(*args, **kwargs):
@@ -66,12 +69,15 @@ def _measure(conn, count):
 
     def identities(*args, **kwargs):
         result = original_adapters(*args, **kwargs)
-        observed["truth_identities"] = len(result["triage"])
+        observed["truth_adapter_cardinalities"] = {
+            name: len(identities) for name, identities in result.items()
+        }
         return result
 
     def visibility(db, repo, cases, **kwargs):
         result = original_visibility(db, repo, cases, **kwargs)
         observed["visibility_cases"] = len(cases)
+        observed["visibility_population"] = len(kwargs["fix_cases"])
         return result
 
     original_adapters = evaluate._truth_adapters
@@ -100,9 +106,11 @@ def _run_scale(count):
     # Avoid a cumulative process high-water mark across scales.
     with tempfile.TemporaryDirectory() as tmp:
         output = Path(tmp) / "metrics.json"
+        source = Path(__file__).resolve().parent.parent / "src"
+        env = {**os.environ, "PYTHONPATH": str(source)}
         subprocess.run(
             [sys.executable, str(Path(__file__).resolve()), str(count), str(output)],
-            check=True, timeout=120,
+            check=True, timeout=120, env=env,
         )
         if not 0 < output.stat().st_size < 4096:
             raise AssertionError("missing or oversized eval measurement")
@@ -115,23 +123,38 @@ class EvalResourceScalingProbe(unittest.TestCase):
         print("eval_resource_scaling", json.dumps(results, sort_keys=True))
         for n, row in zip(SCALES, results, strict=True):
             with self.subTest(fix_cases=n):
-                self.assertEqual(row["cases"], n)
                 self.assertEqual(row["population"], n)
                 self.assertEqual(row["sampled"], SAMPLE)
-                self.assertEqual(row["truth_identities"], n)
+                self.assertEqual(row["truth_adapter_cardinalities"]["triage"], n)
+                self.assertEqual(
+                    set(row["truth_adapter_cardinalities"]),
+                    {"triage", "similar", "localize", "bundle"},
+                )
+                self.assertTrue(all(
+                    type(value) is int and value >= 0
+                    for value in row["truth_adapter_cardinalities"].values()
+                ))
                 self.assertEqual(row["held_out"], n - SAMPLE)
                 self.assertIs(row["exactly_once"], True)
                 self.assertEqual(row["visibility_cases"], SAMPLE)
+                self.assertEqual(row["visibility_population"], n)
                 self.assertEqual(row["reported_cutoffs"], SAMPLE)
                 # Per selected PR: scoring once, two forward and two reverse
                 # passes. Each forward pass builds an extra capture context.
                 self.assertEqual(row["snapshots"], 5 * SAMPLE)
                 self.assertEqual(row["contexts"], 7 * SAMPLE)
-                self.assertIs(type(row["rss_peak_bytes"]), int)
-                self.assertGreater(row["rss_peak_bytes"], 0)
+                rss = row["rss_peak_bytes"]
+                if rss is not None:
+                    self.assertIs(type(rss), int)
+                    self.assertGreater(rss, 0)
+        for adapter in ("triage", "similar", "localize", "bundle"):
+            cardinalities = [
+                row["truth_adapter_cardinalities"][adapter] for row in results
+            ]
+            self.assertEqual(cardinalities, sorted(cardinalities), adapter)
         # Fixed sample work may remain flat. RSS is a measured value, not a
         # deterministic allocation budget on different platforms.
-        for name in ("truth_identities", "visibility_cases", "snapshots", "contexts"):
+        for name in ("visibility_cases", "snapshots", "contexts"):
             observed = [row[name] for row in results]
             self.assertEqual(observed, sorted(observed), name)
 

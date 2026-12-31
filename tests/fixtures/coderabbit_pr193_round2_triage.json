@@ -39,7 +39,7 @@
       "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_localize_prefilter_parity.py#L320",
       "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_localize_prefilter_parity.py#L328"
     ],
-    "reason": "The scan counter checks frame 3 for the caller of _scan_candidate_items and frame 2 for direct calls."
+    "reason": "The helper checks frame 2 for localize_files or _scan_candidate_items. When frame 2 is a generator expression, it checks frame 3 as the generator's parent for either name."
   },
   {
     "id": 4933728353,

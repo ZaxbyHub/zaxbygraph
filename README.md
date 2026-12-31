@@ -355,18 +355,25 @@ With `eval triage --sample 2 --pair-replay`, the
 [scaling probe](tests/test_eval_resource_scaling_probe.py) measured the
 following on synthetic stores in separate Linux processes.
 
-| Merged fix cases | Truth identities | Visibility cases | Snapshots | Context builds | Peak RSS |
-|---:|---:|---:|---:|---:|---:|
-| 4 | 4 | 2 | 10 | 14 | 52.5 MiB |
-| 16 | 16 | 2 | 10 | 14 | 52.5 MiB |
-| 64 | 64 | 2 | 10 | 14 | 74.2 MiB |
+| Merged fix cases | Triage truth identities | Localization truth identities | Visibility cases | Snapshots | Context builds | Reported RSS |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 4 | 8 | 2 | 10 | 14 | 41.6 MiB |
+| 16 | 16 | 32 | 2 | 10 | 14 | 42.5 MiB |
+| 64 | 64 | 128 | 2 | 10 | 14 | 74.1 MiB |
 
-Sampling limits how many cases are replayed. Reconciliation still enumerates
-every truth identity so it can account for held-out cases. A single context
-can grow with the store even when the number of builds stays flat. Peak RSS
-includes fixture setup and varies by platform. These measurements do not set
-a memory limit. From an editable checkout, run the probe with the standard
-library test runner to see the counts and peak bytes on your machine.
+Sampling limits replay and per-case visibility diagnostics. The visibility
+report also uses all fix cases and the full truth adapter inputs to compute
+its denominators. Reconciliation enumerates every truth identity to account
+for held-out cases. The probe reports identity counts for all four truth
+adapters. The similar and bundle adapters reported zero identities in these
+fixtures.
+A single context can grow with the store even when the number of builds stays
+flat. The RSS helper is platform-dependent; POSIX `ru_maxrss` may include an
+inherited high-water floor, so these values are descriptive and do not prove
+a child-only peak or set an allocation limit. From an editable checkout, run
+the probe with the standard library test runner to see the counts on your
+machine. The probe loads the checkout source in each measurement process and
+reports `null` when the platform cannot supply RSS.
 
 ```bash
 python -m unittest discover -s tests -p test_eval_resource_scaling_probe.py
