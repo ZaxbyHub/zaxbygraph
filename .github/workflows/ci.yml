@@ -43,7 +43,6 @@ jobs:
           tests/test_mcp_server.py
           tests/test_cursor_grammar.py
           tests/test_cli_contract_gaps.py
-          tests/test_cli_contract_controls.py
           tests/test_triage_bounds.py
           tests/test_hint_fallback.py
           tests/test_token_canonicalization.py

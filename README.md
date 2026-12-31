@@ -497,7 +497,7 @@ for the compact response, and which sections lost content. A budgeted
 bundle also reports selected, emitted and omitted bundle counts there.
 Both the packet and its envelope signal truncation. A CLI budget below the
 minimum returns the compact response with that floor and truncation marked.
-For `triage`, the existing inner `truncated` and `next_cursor` still
+For `triage`, the inner `truncated` and `cursor` fields
 describe ranked rows available on a later page.
 
 `brief N --also M [--also K ...]` returns several work packets in one read.

@@ -53,6 +53,9 @@ class ContractControls(unittest.TestCase):
             short = related(conn, 1, depth=2, repo=REPO, max_bytes=budget - 1)
             self.assertIs(short["truncated"], True)
             self.assertEqual([r["number"] for r in short["nodes"]], [1, 2])
+            self.assertNotIn(
+                ("2", "3"), {(e["src_id"], e["dst_id"]) for e in short["edges"]},
+            )
             self.assertEqual({r["source"] for r in short["edges"]}, {"keyword", "timeline"})
 
     def test_related_before_source_column(self):
