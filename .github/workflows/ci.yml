@@ -65,5 +65,7 @@ jobs:
           tests/test_issue_status_display.py
           tests/test_issue_status_as_of.py
           tests/test_open_observation_controls.py
+          tests/test_snapshot_history.py
+          tests/test_snapshot_history_controls.py
           -q
 
