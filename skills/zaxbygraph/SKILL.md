@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.10.0 hash=2d5d9d79f37f4e8f3856e3525620ed3a907aea2c3d68a8fc1bb8911b014b7f2d -->
+<!-- zaxbygraph skill-version: 0.11.0 hash=2d5d9d79f37f4e8f3856e3525620ed3a907aea2c3d68a8fc1bb8911b014b7f2d -->
 
 # ZaxbyGraph
 

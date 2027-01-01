@@ -75,38 +75,225 @@ def _bundle_identity(payload: dict) -> bytes:
 class JsonlReplaySource:
     """A GitHubSource over a recorded events.jsonl sidecar."""
 
-    def __init__(self, events_path: Path | str) -> None:
+    def __init__(self, events_path: Path | str, expected_repo: str | None = None) -> None:
         self._path = Path(events_path)
+        # When set, replay refuses a recording whose owning repository is not
+        # this one, so a single-owner sidecar cannot be imported into a different
+        # repository (issue #229 R25).
+        self._expected_repo = expected_repo
+        # The recording's owning repository, once parsed; sync_repo consults this
+        # to refuse a replay into a different target (issue #229 R25/SC-9).
+        self.owner_repo: str | None = None
         # Observations per number, append order, adjacent exact duplicates
         # collapsed (resume re-records); nonconsecutive repeats survive.
         observations: dict[int, list[dict]] = {}
         last_identity: dict[int, bytes] = {}
         releases: dict[object, dict] = {}
-        with self._path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
+        # Release events are collected in FILE ORDER and applied in one
+        # chronological sequence after the scan (issue #229 R38/R41): a legacy
+        # "release" record accumulates, a tokenized "release_bundle" replaces the
+        # set once its release_bundle_commit acknowledges it. Sharing one ordered
+        # list keeps a legacy record that follows a snapshot from being silently
+        # discarded, and an uncommitted snapshot is never replayed.
+        release_events: list[tuple] = []
+        release_acked: set[str] = set()
+        # Commit-token protocol (issue #229): each item_bundle carries the token
+        # bound to it in the same SQLite transaction; a post-commit
+        # item_bundle_commit record acknowledges it. A trailing bundle whose
+        # token was never acknowledged was orphaned by a crash before its
+        # commit, so replay must refuse it rather than fabricate an observation
+        # the committed store never had.
+        acked_tokens: set[str] = set()
+        last_bundle_token: str | None = None
+        # Every tokenized bundle's token (issue #229 SC-4): a later
+        # acknowledgement must never make an earlier unverified bundle eligible,
+        # even when a concurrent writer appended behind it.
+        all_tokens: list[str] = []
+        # The owning repository of every bundle that carries one (issue #229
+        # SC-9): a recording mixing more than one repository cannot be
+        # attributed to a single target.
+        owner_repos: set[str] = set()
+        # A durable recovery obligation written when the sidecar could not carry
+        # its own sentinel (issue #229 R15): the sibling marker file survives
+        # even when the events.jsonl write failed.
+        recovery_marker = self._path.parent / "events.jsonl.recovery"
+        if recovery_marker.exists():
+            raise ValueError(
+                f"sidecar has an unresolved truncation recovery obligation at "
+                f"{recovery_marker}; delete {recovery_marker} to clear"
+            )
+        text = self._path.read_text(encoding="utf-8")
+        ends_with_newline = text.endswith("\n")
+        # Split on PHYSICAL newlines only (issue #229 SC-7): str.splitlines()
+        # also breaks at U+2028/U+2029 and other line boundaries inside a JSON
+        # string, and the writer uses ensure_ascii=False, so a valid title or
+        # comment containing one of those characters would be misread as a
+        # malformed record.
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        for idx, raw in enumerate(lines):
+            line = raw.strip()
+            if not line:
+                continue
+            try:
                 record = json.loads(line)
-                resource = record.get("resource")
-                payload = record.get("payload")
-                if resource == "item_bundle" and isinstance(payload, dict):
-                    try:
-                        number = int(payload.get("number"))
-                    except (TypeError, ValueError):
+            except json.JSONDecodeError:
+                # Only a demonstrably incomplete FINAL record is a torn write
+                # (R18): tolerate it. Any other malformed line is interior
+                # corruption and must fail closed, not be silently dropped.
+                if idx == len(lines) - 1 and not ends_with_newline:
+                    continue
+                raise ValueError(
+                    "sidecar has a malformed record that is not an incomplete tail"
+                )
+            resource = record.get("resource")
+            payload = record.get("payload")
+            if record.get("recovery") == "sidecar-truncation-failed":
+                raise ValueError(
+                    "sidecar has an unresolved in-band truncation recovery obligation; "
+                    "the marker-file repair applies only when events.jsonl.recovery exists"
+                )
+            elif resource == "item_bundle" and isinstance(payload, dict):
+                token = payload.get("token")
+                if isinstance(token, str):
+                    all_tokens.append(token)
+                    last_bundle_token = token
+                owner = payload.get("owner")
+                if isinstance(owner, str) and "\x1f" in owner:
+                    owner_repos.add(owner.split("\x1f", 1)[0])
+                raw_number = payload.get("number")
+                if isinstance(raw_number, bool) or not isinstance(raw_number, (int, str)):
+                    continue
+                try:
+                    number = int(raw_number)
+                    if number < 1:
                         continue
-                    if not isinstance(payload.get("children_complete"), dict):
-                        payload = {
-                            **payload,
-                            "children_complete": _absent_completeness(),
-                        }
-                    identity = _bundle_identity(payload)
-                    if last_identity.get(number) == identity:
-                        continue
-                    last_identity[number] = identity
-                    observations.setdefault(number, []).append(payload)
-                elif resource == "release" and isinstance(payload, dict):
-                    releases[payload.get("id")] = payload
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(payload.get("children_complete"), dict):
+                    payload = {
+                        **payload,
+                        "children_complete": _absent_completeness(),
+                    }
+                identity = _bundle_identity(
+                    {k: v for k, v in payload.items() if k != "token"}
+                )
+                if last_identity.get(number) == identity:
+                    continue
+                last_identity[number] = identity
+                observations.setdefault(number, []).append(payload)
+            elif resource == "item_bundle_commit" and isinstance(payload, dict):
+                token = payload.get("token")
+                if isinstance(token, str):
+                    acked_tokens.add(token)
+            elif resource == "release" and isinstance(payload, dict):
+                # A release carries the same owner stamp as an item bundle, so a
+                # foreign release is caught by the mixed-repository check even
+                # when no item bundle carries the foreign owner (issue #229 SC-9).
+                # The owner is recording metadata, not release evidence: strip it
+                # before storage so a replayed releases.raw_json matches the
+                # original GitHub payload instead of carrying a local database
+                # path (issue #229 SC-9).
+                rel = dict(payload)
+                rel_owner = rel.pop("owner", None)
+                if isinstance(rel_owner, str) and "\x1f" in rel_owner:
+                    owner_repos.add(rel_owner.split("\x1f", 1)[0])
+                release_events.append(("legacy", rel))
+            elif resource == "release_bundle":
+                if not isinstance(payload, dict):
+                    # A release bundle whose payload is not an object is
+                    # corruption; refuse it rather than silently omitting the
+                    # snapshot (issue #229).
+                    raise ValueError(
+                        "sidecar has a malformed release_bundle "
+                        "(payload is not an object)"
+                    )
+                # A release snapshot is a tokenized bundle (issue #229 R38):
+                # collect it with its token; it is applied only once its
+                # release_bundle_commit acknowledges it. The owner stamp feeds
+                # the mixed-repository check; the release dicts carry no owner,
+                # so a replayed releases.raw_json reproduces the original
+                # GitHub payload (issue #229 SC-9).
+                rel_owner = payload.get("owner")
+                if isinstance(rel_owner, str) and "\x1f" in rel_owner:
+                    owner_repos.add(rel_owner.split("\x1f", 1)[0])
+                rels = payload.get("releases")
+                if isinstance(rels, list):
+                    release_events.append(("bundle", payload.get("token"), rels))
+                else:
+                    # A tokenized snapshot whose releases is not a list is
+                    # corruption, not a no-op: refusing it keeps its token in the
+                    # orphan/unacknowledged contract instead of silently dropping
+                    # the bundle (issue #229).
+                    raise ValueError(
+                        "sidecar has a malformed release_bundle "
+                        "(releases is not a list)"
+                    )
+            elif resource == "release_bundle_commit" and isinstance(payload, dict):
+                tok = payload.get("token")
+                if isinstance(tok, str):
+                    release_acked.add(tok)
+        # EVERY tokenized bundle whose token was never acknowledged is an orphan
+        # the committed store never had (issue #229 SC-4): refuse rather than
+        # replay it. Checking all tokens — not just the trailing one — means a
+        # later acknowledgement can never make an earlier unverified bundle
+        # eligible, even when a concurrent writer appended behind it. A legacy
+        # sidecar (token None) predates the protocol and is accepted.
+        for token in all_tokens:
+            if token not in acked_tokens:
+                raise ValueError(
+                    "sidecar has an unacknowledged item_bundle "
+                    "(orphaned before its commit)"
+                )
+        # Apply the release events in FILE ORDER (issue #229 R38/R41/SC-15). A
+        # legacy record accumulates; an ACKED bundle is a full replace of the
+        # release set (matching replace_releases), so the last acked bundle wins.
+        # An UNACKED bundle is ambiguous: it may have committed with its
+        # release_bundle_commit acknowledgement lost, or rolled back before its
+        # token. Replay cannot tell the two apart, so it must not present a stale
+        # snapshot as current — it REFUSES the unresolved recording instead of
+        # skipping the snapshot. Settlement re-acknowledges a committed tail (or
+        # truncates an orphan) at the next settlement — the next sync start —
+        # not before every replay. A tokenless (legacy)
+        # bundle is accepted. Sharing one ordered sequence keeps a legacy record
+        # that follows a snapshot from being silently discarded.
+        for ev in release_events:
+            if ev[0] == "legacy":
+                releases[ev[1].get("id")] = ev[1]
+                continue
+            _, tok, rels = ev
+            if tok is not None and tok not in release_acked:
+                raise ValueError(
+                    "sidecar has an unacknowledged release_bundle "
+                    "(commit status unknown)"
+                )
+            releases.clear()
+            for rel in rels:
+                if isinstance(rel, dict):
+                    releases[rel.get("id")] = rel
+        # A recording that mixes more than one owning repository cannot be
+        # attributed to a single target, so replay refuses it rather than
+        # importing another repository's evidence (issue #229 SC-9).
+        if len(owner_repos) > 1:
+            raise ValueError(
+                "sidecar mixes item_bundles from more than one repository"
+            )
+        # A single-owner recording replayed into a DIFFERENT repository must be
+        # refused, not imported as the target's evidence (issue #229 R25).
+        if (
+            self._expected_repo is not None
+            and owner_repos
+            and self._expected_repo not in owner_repos
+        ):
+            raise ValueError(
+                "sidecar belongs to a different repository than the replay target"
+            )
+        # Bind the recording's owning repository to the source so sync_repo can
+        # refuse a replay into a different target even when the caller did not
+        # pass expected_repo (issue #229 R25/SC-9). The mixed-repository check
+        # above already guaranteed at most one owner.
+        self.owner_repo = next(iter(owner_repos)) if owner_repos else None
         # (updated_at, number, append order) — the replay contract. Equal
         # keys keep append order, so same-timestamp observations stay
         # sequenced.
@@ -183,6 +370,11 @@ class JsonlReplaySource:
         if registered:
             self._enqueue(registered)
         return out
+
+    def advance_page(self) -> None:
+        """Discard the cursor entry for a listing page whose children were skipped."""
+        if self._page_cursor:
+            self._page_cursor.popleft()
 
     def fetch_children(self, items) -> dict[int, dict]:
         page = self._page_cursor.popleft() if self._page_cursor else {}

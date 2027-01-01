@@ -1393,17 +1393,26 @@ def recount(conn: sqlite3.Connection, repo: str) -> None:
 
 
 def write_pending(
-    conn: sqlite3.Connection, repo: str, numbers, reason: str
+    conn: sqlite3.Connection, repo: str, numbers, reason: str,
+    *, torn_occurrence: int | None = None,
 ) -> None:
     """Record the durable per-item retry set (issue #65/#66): the numbers a
     run could not resolve this time, keyed by reason ('torn' for an
     unresolved listing/pull tear, 'deletion' for a deletion pass that did
     not complete). Written BEFORE the unresolved work is attempted, so any
     raise leaves every number pending for the next run — the watermark can
-    never seal an item the run did not actually resolve. Idempotent."""
+    never seal an item the run did not actually resolve. Idempotent.
+
+    `torn_occurrence` (issue #229 SC-3) is written in the SAME transaction as
+    the pending row, so an interrupt can never leave a pending tear whose
+    delivery ordinal was lost to a second commit."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         stamp = utcnow()
+        has_torn_col = reason != "torn" or any(
+            r[1] == "torn_occurrence"
+            for r in conn.execute("PRAGMA table_info(sync_pending)")
+        )
         for n in sorted({int(x) for x in numbers}):
             # computed_at records WHEN the obligation was first recorded and
             # never moves (ON CONFLICT DO NOTHING): a row pending for weeks
@@ -1417,6 +1426,12 @@ def write_pending(
             if reason == "torn":
                 # A retry obligation and stale evidence must be visible together.
                 record_unavailable_connections(conn, repo, n)
+                if torn_occurrence is not None and has_torn_col:
+                    conn.execute(
+                        "UPDATE sync_pending SET torn_occurrence = ?"
+                        " WHERE repo = ? AND number = ? AND reason = 'torn'",
+                        (torn_occurrence, repo, n),
+                    )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -1625,6 +1640,25 @@ def mark_sync_finished(
             "rate_reset_at": rate_limit_reset_at,
         },
     )
+    # Issue #229: a clean, obligation-free finish retires the attempt's skip
+    # memory identity, so a later full sync starts a fresh attempt. A targeted
+    # finish or a finish with an obligation still open keeps it. A pre-v16
+    # store has no column and is a no-op.
+    if not targeted and obligation == 0:
+        state_cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
+        if "full_sync_attempt" in state_cols:
+            attempt = conn.execute(
+                "SELECT full_sync_attempt FROM sync_state WHERE repo = ?", (repo,)
+            ).fetchone()
+            if attempt is not None and attempt[0] is not None:
+                conn.execute(
+                    "DELETE FROM sync_attempt_items WHERE repo = ? AND attempt <> ?",
+                    (repo, attempt[0]),
+                )
+            conn.execute(
+                "UPDATE sync_state SET full_sync_attempt = NULL WHERE repo = ?",
+                (repo,),
+            )
 
 
 def log_fetch(
