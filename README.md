@@ -208,7 +208,10 @@ when syncing and reading so both commands resolve to the intended store.
   use `-R HOST/OWNER/REPO`. Both override an ambient `GH_HOST`.
 - A single-label SSH alias such as `git@work:OWNER/REPO.git` cannot identify the
   forge reliably. Use a fully qualified hostname in the origin. ZaxbyGraph
-  does not run SSH or read your SSH config to guess the hostname.
+  does not run SSH or read your SSH config to guess the hostname. For an
+  offline read of an existing alias-keyed store, pass its path with `--db`
+  and its slug with `--repo OWNER/REPO` to bypass origin-based discovery.
+  Live operations still require a supported forge hostname.
 - Other explicit ports remain in separate `host_port` store keys. These stores
   support offline reads only. The same restriction applies to literal hostnames
   ending in an underscore followed by digits, since those keys look identical.
@@ -1348,9 +1351,12 @@ to a competing writer.
   the `schema` command.
 - **Repo resolution**: explicit `repo` argument, then a server pin
   (`zaxbygraph mcp --repo OWNER/REPO`; `--db PATH` pins the database file, not the repo), then — legacy clients
-  only — the client's MCP roots, then (still legacy-only) the server cwd's git origin;
-  modern (2026-07-28) requests resolve without Roots and answer
-  `input_required` when nothing pins a repo. Store discovery uses the host
+  only — the client's MCP roots, then (still legacy-only) the server cwd's git origin.
+  Modern (2026-07-28) requests resolve without Roots and answer
+  `input_required` when nothing pins a repo. If any client root uses an unsupported
+  SSH alias, legacy Roots resolution fails closed even when another root is valid.
+  Use explicit `--db PATH --repo OWNER/REPO` to select the database and repository.
+  Store discovery uses the host
   and slug. A repo named by the call's `repo` argument or the server's
   `--repo` uses github.com in both client eras. To read an Enterprise store
   with either explicit selector, select its database with the server's

@@ -12,8 +12,6 @@ def _origin(url):
     git = CompletedProcess([], 0, url + "\n", "")
 
     def discovery(argv, **kwargs):
-        if argv[:2] == ["ssh", "-G"]:
-            return CompletedProcess(argv, 0, "hostname ssh.github.com\nport 443\n", "")
         assert argv == ["git", "remote", "get-url", "origin"]
         return git
 

@@ -9,6 +9,10 @@
 - **#193** Eval adds deterministic `--sample` and `--pair-replay` diagnostics,
   including visibility, attribution, operation costs, and coded refusal details.
 
+- **#211 / #212** Store discovery normalizes supported GitHub remote forms and
+  keeps Enterprise host keys separate. Live reads use the bound host. Origins
+  that contain an ambiguous SSH alias receive a diagnostic.
+
 ## [0.10.0]
 
 PR file rename evidence on schema v15. The 22-tool registry digest remains
