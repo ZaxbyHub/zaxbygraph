@@ -40,6 +40,7 @@ from zaxbygraph.paths import (
 )
 from zaxbygraph.query import (
     _MAX_FETCH_LIMIT,
+    _MAX_SQL_LIMIT,
     apply_item_bounds,
     assert_read_sql,
     churn,
@@ -1343,7 +1344,7 @@ def _open_for_read(
     return conn, slug, db_path
 
 
-def _run_read(args: argparse.Namespace, query_fn, *extra) -> int:
+def _run_read(args: argparse.Namespace, query_fn, *extra, with_truncation=False) -> int:
     repo: str | None = None
     db_path: Path | None = None
     try:
@@ -1352,6 +1353,9 @@ def _run_read(args: argparse.Namespace, query_fn, *extra) -> int:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
         data = query_fn(conn, *extra, repo=repo)
+        truncated = False
+        if with_truncation:
+            data, truncated = data
         fresh = _freshness(conn, repo)
         line = _identity_line(conn, repo, db_path)
     except LookupError as exc:
@@ -1399,7 +1403,8 @@ def _run_read(args: argparse.Namespace, query_fn, *extra) -> int:
     finally:
         conn.close()
     emit_result(
-        args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line
+        args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line,
+        truncated=truncated,
     )
     return 0
 
@@ -2014,11 +2019,18 @@ def cmd_open(args: argparse.Namespace) -> int:
     label = getattr(args, "label", None)
 
     def _query(conn: sqlite3.Connection, repo: str | None):
-        return open_items(
-            conn, limit, offset, kind=kind, label=label, repo=repo
-        )
+        page_size = _clamp_limit(limit) if limit is not None else None
+        # Keep the default unbounded and never overflow SQLite's signed LIMIT.
+        fetch = page_size
+        if page_size is not None and page_size < _MAX_SQL_LIMIT:
+            fetch += 1
+        rows = open_items(conn, fetch, offset, kind=kind, label=label, repo=repo)
+        truncated = page_size is not None and len(rows) > page_size
+        if truncated:
+            rows.pop()
+        return rows, truncated
 
-    return _run_read(args, _query)
+    return _run_read(args, _query, with_truncation=True)
 
 
 def cmd_path(args: argparse.Namespace) -> int:
@@ -2125,8 +2137,7 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
         conn.close()
     emit_result(
         args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line,
-        truncated=query_fn in (_brief_batch_query, _brief_query, _bundle_query)
-        and bool(data.get("truncated")),
+        truncated=isinstance(data, dict) and bool(data.get("truncated")),
     )
     return 0
 
@@ -4208,10 +4219,10 @@ _ITEM_COLUMN_TYPES = {
     "item_type": {"type": ["string", "null"]},
     "labels_text": {"type": ["string", "null"]},
     "locked": {"type": ["boolean", "integer", "null"]},
-    "merge_commit": {"type": ["object", "null"]},
+    "merge_commit": {"type": ["string", "null"]},
     "merged_at": {"type": ["string", "null"]},
-    "merged_by": {"type": ["object", "null"]},
-    "milestone": {"type": ["object", "null"]},
+    "merged_by": {"type": ["string", "null"]},
+    "milestone": {"type": ["string", "null"]},
     "node_id": {"type": ["string", "null"]},
     "paths_text": {"type": ["string", "null"]},
     "reactions_total": {"type": ["integer", "null"]},

@@ -2618,7 +2618,7 @@ _TOOL_SHAPES: dict[str, dict] = {
                     "description": "present while another process holds the"
                     " sync lock",
                 },
-                "jobs": _open_objects("live sync jobs (present while one runs)"),
+                "jobs": _open_objects("active sync jobs and retained completed or failed jobs"),
             },
             (
                 "counts", "coverage", "repos", "schema_version", "snapshot",
