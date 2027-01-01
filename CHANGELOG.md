@@ -15,6 +15,10 @@
   Use `mcp --close-warm-read SESSION` to stop the reader. The published
   performance measurements cover Linux only. Open queries also use a SQLite
   planner hint in both direct and warm-reader paths.
+- **#226, #227** Open PR rows show draft state, creation time, closing
+  references and the latest reviews. Current issue reads distinguish an
+  explicit empty status from missing evidence and report the observation
+  time when the fetch log supports it.
 
 ## [0.10.0]
 

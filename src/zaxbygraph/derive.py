@@ -50,7 +50,7 @@ from pathlib import Path, PurePosixPath
 from zaxbygraph import claims as _claims
 from zaxbygraph.extract import _MAX_REF_DIGITS
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
-from zaxbygraph.query import _clamp_limit
+from zaxbygraph.query import _clamp_limit, _read_snapshot, issue_statuses
 from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, snapshot_read
 
 #: Default per-signal weights. Overrides live in ``[derive]`` tables of
@@ -3472,10 +3472,11 @@ def triage(
                            _analog_admissions=_analog_admissions)
         finally:
             drop_snapshot(conn)
-    return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
-                   include_gated, weights, claims_explicit=config,
-                   explain=explain, route=route, _visible_paths=_visible_paths,
-                   _analog_admissions=_analog_admissions)
+    with _read_snapshot(conn):
+        return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
+                       include_gated, weights, claims_explicit=config,
+                       explain=explain, route=route, _visible_paths=_visible_paths,
+                       _analog_admissions=_analog_admissions)
 
 
 def _triage(
@@ -3551,6 +3552,12 @@ def _triage(
             _triage_slim_row(row, items.get(row["number"]))
             for row in page
         ]
+    # Current display evidence is attached after ranking and paging. It has
+    # no historical window, so the projector skips prepared snapshots.
+    statuses = issue_statuses(conn, repo, (row["number"] for row in rows_payload))
+    for row in rows_payload:
+        if row["number"] in statuses:
+            row["issue_status"] = statuses[row["number"]]
     result = {
         "repo": repo,
         "rows": rows_payload,
@@ -5380,6 +5387,16 @@ def _brief(
 
     features = _triage_row_payload(row)
     features["title"] = _untrusted(features["title"])
+    statuses = (
+        _prepared["issue_statuses"]
+        if _prepared is not None and "issue_statuses" in _prepared
+        else issue_statuses(conn, repo, [number])
+    )
+    if number in statuses:
+        features["issue_status"] = {
+            key: _untrusted(value) if key in ("name", "category") else value
+            for key, value in statuses[number].items()
+        }
     # Brief budget contract (issues #74/#77): the packet is budget-sensitive,
     # so the ADDITIVE claims fields are deliberately STRIPPED from its
     # payload -- claim_evidence here (the gated report block and the
@@ -5535,6 +5552,8 @@ def _brief(
             "truncated": bool(packet.get("truncated") or packet.get("live_error")),
             "derived": True,
         }
+        if "issue_status" in features:
+            decision["issue_status"] = features["issue_status"]
         return decision if _defer_budget else _budget_decision(decision, budget_tokens)
 
     packet["derived"] = True
@@ -5555,14 +5574,14 @@ def brief(
 ) -> dict:
     """Build the work packet, then do optional live enrichment outside the lock."""
     if not live:
-        with _SCORING_LOCK:
+        with _SCORING_LOCK, _read_snapshot(conn):
             return _brief(
                 conn, repo, number, budget_tokens, config, False, gh_path,
                 weights, exclude_bots, view,
             )
 
     live_prs: list[int] = []
-    with _SCORING_LOCK:
+    with _SCORING_LOCK, _read_snapshot(conn):
         packet = _brief(
             conn, repo, number, budget_tokens, config, True, gh_path,
             weights, exclude_bots, view, _live_prs_out=live_prs,
@@ -5618,7 +5637,7 @@ def brief_many(
     if owned:
         conn.execute("BEGIN")
     try:
-        prepared = {}
+        prepared = {"issue_statuses": issue_statuses(conn, repo, numbers)}
         return [
             _brief(
                 conn, repo, number, budget_tokens=budget_tokens, config=config,
