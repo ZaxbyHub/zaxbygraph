@@ -455,7 +455,9 @@ LIVE_GH_FAILURE_LEGS = frozenset(
 #: `sync_lock`/`jobs` (present only while a sync runs); the live claim
 #: outcomes keep their evidence keys (login_probes/posts/token, released,
 #: named/open_prs_checked, claims/stale_claims/truncated) — the claims
-#: listings stay ABSENT rather than fabricated. Every other command pins
+#: listings stay ABSENT rather than fabricated. Current issues may carry
+#: issue_status. Open PRs carry draft state, a creation time,
+#: two lists of closure IDs and the latest reviews. Every other command pins
 #: an EMPTY allowlist: its plain success payload must be declared exactly.
 REAL_MINUS_DECLARED_ALLOWLIST: dict[str, frozenset] = {
     "brief": frozenset(),  # the brief leg pins declared == the real always-present set
@@ -464,8 +466,10 @@ REAL_MINUS_DECLARED_ALLOWLIST: dict[str, frozenset] = {
     "claims": frozenset({"claims", "stale_claims", "truncated"}),
     "claim": frozenset({"login_probes", "posts", "token"}),
     "file-history": frozenset(),
-    "item": frozenset(),  # single-number form exact; multi rows allow ITEM_MULTI_EXTRA
-    "open": frozenset(),
+    "item": frozenset({"issue_status"}),
+    "open": frozenset({
+        "closes", "closes_keyword", "created_at", "draft", "issue_status", "latest_reviews",
+    }),
     "overlap": frozenset(),
     "path": frozenset(),
     "pr-guard": frozenset({"named", "open_prs_checked"}),
