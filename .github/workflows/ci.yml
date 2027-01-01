@@ -58,5 +58,9 @@ jobs:
           tests/test_claim_unknown_post.py
           tests/test_claim_fences.py
           tests/test_claim_unknown_post_recovery.py
+          tests/test_open_pr_rows.py
+          tests/test_issue_status_display.py
+          tests/test_issue_status_as_of.py
+          tests/test_open_observation_controls.py
           -q
 
