@@ -2842,6 +2842,11 @@ _TOOL_SHAPES: dict[str, dict] = {
         "data_keys": ("pairs",),
         "data": _props(
             {
+                "unknown_rename_origins": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Renamed files without a usable former path, counted per PR.",
+                },
                 "pairs": {
                     "type": "array",
                     "items": _props(
@@ -3176,6 +3181,11 @@ _TOOL_SHAPES: dict[str, dict] = {
         "data": _props(
             {
                 "repo": _STR,
+                "unknown_rename_origins": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Renamed files without a usable former path, counted per PR.",
+                },
                 "bundles": _open_objects(
                     "bundle payloads: members, file sets, co-changed tests,"
                     " open-PR collisions, dependency order"
