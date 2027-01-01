@@ -107,9 +107,11 @@ class MmapLifecycleTests(unittest.TestCase):
             _seed(db, 1)
             _seed(incoming, 2)
 
-            def export_bytes(tmpdir, target, publisher, parts, manifest, gzip_path):
+            def export_bytes(tmpdir, target, publisher, parts, manifest, gzip_path,
+                             *, allow_revision_loss):
+                self.assertFalse(allow_revision_loss)
                 shutil.copyfile(gzip_path, compressed)
-                return "0" * 40, snapshot.SNAPSHOT_REF
+                return "0" * 40, snapshot.SNAPSHOT_REF, []
 
             with patch.object(snapshot, "_git_publish", side_effect=export_bytes):
                 manifest = snapshot.publish(incoming, "offline", publisher="test")["manifest"]

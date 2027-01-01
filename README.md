@@ -1465,6 +1465,16 @@ or restore a known-good store") is the truth about what the destination
 now serves. Re-pull or restore; a stale sidecar that reverts the view is
 never silently accepted.
 
+### Protecting edit history
+
+Publishing includes the staged store's `revision_count` in the manifest. If the snapshot a reader would select or the ref being replaced has more revisions, publish stops with `revision_loss`. Pull the prior snapshot before syncing, or pass `snapshot publish --allow-revision-loss` to accept the loss explicitly. This override also permits an invalid optional count. Publishing warns when an older manifest has no count or the override accepts an invalid count. Equal counts cannot prove that the two stores saw the same edits.
+
+Keep one writer per destination. Each push checks the observed value of its target ref, including a ref that was absent. A concurrent change can stop publication with `snapshot_changed`. The other ref can still move independently. If a second writer updates it between the comparison and the push, the newer count can escape the guard. A failed source read stops publication even when the other ref is readable. A missing or unreadable manifest on an existing ref gives `bad_manifest`. Preserve the remote evidence, then repair that ref or remove it deliberately before publishing again.
+
+Pull replaces the store without merging history. The result reports `revisions_dropped`, the number of local versions missing from the incoming snapshot. It compares all revision fields except the local row ID, including repeated copies. The comparison stores digests and counts in a temporary SQLite file. Allow temporary disk space for the distinct local revisions. If temporary storage fails, pull reports `revision_comparison_failed` (exit 2) before replacing the destination. Back up local history before pulling if you need to keep it. Pull's `--force` controls destination checks only.
+
+The [scheduled workflow](docs/examples/snapshot-publish.yml) starts from an empty store only when pull reports `snapshot_absent`. Any other refusal or transport failure stops that run.
+
 ### Travel recipe
 
 Publish before you leave (`zaxbygraph snapshot publish <store-repo>`),
@@ -1603,9 +1613,9 @@ Machine-readable rules, worth knowing before scripting against this:
   were released first — see `data.details.released` / `unreleased_comments`).
   **The inspection and source-reachability refusals that answer `1` are
   narrow, not a general rule.** `snapshot pull`'s `dest_uninspectable`,
-  `snapshot pull`'s `source_unreachable` (git could not reach the snapshot
-  SOURCE — a transport or auth failure, carrying git's own message, distinct
-  from `snapshot_absent`'s reachable-source-holds-no-snapshot), and
+  `source_unreachable` from `snapshot pull` or `snapshot publish`
+  (a Git transport or authentication failure while reading a snapshot ref,
+  distinct from a reachable source that reports `snapshot_absent`), and
   `export-corpus`'s `out_is_database`-on-an-uninspectable-path answer `1`,
   because what blocked them was a stat or open fault on the destination or
   store path itself, or a per-attempt failure to reach the source —
