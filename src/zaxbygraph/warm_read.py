@@ -32,7 +32,7 @@ def _eligible(op, params):
     if not (_integer(params.get("limit"), 1, 1000)
             and _integer(params.get("offset"))):
         return False
-    if op == "open":
+    if op in ("open", "open_page"):
         return (params.keys() == {"kind", "label", "limit", "offset"}
                 and params["kind"] in (None, "issue", "pr")
                 and (params["label"] is None or isinstance(params["label"], str)))
@@ -99,7 +99,12 @@ def _valid_data(request, data):
                 and all(isinstance(data.get(name), list)
                         and all(isinstance(v, dict) for v in data[name])
                         for name in ("labels", "comments", "reviews", "files", "edges")))
-    if op == "open":
+    if op == "open_page":
+        if (type(data) is not dict or data.keys() != {"rows", "truncated"}
+                or type(data["truncated"]) is not bool):
+            return False
+        data = data["rows"]
+    if op in ("open", "open_page"):
         return (isinstance(data, list) and len(data) <= params["limit"]
                 and all(row(r) and (not params["kind"] or r["kind"] == params["kind"])
                         and all(isinstance(r.get(k), list)
@@ -193,6 +198,11 @@ class Reader:
             if op == "search" and self.cache is not None and self.cache[0] == key:
                 data = warm_ipc.decode(self.cache[1])["data"]
                 reused = True
+            elif op == "open_page":
+                from .cli import _open_page
+
+                rows, truncated = _open_page(conn, repo=self.repo, **params)
+                data = {"rows": rows, "truncated": truncated}
             else:
                 dispatch = {"item": query.item, "open": query.open_items, "search": query.search}
                 data = dispatch[op](conn, repo=self.repo, **params)

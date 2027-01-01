@@ -1,0 +1,86 @@
+[
+  {
+    "id": 4931334425,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4931334425",
+    "created_at": "2026-12-15T14:50:32Z",
+    "path": "src/zaxbygraph/evaluate.py",
+    "topic": "Visibility-context lifetime"
+  },
+  {
+    "id": 4931334433,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4931334433",
+    "created_at": "2026-12-15T14:50:32Z",
+    "path": "src/zaxbygraph/evaluate.py",
+    "topic": "Per-case disclosures"
+  },
+  {
+    "id": 4931334439,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4931334439",
+    "created_at": "2026-12-15T14:50:32Z",
+    "path": "tests/test_eval_reconciliation_review_supp.py",
+    "topic": "Deterministic lock contention"
+  },
+  {
+    "id": 4931334453,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4931334453",
+    "created_at": "2026-12-15T14:50:33Z",
+    "path": "tests/test_localize_prefilter_parity.py",
+    "topic": "Scan counter frame selection"
+  },
+  {
+    "id": 4933728353,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4933728353",
+    "created_at": "2026-12-15T17:24:40Z",
+    "path": "src/zaxbygraph/evaluate.py",
+    "topic": "Bundle enumeration in other modes"
+  },
+  {
+    "id": 4933728371,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4933728371",
+    "created_at": "2026-12-15T17:24:40Z",
+    "path": "src/zaxbygraph/evaluate.py",
+    "topic": "Held-out closing references"
+  },
+  {
+    "id": 4933728392,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4933728392",
+    "created_at": "2026-12-15T17:24:40Z",
+    "path": "src/zaxbygraph/evaluate.py",
+    "topic": "Malformed discussion timestamps"
+  },
+  {
+    "id": 4933728402,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4933728402",
+    "created_at": "2026-12-15T17:24:40Z",
+    "path": "src/zaxbygraph/evaluate.py",
+    "topic": "Unverifiable localization origins"
+  },
+  {
+    "id": 4933728412,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4933728412",
+    "created_at": "2026-12-15T17:24:40Z",
+    "path": "src/zaxbygraph/evaluate.py",
+    "topic": "Undated fix PR localization denominator"
+  },
+  {
+    "id": 4933728438,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4933728438",
+    "created_at": "2026-12-15T17:24:40Z",
+    "path": "src/zaxbygraph/evaluate.py",
+    "topic": "Paired replay page selection"
+  },
+  {
+    "id": 4933728453,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4933728453",
+    "created_at": "2026-12-15T17:24:40Z",
+    "path": "src/zaxbygraph/evaluate.py",
+    "topic": "Empty affinity weight capture"
+  },
+  {
+    "id": 4933728470,
+    "url": "https://github.com/ZaxbyHub/zaxbygraph/pull/193#discussion_r4933728470",
+    "created_at": "2026-12-15T17:24:40Z",
+    "path": "src/zaxbygraph/evaluate.py",
+    "topic": "Empty sample refusal"
+  }
+]

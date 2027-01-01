@@ -40,6 +40,7 @@ from zaxbygraph.paths import (
 )
 from zaxbygraph.query import (
     _MAX_FETCH_LIMIT,
+    _MAX_SQL_LIMIT,
     apply_item_bounds,
     assert_read_sql,
     churn,
@@ -1367,7 +1368,7 @@ def _open_candidate_read(args: argparse.Namespace, warm):
     return _open_for_read(args, warm=warm)
 
 
-def _run_read(args: argparse.Namespace, query_fn, *extra, warm=None) -> int:
+def _run_read(args: argparse.Namespace, query_fn, *extra, warm=None, with_truncation=False) -> int:
     repo: str | None = None
     db_path: Path | None = None
     try:
@@ -1375,7 +1376,16 @@ def _run_read(args: argparse.Namespace, query_fn, *extra, warm=None) -> int:
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
-        data = warm.data if warm and warm.hit else query_fn(conn, *extra, repo=repo)
+        if warm and warm.hit:
+            if with_truncation:
+                data, truncated = warm.data["rows"], warm.data["truncated"]
+            else:
+                data, truncated = warm.data, False
+        else:
+            data = query_fn(conn, *extra, repo=repo)
+            truncated = False
+            if with_truncation:
+                data, truncated = data
         fresh = _freshness(conn, repo)
         line = _identity_line(conn, repo, db_path)
     except LookupError as exc:
@@ -1423,7 +1433,8 @@ def _run_read(args: argparse.Namespace, query_fn, *extra, warm=None) -> int:
     finally:
         conn.close()
     emit_result(
-        args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line
+        args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line,
+        truncated=truncated,
     )
     return 0
 
@@ -2042,6 +2053,18 @@ def cmd_changes(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _open_page(conn, limit, offset, *, kind, label, repo):
+    page_size = _clamp_limit(limit) if limit is not None else None
+    fetch = page_size
+    if page_size is not None and page_size < _MAX_SQL_LIMIT:
+        fetch += 1
+    rows = open_items(conn, fetch, offset, kind=kind, label=label, repo=repo)
+    truncated = page_size is not None and len(rows) > page_size
+    if truncated:
+        rows.pop()
+    return rows, truncated
+
+
 def cmd_open(args: argparse.Namespace) -> int:
     limit = getattr(args, "limit", None)
     offset = getattr(args, "offset", 0)
@@ -2049,12 +2072,10 @@ def cmd_open(args: argparse.Namespace) -> int:
     label = getattr(args, "label", None)
 
     def _query(conn: sqlite3.Connection, repo: str | None):
-        return open_items(
-            conn, limit, offset, kind=kind, label=label, repo=repo
-        )
+        return _open_page(conn, limit, offset, kind=kind, label=label, repo=repo)
 
-    warm = _warm_candidate(args, "open", limit=limit, offset=offset, kind=kind, label=label)
-    return _run_read(args, _query, warm=warm)
+    warm = _warm_candidate(args, "open_page", limit=limit, offset=offset, kind=kind, label=label)
+    return _run_read(args, _query, warm=warm, with_truncation=True)
 
 
 def cmd_path(args: argparse.Namespace) -> int:
@@ -2161,8 +2182,7 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
         conn.close()
     emit_result(
         args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line,
-        truncated=query_fn in (_brief_batch_query, _brief_query, _bundle_query)
-        and bool(data.get("truncated")),
+        truncated=isinstance(data, dict) and bool(data.get("truncated")),
     )
     return 0
 
@@ -4262,10 +4282,10 @@ _ITEM_COLUMN_TYPES = {
     "item_type": {"type": ["string", "null"]},
     "labels_text": {"type": ["string", "null"]},
     "locked": {"type": ["boolean", "integer", "null"]},
-    "merge_commit": {"type": ["object", "null"]},
+    "merge_commit": {"type": ["string", "null"]},
     "merged_at": {"type": ["string", "null"]},
-    "merged_by": {"type": ["object", "null"]},
-    "milestone": {"type": ["object", "null"]},
+    "merged_by": {"type": ["string", "null"]},
+    "milestone": {"type": ["string", "null"]},
     "node_id": {"type": ["string", "null"]},
     "paths_text": {"type": ["string", "null"]},
     "reactions_total": {"type": ["integer", "null"]},
@@ -4569,7 +4589,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Omit bot-authored comments and reviews (actors.is_bot=1),"
         " filtered in the query before omission counting; reports"
-        " bots_omitted (excluded comment+review rows)",
+        " bots_omitted (excluded live rows). Historical views also omit"
+        " deleted child text and report deleted_histories_omitted.",
     )
     sp.add_argument(
         "--history",
@@ -4581,7 +4602,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_of",
         default=None,
         metavar="T",
-        help="Reconstruct the item's text entities as of GitHub time T (ISO-8601)",
+        help="Reconstruct text and undo later dated closures and merges at T (ISO-8601)",
     )
     sp.set_defaults(func=cmd_item)
 
