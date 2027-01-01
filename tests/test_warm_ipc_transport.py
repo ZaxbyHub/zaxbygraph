@@ -27,6 +27,40 @@ class TransportTests(unittest.TestCase):
         return time.monotonic() + 1
 
 
+    def test_valid_close_stops_when_reply_ack_times_out(self):
+        from zaxbygraph.warm_read import Reader
+        from pathlib import Path
+
+        class MissingAcknowledgement(Partial):
+            def read(self, size, deadline):
+                if not self.incoming:
+                    raise TimeoutError("reply acknowledgement timed out")
+                return super().read(size, deadline)
+
+        nonce = "a" * 32
+        request = json.dumps({"op": "close", "nonce": nonce}).encode()
+        stream = MissingAcknowledgement(struct.pack("!I", len(request)) + request)
+        reader = Reader(Path(__file__), "owner/repo")
+        reader.cache = object()
+        self.assertTrue(reader.serve_one(ipc.Connection(stream, lambda: None), self.deadline()))
+        self.assertEqual(
+            ipc.receive(Partial(stream.output), ipc.MAX_REPLY, self.deadline()),
+            {"closed": True, "nonce": nonce},
+        )
+        self.assertIsNone(reader.cache)
+
+    def test_valid_close_stops_when_reply_ack_eof(self):
+        from zaxbygraph.warm_read import Reader
+        from pathlib import Path
+
+        nonce = "a" * 32
+        request = json.dumps({"op": "close", "nonce": nonce}).encode()
+        stream = Partial(struct.pack("!I", len(request)) + request)
+        reader = Reader(Path(__file__), "owner/repo")
+        reader.cache = object()
+        self.assertTrue(reader.serve_one(ipc.Connection(stream, lambda: None), self.deadline()))
+        self.assertIsNone(reader.cache)
+
     def test_encode_preflight_counts_escaped_keys_and_values(self):
         value = {"\\\n" * 600: ["é" * 1200, "end"]}
         expected = json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")

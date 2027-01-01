@@ -13,7 +13,8 @@
   ID to opt in to repeated `item`, `open` and `search` reads. Unsupported
   requests and unavailable or stale replies fall back to a direct read.
   Use `mcp --close-warm-read SESSION` to stop the reader. The published
-  performance measurements cover Linux only.
+  performance measurements cover Linux only. Open queries also use a SQLite
+  planner hint in both direct and warm-reader paths.
 
 ## [0.10.0]
 

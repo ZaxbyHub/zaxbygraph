@@ -208,7 +208,11 @@ class Reader:
         request = connection.receive(deadline)
         if (request.keys() == {"op", "nonce"} and request["op"] == "close"
                 and valid_nonce(request["nonce"])):
-            connection.send({"closed": True, "nonce": request["nonce"]}, deadline)
+            try:
+                connection.send({"closed": True, "nonce": request["nonce"]}, deadline)
+            except (OSError, ValueError, EOFError):
+                # The validated request closes the service even if its reply is lost.
+                pass
             self.cache = None
             return True
         reply, key, reused = self._answer(request, deadline)
