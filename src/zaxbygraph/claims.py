@@ -961,11 +961,11 @@ def _resolve_login_trust(
     both membership probes conclusively MISS, a viewerPermission of
     ADMIN/MAINTAIN/WRITE corroborates (the frozen contract's third leg);
     a probe FAILURE raises (github_unreachable) and is never masked."""
-    owner, _name = _split_repo(repo)
     repo_rec = _json_call(runner, ["gh", "api", f"repos/{repo}"], f"repos/{repo}")
     if not isinstance(repo_rec, dict):
         raise _GhFailure(f"gh repos/{repo} returned an unexpected payload shape")
     current = _current_repository(repo_rec, repo)
+    current_owner, current_name = _split_repo(current)
     owner_login = ((repo_rec.get("owner") or {}).get("login")) or ""
     user_rec = _json_call(runner, ["gh", "api", "user"], "user")
     if not isinstance(user_rec, dict) or not user_rec.get("login"):
@@ -978,7 +978,7 @@ def _resolve_login_trust(
     probes["owner_match"] = False
 
     org_rc, org_out, org_err = runner(
-        ["gh", "api", f"orgs/{owner}/members/{login}"]
+        ["gh", "api", f"orgs/{current_owner}/members/{login}"]
     )
     org = _probe_result(org_rc, org_out, org_err)
     probes["org_membership"] = org
@@ -990,7 +990,7 @@ def _resolve_login_trust(
         return True, probes, current
 
     coll_rc, coll_out, coll_err = runner(
-        ["gh", "api", f"repos/{repo}/collaborators/{login}"]
+        ["gh", "api", f"repos/{current}/collaborators/{login}"]
     )
     collab = _probe_result(coll_rc, coll_out, coll_err)
     probes["collaborator"] = collab
@@ -1009,7 +1009,7 @@ def _resolve_login_trust(
             runner,
             ["gh", "api", "graphql", "-f",
              "query={ repository(owner: \"%s\", name: \"%s\") { viewerPermission } }"
-             % (owner, _name)],
+             % (current_owner, current_name)],
             "graphql viewerPermission",
         )
     except _GhFailure:

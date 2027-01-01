@@ -33,9 +33,35 @@ class GitDiscoveryTimeout(RepoError):
     pass
 
 
+_IDENTITY_NUMBER_RE = re.compile(r"[0-9]+")
+_IDENTITY_NUMBER_MAX_DIGITS = 19
+_IDENTITY_NUMBER_MAX_VALUE = 2**63 - 1
+
+
+def _identity_number(value: object, *, legacy_zero: bool) -> int | None:
+    """Return a bounded item number for a real int or decimal string."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    elif (
+        isinstance(value, str)
+        and len(value) <= _IDENTITY_NUMBER_MAX_DIGITS
+        and _IDENTITY_NUMBER_RE.fullmatch(value)
+    ):
+        number = int(value)
+    else:
+        return None
+    if number < 0 or number > _IDENTITY_NUMBER_MAX_VALUE:
+        return None
+    if number == 0 and not legacy_zero:
+        return None
+    return number
+
+
 def _repository_in_url(
     value: object, *, repository: bool = False, legacy_zero: bool = False,
-) -> tuple[str, str] | None:
+) -> tuple[str, str, str | None] | None:
     """Read the repository name and forge from a web, REST or Enterprise URL."""
     if not isinstance(value, str) or not value or any(c.isspace() for c in value):
         return None
@@ -67,14 +93,17 @@ def _repository_in_url(
         host = host.removeprefix("api.")
     if rest:
         parts = parts[1:]
+    item_number = None
     if repository:
         if len(parts) != 2 or not rest:
             return None
-    elif (len(parts) != 4 or parts[2] not in ("issues", "pull", "pulls")
-          or not parts[3].isascii() or not parts[3].isdecimal()
-          or (not parts[3].strip("0") and not (legacy_zero and parts[3] == "0"))):
-        return None
-    return validate_slug(f"{parts[0]}/{parts[1]}"), host
+    else:
+        if (len(parts) != 4 or parts[2] not in ("issues", "pull", "pulls")
+                or not parts[3].isascii() or not parts[3].isdecimal()
+                or (not parts[3].strip("0") and not (legacy_zero and parts[3] == "0"))):
+            return None
+        item_number = parts[3]
+    return validate_slug(f"{parts[0]}/{parts[1]}"), host, item_number
 
 
 def item_identity(
@@ -85,6 +114,11 @@ def item_identity(
     Older snapshots and offline sources can omit repository metadata. When
     GitHub supplies multiple identities they must agree before we use them.
     """
+    item_number = None
+    if "number" in raw:
+        item_number = _identity_number(raw["number"], legacy_zero=legacy_zero)
+        if item_number is None:
+            raise RepoError("malformed number in GitHub payload")
     names: set[str] = set()
     forges: set[str] = set()
     for field in ("html_url", "url", "repository_url"):
@@ -95,7 +129,13 @@ def item_identity(
         )
         if identity is None:
             raise RepoError(f"malformed {field} in GitHub payload")
-        slug, forge = identity
+        slug, forge, url_number = identity
+        if item_number is not None and url_number is not None:
+            parsed_number = _identity_number(url_number, legacy_zero=legacy_zero)
+            if parsed_number is None:
+                raise RepoError(f"malformed item number in {field} in GitHub payload")
+            if parsed_number != item_number:
+                raise RepoError(f"number in {field} does not match GitHub payload")
         names.add(slug)
         forges.add(forge)
 
