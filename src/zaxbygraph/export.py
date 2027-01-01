@@ -839,6 +839,7 @@ def write_corpus(
             meta = {
                 r["key"]: r["value"]
                 for r in conn.execute("SELECT key, value FROM meta ORDER BY key")
+                if not r["key"].startswith("sidecar_")
             }
 
             manifest = {

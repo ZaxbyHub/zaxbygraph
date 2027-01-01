@@ -1,4 +1,4 @@
-# Schema reference (schema version 15, `PRAGMA user_version` = 15)
+# Schema reference (schema version 16, `PRAGMA user_version` = 16)
 
 Canonical column reference for `zaxbygraph sql`. Everything here was read from a
 live database with `PRAGMA table_info`; if you change `src/zaxbygraph/schema.sql`,
@@ -639,6 +639,14 @@ Replaced only when the commits section was fetched complete. The derived
 `closes_keyword` edges (a commit message saying `fixes #N`, evidence
 `commit <sha> closing keyword`) re-derive from these RETAINED rows on every
 ingest, so a REST or overflowed re-ingest never retracts them.
+
+`meta` may also hold commit-bound JSONL sidecar tokens. Keys beginning with
+`sidecar_` embed the resolved sidecar directory path and stay local to the
+store: corpus exports and published snapshots omit them. If
+`events.jsonl.recovery` exists, settlement and replay refuse the sidecar until
+an operator repairs the recording and deletes that marker file. Sidecar appends
+are flushed but not `fsync`ed: the recording survives a process exit but not an
+OS power loss, and the SQLite database is the authoritative record.
 
 ## sync_state
 

@@ -526,9 +526,8 @@ _COPY_TABLES = (
     ("sync_pending", None),
     # v16 per-item skip memory (issue #229): keyed (repo, number, attempt,
     # occurrence), so it leads with (repo, number) like the other children and
-    # the drift guard demands it. It is copied because it carries the attempt's
-    # skip evidence: dropping it would let an adopted corpus re-fetch details a
-    # completed attempt already had.
+    # the drift guard demands it. Rows for the active attempt can preserve its
+    # skip evidence; stale rows are harmless but are pruned at attempt rotation.
     ("sync_attempt_items", None),
 )
 

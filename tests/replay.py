@@ -118,7 +118,10 @@ class JsonlReplaySource:
         # even when the events.jsonl write failed.
         recovery_marker = self._path.parent / "events.jsonl.recovery"
         if recovery_marker.exists():
-            raise ValueError("sidecar has an unresolved truncation recovery obligation")
+            raise ValueError(
+                f"sidecar has an unresolved truncation recovery obligation at "
+                f"{recovery_marker}; delete {recovery_marker} to clear"
+            )
         text = self._path.read_text(encoding="utf-8")
         ends_with_newline = text.endswith("\n")
         # Split on PHYSICAL newlines only (issue #229 SC-7): str.splitlines()
@@ -147,10 +150,25 @@ class JsonlReplaySource:
             resource = record.get("resource")
             payload = record.get("payload")
             if record.get("recovery") == "sidecar-truncation-failed":
-                raise ValueError("sidecar has an unresolved truncation recovery obligation")
+                raise ValueError(
+                    "sidecar has an unresolved in-band truncation recovery obligation; "
+                    "the marker-file repair applies only when events.jsonl.recovery exists"
+                )
             elif resource == "item_bundle" and isinstance(payload, dict):
+                token = payload.get("token")
+                if isinstance(token, str):
+                    all_tokens.append(token)
+                    last_bundle_token = token
+                owner = payload.get("owner")
+                if isinstance(owner, str) and "\x1f" in owner:
+                    owner_repos.add(owner.split("\x1f", 1)[0])
+                raw_number = payload.get("number")
+                if isinstance(raw_number, bool) or not isinstance(raw_number, (int, str)):
+                    continue
                 try:
-                    number = int(payload.get("number"))
+                    number = int(raw_number)
+                    if number < 1:
+                        continue
                 except (TypeError, ValueError):
                     continue
                 if not isinstance(payload.get("children_complete"), dict):
@@ -158,18 +176,6 @@ class JsonlReplaySource:
                         **payload,
                         "children_complete": _absent_completeness(),
                     }
-                token = payload.get("token")
-                if isinstance(token, str):
-                    # Track EVERY tokenized bundle's token, not just the
-                    # deduplicated one, so an unacknowledged duplicate of an
-                    # earlier observation cannot hide the unresolved tail (R20).
-                    # Never reset to None: a later tokenless (legacy) bundle must
-                    # not clear the last tokenized token.
-                    all_tokens.append(token)
-                    last_bundle_token = token
-                owner = payload.get("owner")
-                if isinstance(owner, str) and "\x1f" in owner:
-                    owner_repos.add(owner.split("\x1f", 1)[0])
                 identity = _bundle_identity(
                     {k: v for k, v in payload.items() if k != "token"}
                 )
@@ -194,7 +200,15 @@ class JsonlReplaySource:
                 if isinstance(rel_owner, str) and "\x1f" in rel_owner:
                     owner_repos.add(rel_owner.split("\x1f", 1)[0])
                 release_events.append(("legacy", rel))
-            elif resource == "release_bundle" and isinstance(payload, dict):
+            elif resource == "release_bundle":
+                if not isinstance(payload, dict):
+                    # A release bundle whose payload is not an object is
+                    # corruption; refuse it rather than silently omitting the
+                    # snapshot (issue #229).
+                    raise ValueError(
+                        "sidecar has a malformed release_bundle "
+                        "(payload is not an object)"
+                    )
                 # A release snapshot is a tokenized bundle (issue #229 R38):
                 # collect it with its token; it is applied only once its
                 # release_bundle_commit acknowledges it. The owner stamp feeds
@@ -207,6 +221,15 @@ class JsonlReplaySource:
                 rels = payload.get("releases")
                 if isinstance(rels, list):
                     release_events.append(("bundle", payload.get("token"), rels))
+                else:
+                    # A tokenized snapshot whose releases is not a list is
+                    # corruption, not a no-op: refusing it keeps its token in the
+                    # orphan/unacknowledged contract instead of silently dropping
+                    # the bundle (issue #229).
+                    raise ValueError(
+                        "sidecar has a malformed release_bundle "
+                        "(releases is not a list)"
+                    )
             elif resource == "release_bundle_commit" and isinstance(payload, dict):
                 tok = payload.get("token")
                 if isinstance(tok, str):
@@ -231,7 +254,8 @@ class JsonlReplaySource:
         # token. Replay cannot tell the two apart, so it must not present a stale
         # snapshot as current — it REFUSES the unresolved recording instead of
         # skipping the snapshot. Settlement re-acknowledges a committed tail (or
-        # truncates an orphan) before the next replay. A tokenless (legacy)
+        # truncates an orphan) at the next settlement — the next sync start —
+        # not before every replay. A tokenless (legacy)
         # bundle is accepted. Sharing one ordered sequence keeps a legacy record
         # that follows a snapshot from being silently discarded.
         for ev in release_events:

@@ -1736,6 +1736,62 @@ def _scenario_sidecar_postcommit_unacked_is_preserved() -> None:
     td.cleanup()
 
 
+def _scenario_sidecar_relocated_after_commit_reacks() -> None:
+    """A commit token stays valid when the sidecar directory moves."""
+    from zaxbygraph import sync as sync_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    old_dir = root / "old"
+    new_dir = root / "new"
+    old_dir.mkdir()
+    (old_dir / "events.jsonl").write_text("", encoding="utf-8")
+    src = FakeGitHubSource()
+    src.add_issue(issue(1, title="relocated", updated_at=ts(10)))
+    real_ack = sync_mod._acknowledge_sidecar_bundle
+
+    def lose_ack(handle, token):
+        return None
+
+    sync_mod._acknowledge_sidecar_bundle = lose_ack
+    try:
+        sync_repo(conn, src, REPO, jsonl_path=old_dir, numbers=[1])
+    finally:
+        sync_mod._acknowledge_sidecar_bundle = real_ack
+    new_dir.mkdir()
+    (new_dir / "events.jsonl").write_bytes((old_dir / "events.jsonl").read_bytes())
+    sync_mod._settle_sidecar(conn, new_dir, REPO)
+    replay_db = connect(root / "replay-relocated.db")
+    init_schema(replay_db)
+    try:
+        sync_repo(replay_db, JsonlReplaySource(new_dir / "events.jsonl"), REPO)
+        assert replay_db.execute(
+            "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
+        ).fetchone() is not None
+    finally:
+        replay_db.close()
+        conn.close()
+        td.cleanup()
+
+
+def _scenario_three_force_syncs_prune_attempt_rows() -> None:
+    """Fresh forced attempts retain only the active attempt's memo rows."""
+    td, conn = _open_store()
+    try:
+        src = RecordingDetailSource()
+        _seed(src, 3)
+        sync_repo(conn, src, REPO)
+        for _ in range(3):
+            sync_repo(conn, src, REPO, force=True)
+            distinct = conn.execute(
+                "SELECT COUNT(DISTINCT attempt) FROM sync_attempt_items WHERE repo = ?",
+                (REPO,),
+            ).fetchone()[0]
+            assert distinct == 1
+    finally:
+        conn.close()
+        td.cleanup()
+
 def _scenario_sidecar_truncation_failure_is_ineligible() -> None:
     import json
     from zaxbygraph import sync as sync_mod
@@ -1794,8 +1850,10 @@ def _scenario_sidecar_truncation_failure_is_ineligible() -> None:
         )
         try:
             JsonlReplaySource(events)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            assert "in-band truncation recovery obligation" in str(exc), (
+                f"replay refusal must name the in-band recovery marker, got: {exc}"
+            )
         else:
             raise AssertionError("sidecar with recovery obligation must not replay")
     finally:
@@ -1926,13 +1984,15 @@ def _scenario_sidecar_double_failure_marker() -> None:
     marker = events_dir / "events.jsonl.recovery"
     assert marker.exists(), "a failed sentinel write must leave a durable marker"
     try:
-        JsonlReplaySource(events_dir / "events.jsonl")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("sidecar with a durable recovery marker must not replay")
-    raw_conn.close()
-    td.cleanup()
+        try:
+            JsonlReplaySource(events_dir / "events.jsonl")
+        except ValueError as exc:
+            assert "recovery" in str(exc), f"unexpected refusal: {exc}"
+        else:
+            raise AssertionError("sidecar with a durable recovery marker must not replay")
+    finally:
+        raw_conn.close()
+        td.cleanup()
 
 
 def _scenario_sidecar_partial_line_tolerated() -> None:
@@ -2087,8 +2147,11 @@ def _scenario_recovery_marker_blocks_sync() -> None:
     src.add_issue(issue(1, title="one"))
     try:
         sync_repo(conn, src, REPO, jsonl_path=events_dir)
-    except ValueError:
-        pass
+    except ValueError as exc:
+        marker = events_dir / "events.jsonl.recovery"
+        assert str(marker) in str(exc) and f"delete {marker} to clear" in str(exc), (
+            f"refusal must name the marker and repair, got: {exc}"
+        )
     else:
         raise AssertionError("a recovery marker must block a sidecar sync")
     conn.close()
@@ -2323,14 +2386,11 @@ def _scenario_gone_fold_no_live_shell_without_verdict() -> None:
     assert conn.execute(
         "SELECT 1 FROM items WHERE repo = ? AND number = 1", (REPO,)
     ).fetchone() is None, "a crashed 404 must not leave a live shell without verdict"
-    # The orphan gone bundle (flushed, unacked) is refused by replay.
+    # The failed mark truncates its appended bundle, so replay sees no orphan.
     events = events_dir / "events.jsonl"
-    try:
-        JsonlReplaySource(events)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("the orphan gone bundle must be refused")
+    assert events.read_text(encoding="utf-8") == "", (
+        "a failed gone transaction must truncate its sidecar tail"
+    )
     conn.close()
     td.cleanup()
 
@@ -3949,8 +4009,8 @@ def _scenario_release_transaction_failure_excludes_uncommitted_snapshot() -> Non
 
     assert raised is not None, "the release transaction fault must propagate"
     text = events.read_text(encoding="utf-8")
-    assert '"resource": "release_bundle"' in text, (
-        "the flushed snapshot must be present in the sidecar"
+    assert '"resource": "release_bundle"' not in text, (
+        "a failed release transaction must truncate its orphaned bundle"
     )
     assert '"resource": "release_bundle_commit"' not in text, (
         "a rolled-back snapshot must not be acknowledged"
@@ -3967,9 +4027,7 @@ def _scenario_release_transaction_failure_excludes_uncommitted_snapshot() -> Non
     )
     conn.close()
 
-    # Replay must REFUSE the unresolved recording: the snapshot's commit status
-    # is unknown (it may have committed with its acknowledgement lost, or rolled
-    # back), so replay must not present a stale set (issue #229 R38/SC-15).
+    # Replay accepts the file after rollback removed the uncommitted snapshot.
     replay_db = connect(root / "replay.db")
     init_schema(replay_db)
     raised = None
@@ -3978,13 +4036,7 @@ def _scenario_release_transaction_failure_excludes_uncommitted_snapshot() -> Non
             sync_repo(replay_db, JsonlReplaySource(events), REPO)
         except ValueError as exc:
             raised = exc
-        assert raised is not None, (
-            "replay must refuse a recording whose release snapshot never "
-            "committed"
-        )
-        assert "unacknowledged release_bundle" in str(raised), (
-            f"the refusal must name the unresolved snapshot: {raised!r}"
-        )
+        assert raised is None, f"replay should accept the cleaned sidecar: {raised!r}"
     finally:
         replay_db.close()
     td.cleanup()
@@ -4448,6 +4500,62 @@ def _scenario_bulk_omitted_payload_drop_consumed() -> None:
         td.cleanup()
 
 
+def _scenario_sidecar_meta_never_exports() -> None:
+    """FB-009: sidecar_* meta rows never leave the store.
+
+    A committed sidecar token is recorded in meta under a sidecar_ key that
+    embeds the local sidecar directory path. Corpus exports (write_corpus
+    manifest) and published snapshot backups (_staged_backup) must omit
+    them, so neither a published corpus nor a snapshot carries local paths.
+    """
+    import io
+
+    from zaxbygraph import export as export_mod
+    from zaxbygraph import snapshot as snapshot_mod
+
+    td, conn = _open_store()
+    root = Path(td.name)
+    events = root / "events"
+    events.mkdir()
+    try:
+        src = FakeGitHubSource()
+        src.add_issue(issue(1, title="exported", updated_at=ts(10)))
+        sync_repo(conn, src, REPO, jsonl_path=events)
+        rows = conn.execute(
+            "SELECT key FROM meta WHERE key LIKE 'sidecar_%'"
+        ).fetchall()
+        assert rows, "the sidecar commit token must be recorded in meta"
+        # Corpus export: the manifest meta must omit every sidecar_ key.
+        buf = io.BytesIO()
+        manifest = export_mod.write_corpus(
+            conn, REPO, buf, None, frozenset(), False,
+            str(root / "history.db"),
+        )
+        exported_meta = manifest.get("meta") or {}
+        assert not any(
+            key.startswith("sidecar_") for key in exported_meta
+        ), f"corpus export leaked sidecar meta: {sorted(exported_meta)}"
+        # Snapshot backup: the staged copy must carry no sidecar_ rows.
+        staged = root / "staged.db"
+        snapshot_mod._staged_backup(conn, staged)
+        staged_conn = connect(staged)
+        try:
+            leaked = staged_conn.execute(
+                "SELECT key FROM meta WHERE key LIKE 'sidecar_%'"
+            ).fetchall()
+            assert not leaked, f"snapshot backup leaked sidecar meta: {leaked}"
+        finally:
+            staged_conn.close()
+    finally:
+        conn.close()
+        # _staged_backup's `with sqlite3.connect(...)` commits but never
+        # closes its destination handle; drop the last reference so Windows
+        # can delete staged.db during cleanup.
+        import gc
+        gc.collect()
+        td.cleanup()
+
+
 def test_skips_completed() -> None:
     """AC1: a full sync restart after an interruption must not fetch the
     details of items that the same attempt completed. RED at base, GREEN
@@ -4476,6 +4584,7 @@ def test_skips_completed() -> None:
     _scenario_legacy_replay_refetch()
     _scenario_targeted_refresh_not_skipped()
     _scenario_force_reset_rotates_atomically()
+    _scenario_three_force_syncs_prune_attempt_rows()
     _scenario_stale_deleted_refetch()
     _scenario_replay_covered_page_cursor()
     _scenario_bundle_write_failure_recoverable()
@@ -4483,6 +4592,7 @@ def test_skips_completed() -> None:
     _scenario_commit_failure_removes_bundle()
     _scenario_sidecar_precommit_orphan_is_refused()
     _scenario_sidecar_postcommit_unacked_is_preserved()
+    _scenario_sidecar_relocated_after_commit_reacks()
     _scenario_sidecar_truncation_failure_is_ineligible()
     _scenario_sidecar_double_failure_marker()
     _scenario_sidecar_partial_line_tolerated()
@@ -4505,6 +4615,7 @@ def test_skips_completed() -> None:
     _scenario_replay_fully_covered_cursor()
     _scenario_dropped_section_refetch()
     _scenario_bulk_malformed_row_does_not_shift_occurrence()
+    _scenario_sidecar_meta_never_exports()
     _scenario_bulk_drop_snapshot_per_occurrence()
     _scenario_replay_single_owner_other_repo_refused()
     _scenario_replay_foreign_release_refused()

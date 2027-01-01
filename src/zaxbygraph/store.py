@@ -1641,6 +1641,14 @@ def mark_sync_finished(
     if not targeted and obligation == 0:
         state_cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
         if "full_sync_attempt" in state_cols:
+            attempt = conn.execute(
+                "SELECT full_sync_attempt FROM sync_state WHERE repo = ?", (repo,)
+            ).fetchone()
+            if attempt is not None and attempt[0] is not None:
+                conn.execute(
+                    "DELETE FROM sync_attempt_items WHERE repo = ? AND attempt <> ?",
+                    (repo, attempt[0]),
+                )
             conn.execute(
                 "UPDATE sync_state SET full_sync_attempt = NULL WHERE repo = ?",
                 (repo,),

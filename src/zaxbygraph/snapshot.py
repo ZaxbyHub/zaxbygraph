@@ -598,6 +598,7 @@ def _staged_backup(conn: sqlite3.Connection, staged: Path) -> None:
         c2.execute("PRAGMA foreign_keys = OFF")
         c2.execute("BEGIN IMMEDIATE")
         try:
+            c2.execute("DELETE FROM meta WHERE key LIKE 'sidecar_%'")
             c2.execute("DROP TABLE IF EXISTS change_events")
             c2.execute("DROP TABLE IF EXISTS change_repos")
             c2.commit()

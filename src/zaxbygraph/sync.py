@@ -533,6 +533,8 @@ def _persisted_covered(
     ).fetchone()
     if row is None or row["details_complete"] != 1:
         return False
+    if row["updated_at"] is None or row_ts is None:
+        return False
     if row["updated_at"] != row_ts:
         return False
     if bool(row["bulk_children"]) != bulk_children:
@@ -1238,6 +1240,7 @@ def _mark_gone_stmts(
 def _mark_gone(
     conn: sqlite3.Connection, repo: str, number: int, verdict: str, note: str,
     *, sidecar_token: str | None = None, sidecar_dir: Path | None = None,
+    sidecar_handle: TextIO | None = None, sidecar_offset: int | None = None,
 ) -> None:
     """Record a deletion verdict in place (issue #5 AC5): items.state changes,
     the row stays (edges pointing at it survive), and a fetch_log trail names
@@ -1246,14 +1249,21 @@ def _mark_gone(
     SC-5): the token is stored in the SAME transaction under the sidecar's own
     key, so a crash before the commit leaves the bundle unacknowledged and
     replay refuses it, and a second sidecar cannot invalidate it (R21)."""
-    conn.execute("BEGIN IMMEDIATE")
     try:
+        conn.execute("BEGIN IMMEDIATE")
         _mark_gone_stmts(conn, repo, number, verdict, note)
         if sidecar_token is not None and sidecar_dir is not None:
             set_meta(conn, _sidecar_token_key(repo, sidecar_dir), sidecar_token)
         conn.commit()
     except BaseException:
-        conn.rollback()
+        # Cleanup must not mask the transaction fault; an untruncated tail is
+        # still fail-closed (settlement re-checks it on the next open).
+        try:
+            conn.rollback()
+            if sidecar_handle is not None and sidecar_offset is not None:
+                _truncate_jsonl_bundle(sidecar_handle, sidecar_offset)
+        except BaseException:
+            pass
         raise
 
 
@@ -1378,6 +1388,7 @@ def _ingest_and_mark_gone(
     _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
     _sidecar_dir = _sidecar_dir_of(jsonl_handle)
     _gone_owner = _sidecar_owner(conn, repo)
+    _gone_offset = None
     # Every sidecar writer shares one serialization boundary (issue #229 SC-4):
     # the gone bundle's append, commit and acknowledgement run under the same
     # write lock the item and torn paths hold, so a concurrent writer's rollback
@@ -1388,6 +1399,9 @@ def _ingest_and_mark_gone(
         # appending the gone bundle, so it cannot bury (or be buried with) an
         # orphan (R30/SC-4). Cheap tail-only settlement.
         _settle_sidecar_for_handle(conn, jsonl_handle, repo)
+        if jsonl_handle is not None:
+            jsonl_handle.seek(0, os.SEEK_END)
+            _gone_offset = jsonl_handle.tell()
         if not exists:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1407,7 +1421,12 @@ def _ingest_and_mark_gone(
                                    token=_gone_token, owner=_gone_owner)
                 conn.commit()
             except BaseException:
-                conn.rollback()
+                try:
+                    conn.rollback()
+                    if jsonl_handle is not None and _gone_offset is not None:
+                        _truncate_jsonl_bundle(jsonl_handle, _gone_offset)
+                except BaseException:
+                    pass
                 raise
             ingested_here = 1
         else:
@@ -1430,7 +1449,12 @@ def _ingest_and_mark_gone(
                                    token=_gone_token, owner=_gone_owner)
                 conn.commit()
             except BaseException:
-                conn.rollback()
+                try:
+                    conn.rollback()
+                    if jsonl_handle is not None and _gone_offset is not None:
+                        _truncate_jsonl_bundle(jsonl_handle, _gone_offset)
+                except BaseException:
+                    pass
                 raise
         if jsonl_handle is not None:
             _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
@@ -1575,12 +1599,17 @@ def _numbered_payloads(
                     # Settle any unresolved tail from another writer UNDER the
                     # lock before appending (R30/SC-4). Cheap tail-only settle.
                     _settle_sidecar_for_handle(conn, jsonl_handle, repo)
+                    _gone_offset = None
+                    if jsonl_handle is not None:
+                        jsonl_handle.seek(0, os.SEEK_END)
+                        _gone_offset = jsonl_handle.tell()
                     _write_gone_bundle(
                         jsonl_handle, n, _stored_list_raw(conn, repo, n), gone_note,
                         token=_gone_token, owner=_sidecar_owner(conn, repo),
                     )
                     _mark_gone(conn, repo, n, "deleted", gone_note, sidecar_token=_gone_token,
-                               sidecar_dir=_sidecar_dir_of(jsonl_handle))
+                               sidecar_dir=_sidecar_dir_of(jsonl_handle),
+                               sidecar_handle=jsonl_handle, sidecar_offset=_gone_offset)
                     if jsonl_handle is not None:
                         _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
             elif exists:
@@ -1652,12 +1681,17 @@ def _numbered_payloads(
                 # Settle any unresolved tail from another writer UNDER the
                 # lock before appending (R30/SC-4). Cheap tail-only settle.
                 _settle_sidecar_for_handle(conn, jsonl_handle, repo)
+                _gone_offset = None
+                if jsonl_handle is not None:
+                    jsonl_handle.seek(0, os.SEEK_END)
+                    _gone_offset = jsonl_handle.tell()
                 _write_gone_bundle(
                     jsonl_handle, n, _stored_list_raw(conn, repo, n), gone_note,
                     token=_gone_token, owner=_sidecar_owner(conn, repo),
                 )
                 _mark_gone(conn, repo, n, "deleted", gone_note, sidecar_token=_gone_token,
-                           sidecar_dir=_sidecar_dir_of(jsonl_handle))
+                           sidecar_dir=_sidecar_dir_of(jsonl_handle),
+                           sidecar_handle=jsonl_handle, sidecar_offset=_gone_offset)
                 if jsonl_handle is not None:
                     _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
             state["target_unavailable"].add(n)
@@ -1825,6 +1859,10 @@ def _retry_torn_pending(
                         # Settle any unresolved tail from another writer UNDER
                         # the lock before appending (R30/SC-4). Cheap tail-only.
                         _settle_sidecar_for_handle(conn, jsonl_handle, repo)
+                        _gone_offset = None
+                        if jsonl_handle is not None:
+                            jsonl_handle.seek(0, os.SEEK_END)
+                            _gone_offset = jsonl_handle.tell()
                         _write_gone_bundle(
                             jsonl_handle, n, stored, gone_note,
                             "deleted" if status == 404 else "transferred",
@@ -1833,7 +1871,8 @@ def _retry_torn_pending(
                         _mark_gone(conn, repo, n,
                                    "deleted" if status == 404 else "transferred",
                                    gone_note, sidecar_token=_gone_token,
-                                   sidecar_dir=_sidecar_dir_of(jsonl_handle))
+                                   sidecar_dir=_sidecar_dir_of(jsonl_handle),
+                                   sidecar_handle=jsonl_handle, sidecar_offset=_gone_offset)
                         if jsonl_handle is not None:
                             _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
                 else:
@@ -1957,6 +1996,10 @@ def _retry_torn_pending(
                 conn, repo, _current_attempt(conn, repo), n,
                 torn_ord if torn_ord is not None else 0,
                 row, children_complete, flags, bool(ingest_partial),
+                # A torn retry fetches per item, so it records
+                # bulk_children=False. The resume skip contract still skips a
+                # resolved torn item on its completeness profile (the frozen
+                # scenario asserts the skip), so this is not a re-fetch path.
                 False, include_patches,
             )
             # The sidecar lock is already held (acquired before BEGIN IMMEDIATE).
@@ -2180,12 +2223,18 @@ def _deletion_pass(
             # bound to the mark's commit by a token (issue #229 SC-5), so a crash
             # before the mark leaves it unacknowledged and replay refuses it.
             _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
+            if jsonl_handle is not None:
+                jsonl_handle.seek(0, os.SEEK_END)
+                _gone_offset = jsonl_handle.tell()
+            else:
+                _gone_offset = None
             _write_gone_bundle(
                 jsonl_handle, number, _stored_list_raw(conn, repo, number), gone_note,
                 verdict=verdict, token=_gone_token, owner=_sidecar_owner(conn, repo),
             )
             _mark_gone(conn, repo, number, verdict, gone_note, sidecar_token=_gone_token,
-                       sidecar_dir=_gone_sidecar_dir)
+                       sidecar_dir=_gone_sidecar_dir, sidecar_handle=jsonl_handle,
+                       sidecar_offset=_gone_offset)
             if jsonl_handle is not None:
                 _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
     clear_pending(conn, repo, reason="deletion")
@@ -2325,22 +2374,34 @@ def _sidecar_write_lock(handle: TextIO | None):
         return
     lock_path = Path(handle.name).parent / "events.jsonl.write-lock"
     lfd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
+    acquired = False
+    deadline = time.monotonic() + 5.0
     try:
-        os.lseek(lfd, 0, os.SEEK_SET)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(lfd, msvcrt.LK_LOCK, 1)
+        while not acquired:
             try:
-                yield
-            finally:
+                os.lseek(lfd, 0, os.SEEK_SET)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(lfd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except (OSError, BlockingIOError) as exc:
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        f"timed out waiting for sidecar lock file {lock_path}"
+                    ) from exc
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
                 os.lseek(lfd, 0, os.SEEK_SET)
                 msvcrt.locking(lfd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(lfd, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
+            else:
+                import fcntl
                 fcntl.flock(lfd, fcntl.LOCK_UN)
     finally:
         os.close(lfd)
@@ -2448,9 +2509,20 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
     marker = _sidecar_recovery_marker(jsonl_path)
     if marker.exists():
         raise ValueError(
-            "sidecar has an unresolved truncation recovery obligation"
+            f"sidecar has an unresolved truncation recovery obligation at {marker}; "
+            f"delete {marker} to clear"
         )
     _recover_torn_tail(events)
+    committed_tokens = {
+        row[0]
+        for row in conn.execute(
+            "SELECT value FROM meta WHERE key LIKE ? OR key LIKE ?",
+            (
+                f"sidecar_commit_token:{repo}:%",
+                f"sidecar_release_commit_token:{repo}:%",
+            ),
+        )
+    }
     committed_token = get_meta(conn, _sidecar_token_key(repo, jsonl_path))
     committed_release_token = get_meta(
         conn, _sidecar_release_token_key(repo, jsonl_path)
@@ -2486,7 +2558,7 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
                 # sentinel write succeeded): refuse to append before it is
                 # repaired, exactly as replay does (R15).
                 raise ValueError(
-                    "sidecar has an unresolved truncation recovery obligation"
+                    "sidecar has an unresolved in-band truncation recovery obligation"
                 )
             resource = record.get("resource")
             payload = record.get("payload")
@@ -2526,10 +2598,14 @@ def _settle_sidecar(conn: sqlite3.Connection, jsonl_path: Path, repo: str) -> No
     # is refused too: fail closed.
     if last_owner != current_owner:
         raise ValueError(
-            f"sidecar has an unresolved {last_kind}_bundle owned by another writer"
+            f"sidecar has an unresolved {last_kind}_bundle owned by another writer; "
+            "the owning process must settle it, or delete the sidecar"
         )
     committed = committed_token if last_kind == "item" else committed_release_token
-    if committed is not None and committed == last_token:
+    if (
+        (committed is not None and committed == last_token)
+        or last_token in committed_tokens
+    ):
         # Committed but un-acked: re-append the acknowledgement.
         commit_resource = (
             "item_bundle_commit" if last_kind == "item" else "release_bundle_commit"
@@ -2627,9 +2703,11 @@ def _settle_sidecar_bounded(
     writing through a handle (item, torn retry, gone helper, deletion pass)
     refuses a replaced/unlinked recording instead of committing to a file no
     longer at the path (issue #229 R36/SC-4/R37)."""
-    if _sidecar_recovery_marker(jsonl_path).exists():
+    _marker = _sidecar_recovery_marker(jsonl_path)
+    if _marker.exists():
         raise ValueError(
-            "sidecar has an unresolved truncation recovery obligation"
+            f"sidecar has an unresolved truncation recovery obligation at {_marker}; "
+            f"delete {_marker} to clear"
         )
     # The file verified under the lock must be the file that receives this
     # bundle: refuse before the caller's transaction commits when the path was
@@ -3048,10 +3126,15 @@ def sync_repo(
             if "full_sync_attempt" in {
                 r[1] for r in conn.execute("PRAGMA table_info(sync_state)")
             }:
+                new_attempt = uuid.uuid4().hex
                 conn.execute(
                     "UPDATE sync_state SET full_sync_pending = 1,"
                     " full_sync_attempt = ? WHERE repo = ?",
-                    (uuid.uuid4().hex, repo),
+                    (new_attempt, repo),
+                )
+                conn.execute(
+                    "DELETE FROM sync_attempt_items WHERE repo = ? AND attempt <> ?",
+                    (repo, new_attempt),
                 )
             force_reset_open = True
 
@@ -3152,10 +3235,15 @@ def sync_repo(
                 # the force-reset transaction above, so it must not rotate
                 # again here; only a fresh (non-resume, non-force) start does.
                 if attempt_cols and not resuming_full and not force_reset_open:
+                    new_attempt = uuid.uuid4().hex
                     conn.execute(
                         "UPDATE sync_state SET full_sync_pending = 1,"
                         " full_sync_attempt = ? WHERE repo = ?",
-                        (uuid.uuid4().hex, repo),
+                        (new_attempt, repo),
+                    )
+                    conn.execute(
+                        "DELETE FROM sync_attempt_items WHERE repo = ? AND attempt <> ?",
+                        (repo, new_attempt),
                     )
                 elif attempt_cols:
                     arow = conn.execute(
@@ -3465,6 +3553,7 @@ def sync_repo(
                             # observation is recorded.
                             last_number = number
                             continue
+                        provided = provided_map.pop((number, occurrence), None)
                         # Issue #229: the run-local coverage gates said nothing;
                         # consult the attempt's persisted skip memory. A hit
                         # means this attempt already completed this exact
@@ -3493,7 +3582,6 @@ def sync_repo(
                         # (number, occurrence) so a second delivery of the same
                         # number in this page does not reuse the first's payload
                         # (issue #229 R23).
-                        provided = provided_map.pop((number, occurrence), None)
                         is_replay = isinstance(provided, dict) and isinstance(
                             provided.get("children_complete"), dict
                         )
@@ -3899,7 +3987,16 @@ def sync_repo(
                                 0 if target_numbers is not None else occurrence,
                                 list_raw, children_complete, flags,
                                 bool(partial_observation) or bool(dropped),
-                                isinstance(provided, dict),
+                                # bulk_children means "children were delivered via
+                                # the bulk path": the same source-capability gate
+                                # the partition and per-item skip checks use, ANDed
+                                # with an actual delivered payload, so the recorded
+                                # profile and the skip predicate agree (issue #229).
+                                (
+                                    callable(getattr(source, "fetch_children", None))
+                                    and not rest_degraded
+                                    and isinstance(provided, dict)
+                                ),
                                 include_patches,
                                 # A replay-bundle observation carries recorded
                                 # children_complete provenance, not a live REST
@@ -4154,13 +4251,16 @@ def sync_repo(
                 if (jsonl_handle is not None and numbers is None)
                 else None
             )
+            _release_offset = None
             if _release_token is not None:
+                jsonl_handle.seek(0, os.SEEK_END)
+                _release_offset = jsonl_handle.tell()
                 _write_release_bundle(
                     jsonl_handle, releases,
                     token=_release_token, owner=_sidecar_owner(conn, repo),
                 )
-            conn.execute("BEGIN IMMEDIATE")
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 if numbers is None:
                     change_tracking.run_tracked(conn, lambda: replace_releases(conn, repo, releases))
                 if _release_token is not None:
@@ -4194,7 +4294,15 @@ def sync_repo(
                 recount(conn, repo)
                 conn.commit()
             except BaseException:
-                conn.rollback()
+                # Cleanup must not mask the transaction fault: a failed rollback
+                # or truncation is swallowed here, and the untruncated tail is
+                # still fail-closed (settlement re-checks it on the next open).
+                try:
+                    conn.rollback()
+                    if jsonl_handle is not None and _release_offset is not None:
+                        _truncate_jsonl_bundle(jsonl_handle, _release_offset)
+                except BaseException:
+                    pass
                 raise
             # Post-commit acknowledgement, OUTSIDE the rollback path: a failed
             # ack never truncates an already-committed snapshot. The bundle and

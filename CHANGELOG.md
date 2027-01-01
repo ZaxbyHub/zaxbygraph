@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.11.0]
+
 - **#154 / #155** Budgeted bundles retain selected issues and cohort evidence
   ahead of rejected pairs. Bundle and brief results report what a budget
   omitted and the compact minimum. MCP 2026-07-28 clients can send a budget for
@@ -13,9 +15,7 @@
   explicit empty status from missing evidence and report the observation
   time when the fetch log supports it.
 
-## [0.11.0]
-
-Durable full-sync resume on schema v16. The 22-tool registry digest remains
+Durable full-sync resume and commit-bound `events.jsonl` sidecar replay on schema v16. The #229 scope includes durable skip memory, item and release bundle tokens, and replay settlement. The 22-tool registry digest remains
 `eaea70c3f7908cb56ae4b527fdf5f41b26bb10fd2c5d902b2701a46e245c787b`.
 
 - **#229** A resumed full sync no longer re-fetches the details the same
