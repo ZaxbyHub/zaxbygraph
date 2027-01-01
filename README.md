@@ -1083,7 +1083,8 @@ When no route exists, `path` is `null` and the exit code is still `0` — "not c
 
 Run `zaxbygraph threads 42 --repo owner/project --format json` to read one
 pull request directly from GitHub. With no `--repo`, the command uses the
-checkout’s origin, including its forge host. An explicit slug selects
+checkout’s origin, including its forge host. The shared CLI accepts `--db`, but this command ignores it and reads no
+local index. An explicit slug selects
 github.com. The command refuses an ambiguous host key such as a stored
 host with a port suffix. It uses your existing `gh` authentication, reads
 no local index and never posts a reply or resolves a thread.
@@ -1102,7 +1103,11 @@ positive total when available. Its total is otherwise null. A failed
 request, invalid PR or change of head during the read returns a coded
 error and a nonzero exit. The reader requests 20 threads per page with
 limits of 50 pages, 60 seconds, 2 MiB per response and 8 MiB overall.
-An oversized response fails the read. Reaching a pagination or time
+A zero-exit response over the per-response limit fails the read. If a later
+zero-exit response exceeds only the remaining overall byte budget, the command
+keeps the verified prefix and marks it incomplete. A failed `gh` request
+returns a coded error even when its output crosses a byte limit. PR NUMBER must be at most
+2147483647; a larger value exits with code 2. Reaching a pagination or time
 budget between pages marks the result incomplete. If no page arrives
 before the deadline, the command fails. GitHub can resolve or reopen a
 thread between pages without changing the PR head or the total, so the

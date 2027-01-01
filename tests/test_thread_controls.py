@@ -7,12 +7,15 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
 
 import test_threads as fixture
 from zaxbygraph import cli
+
+_REAL_POPEN = subprocess.Popen
 
 
 def _row(key="A", **changes):
@@ -35,12 +38,13 @@ def _connection(page):
     return page["data"]["repository"]["pullRequest"]["reviewThreads"]
 
 
-def _request(*pages, fmt="json", options=(), repo=fixture.REPO, number="42"):
+def _request(*pages, fmt="json", options=(), repo=fixture.REPO, number="42", transport=None):
     argv = ["threads", number, "--format", fmt, *options]
     if repo is not None:
         argv.extend(("--repo", repo))
     out, err = io.StringIO(), io.StringIO()
-    transport = fixture._FakeGraphQLTransport([(p, 0, "") for p in pages])
+    if transport is None:
+        transport = fixture._FakeGraphQLTransport([(p, 0, "") for p in pages])
     with (
         patch("subprocess.run", side_effect=transport) as called,
         patch("subprocess.Popen", side_effect=AssertionError("unexpected subprocess")),
@@ -181,8 +185,13 @@ class CoverageTests(unittest.TestCase):
         })
 
     def test_bad_nodes_are_not_observations_of_zero(self):
+        missing_resolved = _row()
+        del missing_resolved["isResolved"]
+        missing_outdated = _row()
+        del missing_outdated["isOutdated"]
         for node in (
-            None, _row(isResolved=0), _row(isOutdated=1), _row(line=True),
+            None, missing_resolved, missing_outdated, _row(isResolved=None),
+            _row(isOutdated=None), _row(isResolved=0), _row(isOutdated=1), _row(line=True),
             _row(comments={"nodes": []}), _row(comments={"nodes": [None]}),
             _row(comments={"nodes": [{"author": None, "body": 8}]}),
             _row(path=""), _row(id=[]),
@@ -235,6 +244,143 @@ class CoverageTests(unittest.TestCase):
                 self.assertIsNone(json.loads(out)["data"])
                 self.assertTrue(json.loads(out)["error"]["code"])
 
+    def test_nonzero_provider_overflow_discards_verified_prefix(self):
+        from zaxbygraph import threads
+
+        prefix = _page(_row(), total=2, cursor="next")
+        first = json.dumps(prefix).encode("utf-8")
+        remaining = 32
+        outputs = iter(((first, 0), (b"x" * (remaining + 1), 1)))
+
+        def provider(*args, **kwargs):
+            output, returncode = next(outputs)
+            os.write(kwargs["stdout"], output)
+            return subprocess.CompletedProcess(args, returncode)
+
+        with patch.object(threads, "_PAGE_BYTES", len(first) + 1), patch.object(
+            threads, "_TOTAL_BYTES", len(first) + remaining
+        ):
+            status, out, err, called = _request(transport=provider)
+
+        self.assertEqual(called.call_count, 2)
+        self.assertNotEqual(status, 0)
+        self.assertIsNone(json.loads(out)["data"])
+        self.assertTrue(json.loads(out)["error"]["code"])
+
+    def test_total_overflow_drains_real_provider_pipe_and_keeps_prefix(self):
+        from zaxbygraph import threads
+
+        prefix = _page(_row(), total=2, cursor="next")
+        first = json.dumps(prefix).encode("utf-8")
+        remaining = 32
+        overflow_size = remaining + 1
+        over_cap = threading.Event()
+        drain_decided = threading.Event()
+        reader_resumed = threading.Event()
+        reader_closed = threading.Event()
+        returncodes = []
+        calls = 0
+        reader_calls = 0
+        reader_fd = None
+        original_reader = threads._pipe_reader
+        original_close = threads.os.close
+
+        def observed_reader(fd):
+            nonlocal reader_calls, reader_fd
+            reader_calls += 1
+            read = original_reader(fd)
+            if reader_calls != 2:
+                return read
+            reader_fd = fd
+            consumed = 0
+
+            def observe(size):
+                nonlocal consumed
+                if consumed >= overflow_size:
+                    reader_resumed.set()
+                    drain_decided.set()
+                chunk = read(size)
+                consumed += len(chunk)
+                if consumed >= overflow_size:
+                    over_cap.set()
+                return chunk
+
+            return observe
+
+        def observed_close(fd):
+            if fd == reader_fd:
+                result = original_close(fd)
+                reader_closed.set()
+                drain_decided.set()
+                return result
+            return original_close(fd)
+
+        def provider(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                os.write(kwargs["stdout"], first)
+                return subprocess.CompletedProcess(args, 0)
+
+            # Write exactly enough to cross the overall allowance, then wait
+            # until the managed reader has observed the cap before sending the
+            # rest of this ordinary successful provider response.
+            script = (
+                "import os, sys; "
+                f"os.write(1, b'x' * {overflow_size}); "
+                "sys.stdin.buffer.readline(); "
+                "os.write(1, b'y' * 4096)"
+            )
+            child = _REAL_POPEN(
+                [sys.executable, "-c", script],
+                stdin=subprocess.PIPE,
+                stdout=kwargs["stdout"],
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                if not over_cap.wait(timeout=2):
+                    child.kill()
+                    child.wait(timeout=2)
+                    self.fail("managed pipe reader did not observe overflow")
+                if not drain_decided.wait(timeout=2):
+                    child.kill()
+                    child.wait(timeout=2)
+                    self.fail("managed reader did not resume or close after overflow")
+                child.stdin.write(b"continue\n")
+                child.stdin.close()
+                returncode = child.wait(timeout=2)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=2)
+                if child.stdin is not None and not child.stdin.closed:
+                    child.stdin.close()
+            returncodes.append(returncode)
+            return subprocess.CompletedProcess(args, returncode)
+
+        with patch.object(threads, "_PAGE_BYTES", len(first) + 1), patch.object(
+            threads, "_TOTAL_BYTES", len(first) + remaining
+        ), patch.object(threads, "_pipe_reader", side_effect=observed_reader), patch.object(
+            threads.os, "close", side_effect=observed_close
+        ):
+            status, out, err, called = _request(transport=provider)
+
+        self.assertEqual(called.call_count, 2)
+        self.assertTrue(reader_resumed.is_set() or reader_closed.is_set())
+        self.assertEqual(returncodes, [0])
+        self.assertEqual(status, 0, (out, err))
+        self.assertEqual(err, "")
+        data = json.loads(out)["data"]
+        self.assertTrue(data["incomplete"])
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(len(data["threads"]), 1)
+
+    def test_fetch_failure_has_threads_exit_code_and_code(self):
+        status, out, _, calls = _request({"errors": [{"message": "server-private"}]})
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(status, 6)
+        self.assertEqual(json.loads(out)["error"]["code"], "github_unreachable")
+
     def test_no_page_before_deadline_is_a_failed_read(self):
         from zaxbygraph import threads
 
@@ -271,6 +417,19 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(data["total"], 8)
                 self.assertEqual(calls.call_count, 1)
 
+    def test_remaining_total_budget_keeps_earlier_pages(self):
+        from zaxbygraph import threads
+
+        first = _page(_row(), total=2, cursor="next")
+        second = _page(_row("B"), total=2)
+        remaining = len(json.dumps(first).encode("utf-8")) + 1
+        with patch.object(threads, "_TOTAL_BYTES", remaining):
+            data, calls = self.read(first, second)
+        self.assertEqual(calls.call_count, 2)
+        self.assertTrue(data["incomplete"])
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(len(data["threads"]), 1)
+
     def test_modes_keep_coverage_and_quote_body(self):
         for fmt in ("compact", "jsonl", "text"):
             with self.subTest(fmt=fmt):
@@ -279,7 +438,9 @@ class CoverageTests(unittest.TestCase):
                 self.assertIn("incomplete", out)
                 self.assertIn("untrusted_text", out)
                 self.assertNotIn("\x1b", out)
-                if fmt != "text":
+                if fmt == "text":
+                    self.assertIn("incomplete: False", out.splitlines())
+                else:
                     data = fixture._data(json.loads(out))
                     self.assertFalse(data["incomplete"])
 

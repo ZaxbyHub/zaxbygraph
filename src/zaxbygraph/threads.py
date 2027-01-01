@@ -31,8 +31,12 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
 
 
 class ThreadReadError(Exception):
-    def __init__(self) -> None:
-        super().__init__("Could not read review threads from GitHub.")
+    def __init__(self, message: str = "Could not read review threads from GitHub.") -> None:
+        super().__init__(message)
+
+
+class _ResponseTooLarge(ThreadReadError):
+    pass
 
 
 def _pipe_reader(fd: int) -> Callable[[int], bytes]:
@@ -79,11 +83,27 @@ def _request_bytes(request: bytes, host: str, allowance: int, timeout: float) ->
     def drain() -> None:
         try:
             read = _pipe_reader(reader)
-            while len(output) <= allowance:
+            overflow = False
+            while True:
                 finished = done.is_set()
-                chunk = read(min(65536, allowance + 1 - len(output)))
+                # Keep consuming after the retained prefix is full. Closing
+                # the read end here can break a successful provider that is
+                # still writing its response. Once the provider is done, stop
+                # promptly even if a descendant still holds the pipe open.
+                if overflow and finished:
+                    return
+                chunk = read(
+                    min(65536, max(1, allowance + 1 - len(output)))
+                    if not overflow else 65536
+                )
                 if chunk:
-                    output.extend(chunk)
+                    if overflow or len(output) + len(chunk) > allowance:
+                        keep = max(0, allowance + 1 - len(output))
+                        if keep:
+                            output.extend(chunk[:keep])
+                        overflow = True
+                    else:
+                        output.extend(chunk)
                 elif finished:
                     return
                 else:
@@ -111,23 +131,35 @@ def _request_bytes(request: bytes, host: str, allowance: int, timeout: float) ->
         finally:
             done.set()
             worker.join()
+    except FileNotFoundError:
+        raise ThreadReadError("GitHub CLI executable (gh) was not found") from None
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
         raise ThreadReadError() from None
     finally:
         os.close(writer)
 
-    if failures or len(output) > allowance or proc.returncode != 0:
+    if failures:
         raise ThreadReadError()
+    # An over-limit prefix may also come from a provider failure. Preserve
+    # that failure instead of treating a truncated response as a size limit.
+    if proc.returncode == 4:
+        raise ThreadReadError("GitHub CLI requires authentication for this host")
+    if proc.returncode != 0:
+        raise ThreadReadError()
+    if len(output) > allowance:
+        raise _ResponseTooLarge()
     inline = proc.stdout
     if inline is not None:
-        if output or not isinstance(inline, (str, bytes)) or len(inline) > allowance:
+        if output or not isinstance(inline, (str, bytes)):
             raise ThreadReadError()
+        if len(inline) > allowance:
+            raise _ResponseTooLarge()
         try:
             data = inline.encode("utf-8") if isinstance(inline, str) else inline
         except UnicodeError:
             raise ThreadReadError() from None
         if len(data) > allowance:
-            raise ThreadReadError()
+            raise _ResponseTooLarge()
         return data
     return bytes(output)
 
@@ -172,7 +204,7 @@ def read_threads(repo: str, number: int, host: str) -> dict:
     deadline = time.monotonic() + _DEADLINE
     cursor = None
     cursors: set[str] = set()
-    ids: set[str] = set()
+    ids: dict[str, bool] = {}
     anonymous_threads: set[str] = set()
     rows: list[dict] = []
     head = None
@@ -192,7 +224,13 @@ def read_threads(repo: str, number: int, host: str) -> dict:
         request = json.dumps({"query": _QUERY, "variables": {
             "owner": owner, "repo": name, "number": number, "cursor": cursor,
         }}).encode("utf-8")
-        raw = _request_bytes(request, host, allowance, remaining)
+        try:
+            raw = _request_bytes(request, host, allowance, remaining)
+        except _ResponseTooLarge:
+            if head is None or allowance == _PAGE_BYTES:
+                raise
+            incomplete = True
+            break
         used += len(raw)
         try:
             payload = json.loads(raw.decode("utf-8"))
@@ -225,12 +263,21 @@ def read_threads(repo: str, number: int, host: str) -> dict:
             nodes = []
         for node in nodes:
             key = node.get("id") if isinstance(node, dict) else None
+            item = _item(node)
             if isinstance(key, str) and key:
                 if key in ids:
                     incomplete = True
+                    if ids[key] or item is None:
+                        continue
+                    # A malformed copy already counted this unique ID. Keep
+                    # its incomplete signal, but let the first usable copy
+                    # supply the row without counting the thread twice.
+                    ids[key] = True
+                    row, resolved, _ = item
+                    if not resolved:
+                        rows.append(row)
                     continue
-                ids.add(key)
-            item = _item(node)
+                ids[key] = item is not None
             if item is None:
                 observed += 1
                 incomplete = True
