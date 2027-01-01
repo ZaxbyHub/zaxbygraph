@@ -8,6 +8,10 @@
   brief, bundle, search or related. CLI projections can opt into diagnostics.
 - **#193** Eval adds deterministic `--sample` and `--pair-replay` diagnostics,
   including visibility, attribution, operation costs, and coded refusal details.
+- **#226, #227** Open PR rows show draft state, creation time, closing
+  references and the latest reviews. Current issue reads distinguish an
+  explicit empty status from missing evidence and report the observation
+  time when the fetch log supports it.
 
 ## [0.10.0]
 

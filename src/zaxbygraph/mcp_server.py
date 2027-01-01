@@ -2714,6 +2714,10 @@ _TOOL_SHAPES: dict[str, dict] = {
                 "updated_at": _STR_NULL,
                 "html_url": _STR_NULL,
                 "labels": _open_objects("label rows {name, color}"),
+                "issue_status": _props(
+                    {"name": _STR, "category": _STR, "label": _STR, "observed_at": _STR},
+                    ("observed_at",),
+                ),
                 "comments": _open_objects(
                     "comment rows {pk, github_id, kind, author, created_at,"
                     " body, html_url}"
@@ -2914,7 +2918,8 @@ _TOOL_SHAPES: dict[str, dict] = {
     "open_items": {
         "cli": None,  # the CLI `open` command streams the BARE row list
         "description": "Open issues and PRs enriched with labels,"
-        " assignees and linked_open_prs. MCP wraps the page one level"
+        " assignees, linked_open_prs, observed issue status and PR facts."
+        " MCP wraps the page one level"
         " ({items, next_cursor?}); the CLI open command returns the bare"
         " row list.",
         "data_keys": ("items",),
@@ -2923,11 +2928,16 @@ _TOOL_SHAPES: dict[str, dict] = {
                       "linked_open_prs", "number", "repo", "title",
                       "updated_at"),
         },
+        "conditional_row_fields": {
+            "items": ("closes", "closes_keyword", "created_at", "draft",
+                      "issue_status", "latest_reviews"),
+        },
         "data": _props(
             {
                 "items": _open_objects(
                     "{repo, number, kind, title, author, updated_at,"
-                    " html_url, labels, assignees, linked_open_prs}"
+                    " html_url, labels, assignees, linked_open_prs, issue_status?,"
+                    " draft?, created_at?, closes?, closes_keyword?, latest_reviews?}"
                 ),
                 "next_cursor": {
                     "type": "string",
@@ -3085,7 +3095,7 @@ _TOOL_SHAPES: dict[str, dict] = {
                       "weights"),
         "row_fields": {
             "rows": ("analog", "claim_evidence", "gates", "hotspot",
-                     "hotspot_raw", "note", "number", "ranked", "regression",
+                     "hotspot_raw", "issue_status", "note", "number", "ranked", "regression",
                      "resolved_paths", "scores", "stage2", "title",
                      "total_score"),
         },
@@ -3095,7 +3105,7 @@ _TOOL_SHAPES: dict[str, dict] = {
                 "rows": _open_objects(
                     "{number, title, gates, ranked, scores, total_score,"
                     " stage2, hotspot, hotspot_raw, regression, analog,"
-                    " resolved_paths, note?, claim_evidence?}"
+                    " resolved_paths, note?, claim_evidence?, issue_status?}"
                 ),
                 "weights": dict(
                     _OPEN_OBJ, description="the effective weight table"

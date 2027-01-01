@@ -7,11 +7,13 @@ import sqlite3
 import time
 import unicodedata
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from zaxbygraph import __version__, observations
 from zaxbygraph.db import CURRENT_USER_VERSION, _V7_USER_VERSION, _V8_USER_VERSION
+from zaxbygraph.open_prs import enrich_open_prs
 from zaxbygraph.repo import validate_slug
 from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, has_previous_path, snapshot_read
 
@@ -1032,12 +1034,102 @@ def _item_edge_rows(
     ).fetchall()
 
 
+def _status_payload(raw: object) -> dict:
+    """Distinguish a reported null from an unavailable or malformed field."""
+    unknown = {"label": "not observed", "observed_at": "unknown"}
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else None
+    except (ValueError, RecursionError):
+        return unknown
+    if not isinstance(data, dict) or "status" not in data:
+        return unknown
+    status = data["status"]
+    if status is None:
+        return {"label": "no status", "observed_at": "unknown"}
+    if not isinstance(status, dict):
+        return unknown
+    name, category = status.get("name"), status.get("category")
+    if not all(isinstance(x, str) and x.strip() for x in (name, category)):
+        return unknown
+    return {"name": name, "category": category, "observed_at": "unknown"}
+
+
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection):
+    """Own a read transaction only when the caller has none."""
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if owned:
+            conn.rollback()
+
+
+def issue_statuses(conn: sqlite3.Connection, repo: str, numbers, *, item_row=None) -> dict[int, dict]:
+    """Current display data only. Never feed this projection into scoring."""
+    numbers = sorted(set(numbers))
+    if not numbers or conn.execute(
+        "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='asof_meta'"
+    ).fetchone():
+        return {}
+    with _read_snapshot(conn):
+        return _project_issue_statuses(conn, repo, numbers, item_row=item_row)
+
+
+def _project_issue_statuses(conn: sqlite3.Connection, repo: str, numbers, *, item_row=None) -> dict[int, dict]:
+    results = {}
+    if item_row is not None:
+        results[item_row["number"]] = _status_payload(item_row.get("raw_json"))
+    else:
+        # Some old inventories predate the stored raw payload. Project a
+        # missing status there without migrating or disturbing pagination.
+        columns = {c[0] for c in conn.execute("SELECT * FROM items LIMIT 0").description}
+        payload = "raw_json" if "raw_json" in columns else "NULL"
+        for start in range(0, len(numbers), 400):
+            batch = numbers[start:start + 400]
+            slots = ",".join("?" for _ in batch)
+            for number, raw in conn.execute(
+                f"SELECT number, {payload} FROM items WHERE repo = ? AND kind = 'issue'"
+                f" AND number IN ({slots})",
+                [repo, *batch],
+            ):
+                results[number] = _status_payload(raw)
+
+    # A successful item fetch dates the observation, not the status edit.
+    # Invalid times on the newest matching record stay unknown. Using the
+    # old record would incorrectly date the newer value.
+    wanted = {str(n): n for n, value in results.items() if value.get("label") != "not observed"}
+    if not wanted or not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fetch_log'"
+    ).fetchone():
+        return results
+    sql = (
+        "SELECT resource_id, fetched_at FROM fetch_log"
+        " WHERE repo = ? AND resource = 'item' AND http_status = 200 AND note IS NULL"
+    )
+    params = [repo]
+    # One reverse scan even for pages larger than the SQLite variable limit.
+    if len(wanted) <= 400:
+        sql += " AND resource_id IN (" + ",".join("?" for _ in wanted) + ")"
+        params.extend(wanted)
+    for resource_id, when in conn.execute(sql + " ORDER BY id DESC", params):
+        number = wanted.pop(resource_id, None)
+        if number is not None and isinstance(when, str) and _parse_instant_lenient(when) is not None:
+            results[number]["observed_at"] = when
+        if not wanted:
+            break
+    return results
+
+
 def item(
     conn: sqlite3.Connection,
     number: int,
     repo: str | None = None,
     *,
     exclude_bots: bool = False,
+    _include_status: bool = True,
 ) -> dict | None:
     repo = _fold_repo(repo)
     if exclude_bots:
@@ -1045,15 +1137,20 @@ def item(
         # exclude_bots on a pre-v12 store answers the same structured
         # bad_request as search/brief, never a misleading not_found.
         _require_bot_flags(conn)
-    if repo:
-        row = conn.execute(
-            "SELECT * FROM items WHERE repo = ? AND number = ?", (repo, number)
-        ).fetchone()
-    else:
-        row = conn.execute("SELECT * FROM items WHERE number = ?", (number,)).fetchone()
-    if row is None:
-        return None
-    rec = _row_to_dict(row)
+    with _read_snapshot(conn):
+        if repo:
+            row = conn.execute(
+                "SELECT * FROM items WHERE repo = ? AND number = ?", (repo, number)
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM items WHERE number = ?", (number,)).fetchone()
+        if row is None:
+            return None
+        rec = _row_to_dict(row)
+        if _include_status and rec["kind"] == "issue":
+            statuses = issue_statuses(conn, rec["repo"], [number], item_row=rec)
+            if number in statuses:
+                rec["issue_status"] = statuses[number]
     rec.pop("raw_json", None)
     r = rec["repo"]
     n = rec["number"]
@@ -1343,7 +1440,7 @@ def item_history(
     sequence ordered by id. Pre-v8 stores read-degrade with an honest note;
     the plain (no-flag) item surface is untouched. `exclude_bots` (issue #71
     C6) carries into the underlying item fetch."""
-    rec = item(conn, number, repo=repo, exclude_bots=exclude_bots)
+    rec = item(conn, number, repo=repo, exclude_bots=exclude_bots, _include_status=False)
     if rec is None:
         return None
     user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -1384,7 +1481,7 @@ def item_as_of(
     two time bases. Pre-v8 stores reconstruct from live rows only, with the
     same note as --history. `exclude_bots` (issue #71 C6) carries into the
     underlying item fetch."""
-    base = item(conn, number, repo=repo, exclude_bots=exclude_bots)
+    base = item(conn, number, repo=repo, exclude_bots=exclude_bots, _include_status=False)
     if base is None:
         return None
     rec: dict = {k: v for k, v in base.items() if k not in ("edges", "index_stale")}
@@ -1920,52 +2017,58 @@ def open_items(
         # LIMIT is not valid SQLite syntax.
         sql += " LIMIT -1 OFFSET ?"
         params.append(offset)
-    rows = [_row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
+    with _read_snapshot(conn):
+        rows = [_row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
 
-    # Row enrichment, batched per repo over the returned page only.
-    labels_by: dict[tuple[str, int], list[str]] = {}
-    assignees_by: dict[tuple[str, int], list[str]] = {}
-    linked_by: dict[tuple[str, int], list[int]] = {}
-    page: dict[tuple[str, int], dict] = {(r["repo"], r["number"]): r for r in rows}
-    by_repo: dict[str, list[int]] = {}
-    for row_repo, number in page:
-        by_repo.setdefault(row_repo, []).append(number)
-    # The enrichment tables are v7/v10 additions; reads never migrate, so a
-    # store several slots behind keeps the base listing with empty enrichment
-    # instead of failing the whole command (db.py's reads-never-migrate rule).
-    have_enrichment = conn.execute(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
-        " AND name IN ('assignees', 'item_signatures')"
-    ).fetchone()[0] >= 2
-    for row_repo, numbers in by_repo.items():
-        if not have_enrichment:
-            continue
-        for start in range(0, len(numbers), 400):
-            chunk = numbers[start : start + 400]
-            placeholders = ",".join("?" * len(chunk))
-            for lr in conn.execute(
-                "SELECT number, name FROM labels"
-                f" WHERE repo = ? AND number IN ({placeholders})"
-                " ORDER BY number, name",
-                [row_repo, *chunk],
-            ):
-                labels_by.setdefault((row_repo, lr["number"]), []).append(lr["name"])
-            for ar in conn.execute(
-                "SELECT number, login FROM assignees"
-                f" WHERE repo = ? AND number IN ({placeholders})"
-                " ORDER BY number, login",
-                [row_repo, *chunk],
-            ):
-                assignees_by.setdefault((row_repo, ar["number"]), []).append(
-                    ar["login"]
-                )
-        for number, prs in _linked_open_pr_numbers(conn, row_repo, numbers).items():
-            linked_by[(row_repo, number)] = prs
-    for key, row in page.items():
-        row["labels"] = labels_by.get(key, [])
-        row["assignees"] = assignees_by.get(key, [])
-        row["linked_open_prs"] = linked_by.get(key, [])
-    return rows
+        # Row enrichment, batched per repo over the returned page only.
+        labels_by: dict[tuple[str, int], list[str]] = {}
+        assignees_by: dict[tuple[str, int], list[str]] = {}
+        linked_by: dict[tuple[str, int], list[int]] = {}
+        page: dict[tuple[str, int], dict] = {(r["repo"], r["number"]): r for r in rows}
+        by_repo: dict[str, list[int]] = {}
+        for row_repo, number in page:
+            by_repo.setdefault(row_repo, []).append(number)
+        # The enrichment tables are v7/v10 additions; reads never migrate, so a
+        # store several slots behind keeps the base listing with empty enrichment
+        # instead of failing the whole command (db.py's reads-never-migrate rule).
+        have_enrichment = conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
+            " AND name IN ('assignees', 'item_signatures')"
+        ).fetchone()[0] >= 2
+        for row_repo, numbers in by_repo.items():
+            pr_rows = {n: page[row_repo, n] for n in numbers if page[row_repo, n]["kind"] == "pr"}
+            enrich_open_prs(conn, row_repo, pr_rows)
+            issue_numbers = [n for n in numbers if page[row_repo, n]["kind"] == "issue"]
+            for n, status in issue_statuses(conn, row_repo, issue_numbers).items():
+                page[row_repo, n]["issue_status"] = status
+            if not have_enrichment:
+                continue
+            for start in range(0, len(numbers), 400):
+                chunk = numbers[start : start + 400]
+                placeholders = ",".join("?" * len(chunk))
+                for lr in conn.execute(
+                    "SELECT number, name FROM labels"
+                    f" WHERE repo = ? AND number IN ({placeholders})"
+                    " ORDER BY number, name",
+                    [row_repo, *chunk],
+                ):
+                    labels_by.setdefault((row_repo, lr["number"]), []).append(lr["name"])
+                for ar in conn.execute(
+                    "SELECT number, login FROM assignees"
+                    f" WHERE repo = ? AND number IN ({placeholders})"
+                    " ORDER BY number, login",
+                    [row_repo, *chunk],
+                ):
+                    assignees_by.setdefault((row_repo, ar["number"]), []).append(
+                        ar["login"]
+                    )
+            for number, prs in _linked_open_pr_numbers(conn, row_repo, numbers).items():
+                linked_by[(row_repo, number)] = prs
+        for key, row in page.items():
+            row["labels"] = labels_by.get(key, [])
+            row["assignees"] = assignees_by.get(key, [])
+            row["linked_open_prs"] = linked_by.get(key, [])
+        return rows
 
 
 #: Relations the `path` BFS traverses. Every relation the extractors emit
