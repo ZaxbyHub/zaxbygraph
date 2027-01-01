@@ -5035,8 +5035,8 @@ def _brief_live(
         # mid-PR and the last element stops being the head.
         head_obj = pr_record.get("head")
         head = head_obj.get("sha") if isinstance(head_obj, dict) else None
-        if not isinstance(head, str):
-            # a PR with no commits has no CI surface to report
+        if not isinstance(head, str) or re.fullmatch(r"[0-9a-fA-F]{40}", head) is None:
+            # CI is commit-specific. Reviews can still be read for this PR.
             entry["live_ci"] = None
         else:
             status_path = f"repos/{repo}/commits/{head}/status"

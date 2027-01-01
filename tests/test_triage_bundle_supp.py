@@ -40,7 +40,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from brief_gh_stub import brief_gh
+from brief_gh_stub import BRIEF_HEAD_SHA, brief_gh
 from fixtures import (
     REPO,
     FakeGitHubSource,
@@ -522,7 +522,7 @@ class BriefLiveGhTests(_StoreTestCase):
         degradation shape); BOTH live_ci AND live_review fields are present;
         live_ci carries the REAL combined-status fields — the head commit
         sha, the combined state, and the per-check contexts — round-tripping
-        the canned values (deadbeef / success / ci/test); both canned
+        the canned values (full head SHA / success / ci/test); both canned
         LIVEMARK strings occur inside untrusted_text and NOWHERE outside
         it. gh is invoked through an argv list (no shell), proven by the
         stub's argv log.
@@ -547,7 +547,7 @@ class BriefLiveGhTests(_StoreTestCase):
             canned_pr_record = (
                 '{"url": "https://api.github.com/repos/acme/forgegate'
                 '/pulls/962", "id": 1, "number": 962, "state": "open", '
-                '"head": {"ref": "topic", "sha": "deadbeef", '
+                f'"head": {{"ref": "topic", "sha": "{BRIEF_HEAD_SHA}", '
                 '"label": "o:topic", "repo": {"id": 1}}, '
                 '"base": {"ref": "main", "sha": "feedface", '
                 '"label": "o:main", "repo": {"id": 1}}}'
@@ -598,7 +598,7 @@ class BriefLiveGhTests(_StoreTestCase):
             "live_review", blob, "the packet must label its live review field live_review"
         )
         # live_ci carries the REAL combined-status fields only, and the
-        # canned values round-trip into them: the head sha (deadbeef), the
+        # canned values round-trip into them: the full head SHA, the
         # combined state (success), and the per-check contexts (ci/test).
         ci_entries = [
             p.get("live_ci")
@@ -615,7 +615,7 @@ class BriefLiveGhTests(_StoreTestCase):
             f" (got {sorted(ci_entries[0])})",
         )
         ci_blob = json.dumps(ci_entries)
-        for value in ("deadbeef", "success", "ci/test"):
+        for value in (BRIEF_HEAD_SHA, "success", "ci/test"):
             self.assertIn(
                 value, ci_blob,
                 f"the canned combined-status value {value!r} must round-trip"
@@ -649,7 +649,7 @@ class BriefLiveGhTests(_StoreTestCase):
             "the CI leg must read the PR record endpoint for its head sha",
         )
         self.assertIn(
-            "commits/deadbeef/status", log_text,
+            f"commits/{BRIEF_HEAD_SHA}/status", log_text,
             "the head sha from the PR record's head.sha must drive the"
             " combined-status call",
         )
@@ -1301,7 +1301,7 @@ class BriefEchoAndLiveBudgetTests(_StoreTestCase):
             shim.joinpath("gh.pr").write_text(
                 json.dumps(
                     {"number": 732,
-                     "head": {"ref": "feat/echolive", "sha": "deadbeef"},
+                     "head": {"ref": "feat/echolive", "sha": BRIEF_HEAD_SHA},
                      "base": {"ref": "main"}}
                 ),
                 encoding="ascii", newline="\n",

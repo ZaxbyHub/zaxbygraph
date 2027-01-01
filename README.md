@@ -558,7 +558,9 @@ PR's head SHA, combined commit status, check runs and reviews through
 `gh` without a shell. Results are never stored. A failure in either CI
 source wins. A pending commit status with no contexts does not mask
 completed checks. The first ten legacy contexts appear in `live_ci`.
-The first 30 reviews appear in `live_review`. An additional review sets
+If GitHub supplies no valid full head SHA, `live_ci` is `null` and the
+review read still proceeds. `live_review` retains the first 30 returned
+reviews, so the newest review may be absent. An additional review sets
 `reviews_truncated: true` on that PR. An incomplete check read sets
 `ci_incomplete: true` there and cannot produce a successful state.
 The reader checks observed counts and run IDs across pages.

@@ -13,7 +13,7 @@ from zaxbygraph.db import init_schema
 from zaxbygraph.derive import brief
 from zaxbygraph.sync import sync_repo
 
-ITEM, PR, SHA = 961, 962, "deadbeef"
+ITEM, PR, SHA = 961, 962, "deadbeef" * 5
 
 
 class BriefSource(FakeGitHubSource):
@@ -42,8 +42,9 @@ class BriefSource(FakeGitHubSource):
 class Rest:
     """Offline in-memory fake for the REST paths used by brief live mode."""
 
-    def __init__(self, runs=None, status="pending", reviews=None):
+    def __init__(self, runs=None, status="pending", reviews=None, *, head=SHA):
         self.runs, self.status = list(runs or []), status
+        self.head = head
         self.reviews = list(reviews or [])
 
     @staticmethod
@@ -61,7 +62,7 @@ class Rest:
         if route == f"repos/{REPO}":
             data = {}
         elif route == f"repos/{REPO}/pulls/{PR}":
-            data = {"head": {"sha": SHA}}
+            data = {"head": {"sha": self.head}}
         elif route == f"repos/{REPO}/commits/{SHA}/status":
             data = {"state": self.status, "statuses": [], "total_count": 0}
         elif route == f"repos/{REPO}/commits/{SHA}/check-runs":
@@ -75,7 +76,7 @@ class Rest:
         )
 
 
-def live_packet(runs=None, status="pending", reviews=None):
+def live_packet(runs=None, status="pending", reviews=None, *, head=SHA):
     source = BriefSource()
     source.add_issue(issue(ITEM, title="Live check coverage"))
     source.add_pr(issue(PR, title="Open linked PR", kind="pr"), pull(PR, merged=False))
@@ -83,7 +84,7 @@ def live_packet(runs=None, status="pending", reviews=None):
         "blocked_by": [], "parent": None, "duplicate_of": None,
         "open_prs": [{"number": PR, "repo": REPO}],
     }
-    rest = Rest(runs, status, reviews)
+    rest = Rest(runs, status, reviews, head=head)
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.row_factory = sqlite3.Row
         init_schema(conn)
@@ -194,10 +195,17 @@ def test_live_ci_keeps_current_packet_keys():
     }
 
 
+def test_non_commit_head_omits_ci_without_losing_reviews():
+    packet = live_packet(head="not-a-commit", reviews=[review(1, "APPROVED", author="bob")])
+    observed = live_pr(packet)
+    assert observed["live_ci"] is None
+    assert len(observed["live_review"]) == 1
+
+
 def test_newest_review():
     reviews = [review(n, "COMMENTED", body=f"review {n}") for n in range(1, 32)]
     packet = live_packet(reviews=reviews)
-    assert "review 31" in bodies(packet) or positive_notice(packet), (
+    assert "review 31" in bodies(packet) or live_pr(packet).get("reviews_truncated") is True, (
         "newest review of 31 absent and no truncation notice"
     )
 

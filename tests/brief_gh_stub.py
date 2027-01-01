@@ -9,6 +9,9 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 
+BRIEF_HEAD_SHA = "deadbeef" * 5
+
+
 @contextmanager
 def brief_gh(directory: Path, repo: str, number: int):
     """Run a real child using the test interpreter on every supported OS."""
@@ -40,12 +43,12 @@ def _serve() -> None:
     route = urlsplit(path).path
     if route == root:
         print("{}")
-    elif route == f"{root}/commits/deadbeef/check-runs":
+    elif route == f"{root}/commits/{BRIEF_HEAD_SHA}/check-runs":
         print(json.dumps({"total_count": 0, "check_runs": []}))
     else:
         suffix = {
             f"{root}/pulls/{number}": "pr",
-            f"{root}/commits/deadbeef/status": "status",
+            f"{root}/commits/{BRIEF_HEAD_SHA}/status": "status",
             f"{root}/pulls/{number}/reviews": "reviews",
         }.get(route)
         if suffix is None:
