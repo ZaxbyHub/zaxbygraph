@@ -326,6 +326,17 @@ def test_legacy_manifest_warns_and_count_has_a_strict_type(tmp_path):
         _expect_error(store, remote, "bad_manifest")
         forced = snap.publish(store, str(remote), "override", allow_revision_loss=True)
         assert forced["manifest"]["revision_count"] == 0
+        assert any("invalid revision_count" in note for note in forced["warnings"])
+
+    _set(remote, PRIMARY, _commit(tmp_path, remote,
+                                  {**manifest, "revision_count": "1"}))
+    argv = ["snapshot", "publish", str(remote), "--db", str(store),
+            "--repo", REPO, "--allow-revision-loss", "--format", "json"]
+    code, out, err = run_cli(argv)
+    assert code == 0, (out, err)
+    warnings = json.loads(out)["data"]["warnings"]
+    assert any("invalid revision_count" in note and "History loss" in note
+               for note in warnings), warnings
 
 
 def test_missing_manifest_refuses_publish_but_pull_keeps_good_sibling(tmp_path):

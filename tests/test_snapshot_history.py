@@ -69,7 +69,7 @@ def test_publish_refuses_loss(tmp_path):
     assert _contents(cold) == []
     with pytest.raises(SnapshotError) as caught:
         publish(cold, str(remote), publisher="cold")
-    assert "revision" in str(caught.value).lower()
+    assert caught.value.code == "revision_loss"
     assert _ls_remote(remote, SNAPSHOT_REF) == before["commit"]
     restored = tmp_path / "restored.db"
     pull(restored, str(remote))

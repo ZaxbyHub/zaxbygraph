@@ -874,6 +874,8 @@ def _git_publish(tmp: Path, target: str, publisher: str,
         counts[name] = _prior_revision_count(prior, allow_revision_loss=allow_revision_loss)
         if "revision_count" not in prior:
             warnings.append(f"{name} has no revision_count. History loss cannot be ruled out.")
+        elif counts[name] is None:
+            warnings.append(f"{name} has an invalid revision_count. History loss cannot be ruled out.")
 
     for ref in (SNAPSHOT_REF, "refs/heads/" + SNAPSHOT_BRANCH):
         # Guard the ref a reader would select as well as the one being

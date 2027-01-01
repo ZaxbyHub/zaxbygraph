@@ -1397,7 +1397,7 @@ never silently accepted.
 
 ### Protecting edit history
 
-Publishing includes the staged store’s `revision_count` in the manifest. If the snapshot a reader would select or the ref being replaced has more revisions, publish stops with `revision_loss`. Pull the prior snapshot before syncing, or pass `snapshot publish --allow-revision-loss` to accept the loss explicitly. This override also permits an invalid optional count. An older manifest with no count produces a warning. Equal counts cannot prove that the two stores saw the same edits.
+Publishing includes the staged store’s `revision_count` in the manifest. If the snapshot a reader would select or the ref being replaced has more revisions, publish stops with `revision_loss`. Pull the prior snapshot before syncing, or pass `snapshot publish --allow-revision-loss` to accept the loss explicitly. This override also permits an invalid optional count. Publishing warns when an older manifest has no count or the override accepts an invalid count. Equal counts cannot prove that the two stores saw the same edits.
 
 Keep one writer per destination. Each push checks the observed value of its target ref, including a ref that was absent. A concurrent change can stop publication with `snapshot_changed`. The other ref can still move independently. If a second writer updates it between the comparison and the push, the newer count can escape the guard. A failed source read stops publication even when the other ref is readable. A missing or unreadable manifest on an existing ref gives `bad_manifest`. Preserve the remote evidence, then repair that ref or remove it deliberately before publishing again.
 

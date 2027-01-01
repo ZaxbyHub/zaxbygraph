@@ -3908,7 +3908,7 @@ def cmd_snapshot_publish(args: argparse.Namespace) -> int:
             allow_revision_loss=args.allow_revision_loss,
         )
     except SnapshotError as exc:
-        # Match pull: source_unreachable exits 1, including when the other
+        # Publish reports a source_unreachable fetch failure even when another
         # snapshot ref is readable. A guard refusal retains its own code.
         return _emit_snapshot_failure(
             args, exc.exit_code, exc.message, slug=repo, db_path=store_db,
