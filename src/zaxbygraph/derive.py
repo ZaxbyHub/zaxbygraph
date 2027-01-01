@@ -48,9 +48,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 from zaxbygraph import claims as _claims
-from zaxbygraph.extract import _MAX_REF_DIGITS
+from zaxbygraph.extract import (
+    _MAX_REF_DIGITS, reconcile_dependency_counts, stored_item_payload,
+)
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
-from zaxbygraph.query import _clamp_limit, _read_snapshot, issue_statuses
+from zaxbygraph.query import (
+    _clamp_limit,
+    _collision_file_columns,
+    _collision_paths,
+    _read_snapshot,
+    issue_statuses,
+)
 from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, snapshot_read
 
 #: Default per-signal weights. Overrides live in ``[derive]`` tables of
@@ -2324,6 +2332,38 @@ def _synced_at(conn: sqlite3.Connection, repo: str) -> str | None:
     return row["last_incr_sync_at"] or row["last_full_sync_at"]
 
 
+def _dependency_count(value: object) -> int | None:
+    """A malformed listing field provides no usable count.
+
+    SQLite's INTEGER affinity can retain text and fractional values. Never
+    truncate them into a gate or discard known edges because of a bad row.
+    """
+    return value if type(value) is int and value >= 0 else None
+
+
+def _unresolved_open_blockers(
+    reported_open_count: int,
+    local_open_count: int,
+    known_item_count: int,
+    reported_total_count: int | None,
+    has_unknown_foreign_or_missing: bool,
+) -> int:
+    """Return excess open blockers only when the report implies missing IDs."""
+    if reported_open_count <= local_open_count:
+        return 0
+    # A stale open count alone does not establish that a blocker is missing.
+    if (
+        has_unknown_foreign_or_missing
+        or reported_open_count > known_item_count
+        or (
+            reported_total_count is not None
+            and reported_total_count > known_item_count
+        )
+    ):
+        return reported_open_count - local_open_count
+    return 0
+
+
 def _triage_features(
     conn: sqlite3.Connection,
     repo: str,
@@ -2358,10 +2398,10 @@ def _triage_features(
     has_sub_issues = (
         "sub_issues_total" in item_cols and "sub_issues_completed" in item_cols
     )
-    has_dependencies = (
-        "dependencies_blocked_by" in item_cols
-        and "dependencies_blocking" in item_cols
-    )
+    has_dependencies_blocked_by = "dependencies_blocked_by" in item_cols
+    has_dependencies_blocking = "dependencies_blocking" in item_cols
+    has_dependencies_total_blocked_by = "dependencies_total_blocked_by" in item_cols
+    has_dependencies = has_dependencies_blocked_by and has_dependencies_blocking
 
     # Column list assembled per capability: absent v7 columns select NULL so
     # the feature lands MISSING downstream instead of crashing the read.
@@ -2374,12 +2414,16 @@ def _triage_features(
         else "NULL AS sub_issues_completed"
     )
     cols.append(
-        "dependencies_blocked_by" if has_dependencies
+        "dependencies_blocked_by" if has_dependencies_blocked_by
         else "NULL AS dependencies_blocked_by"
     )
     cols.append(
-        "dependencies_blocking" if has_dependencies
+        "dependencies_blocking" if has_dependencies_blocking
         else "NULL AS dependencies_blocking"
+    )
+    cols.append(
+        "dependencies_total_blocked_by" if has_dependencies_total_blocked_by
+        else "NULL AS dependencies_total_blocked_by"
     )
 
     rows: dict[int, dict] = {}
@@ -2388,7 +2432,25 @@ def _triage_features(
         " WHERE repo = ? AND kind = 'issue' AND state = 'open'",
         (repo,),
     ):
-        rows[row["number"]] = dict(row)
+        values = dict(row)
+        raw = stored_item_payload(values.pop("raw_json"))
+        reconcile_dependency_counts(values, raw)
+        # Extract the two other raw signals now and release the payload.
+        reactions = raw.get("reactions")
+        if isinstance(reactions, dict):
+            plus1 = reactions.get("+1", 0)
+            reactions_raw: int | None = plus1 if isinstance(plus1, int) else 0
+        else:
+            reactions_raw = None
+
+        milestone = raw.get("milestone")
+        if isinstance(milestone, dict) and milestone.get("due_on"):
+            milestone_due: str | None = str(milestone["due_on"])
+        else:
+            milestone_due = None
+        values["reactions_plus1"] = reactions_raw
+        values["milestone_due"] = milestone_due
+        rows[values["number"]] = values
 
     # Bot exclusion (issue #69 AC2): participants counts PEOPLE. Bot
     # logins come from actors.is_bot (the [bot]-suffix verdict the real
@@ -2462,6 +2524,7 @@ def _triage_features(
             continue
 
     blocked_by_edges: list[tuple[int, int]] = []
+    unknown_blocker_sources: set[int] = set()
     any_blocked_by = False
     for row in conn.execute(
         "SELECT src_id, dst_id FROM edges WHERE repo = ? AND rel = 'blocked_by'"
@@ -2470,9 +2533,15 @@ def _triage_features(
     ):
         any_blocked_by = True
         try:
-            blocked_by_edges.append((int(row["src_id"]), int(row["dst_id"])))
+            src = int(row["src_id"])
         except (TypeError, ValueError):
             continue
+        try:
+            dst = int(row["dst_id"])
+        except (TypeError, ValueError):
+            unknown_blocker_sources.add(src)
+            continue
+        blocked_by_edges.append((src, dst))
     states = _item_state_map(conn, repo)
 
     reverted_prs: set[int] = set()
@@ -2510,17 +2579,41 @@ def _triage_features(
             if row["value"] is not None:
                 field_values.setdefault(row["number"], []).append(row["value"])
 
-    # Per-item blocking: the edge stream wins when it carries any rows,
-    # else the dependencies_blocking column (echoed as blocking_source).
+    # Per-item inbound blocking counts still use the edge stream when it
+    # carries any rows, else dependencies_blocking (echoed as blocking_source).
     # blocking_open counts open AND UNGATED blocked items — rankable work N
     # unblocks. Counting a gated blocked item would float a blocker of
     # already-excluded work above every other row without unblocking
     # anything the ranking could act on.
     blocking_open_edges: dict[int, int] = {}
+    known_blockers: dict[int, set[int]] = {}
     open_blockers: dict[int, set[int]] = {}
     for src, dst in blocked_by_edges:
-        if states.get(dst, {}).get("state") == "open":
+        target_state = states.get(dst, {}).get("state")
+        if target_state not in ("open", "closed"):
+            unknown_blocker_sources.add(src)
+            continue
+        known_blockers.setdefault(src, set()).add(dst)
+        if target_state == "open":
             open_blockers.setdefault(src, set()).add(dst)
+
+    unresolved_blocker_counts: dict[int, int] = {}
+    listing_blocker_counts: dict[int, int] = {}
+    for number, row in rows.items():
+        # Only a usable open count can establish an excess over known IDs.
+        reported_open = _dependency_count(row["dependencies_blocked_by"])
+        if not any_blocked_by and reported_open is not None:
+            listing_blocker_counts[number] = reported_open
+        reported_total = _dependency_count(row["dependencies_total_blocked_by"])
+        unresolved = _unresolved_open_blockers(
+            reported_open or 0,
+            len(open_blockers.get(number, set())),
+            len(known_blockers.get(number, set())),
+            reported_total,
+            number in unknown_blocker_sources,
+        )
+        if unresolved:
+            unresolved_blocker_counts[number] = unresolved
 
     linked_pr_dsts: dict[int, set[int]] = {}
     for row in conn.execute(
@@ -2684,11 +2777,9 @@ def _triage_features(
         gates: list[str] = []
         if number in claims_gate:
             gates.append("claimed")
-        if any_blocked_by:
-            is_blocked = bool(open_blockers.get(number))
-        else:
-            dep_blocked = row["dependencies_blocked_by"]
-            is_blocked = bool(dep_blocked and int(dep_blocked) > 0)
+        is_blocked = bool(open_blockers.get(number)) or bool(
+            unresolved_blocker_counts.get(number)
+        )
         if is_blocked:
             gates.append("blocked")
         if number in assignees:
@@ -2766,26 +2857,6 @@ def _triage_features(
 
     out: dict[int, dict] = {}
     for number, row in rows.items():
-        try:
-            raw = json.loads(row["raw_json"])
-        except (TypeError, ValueError):
-            raw = {}
-        if not isinstance(raw, dict):
-            raw = {}
-
-        reactions = raw.get("reactions")
-        if isinstance(reactions, dict):
-            plus1 = reactions.get("+1", 0)
-            reactions_raw: int | None = plus1 if isinstance(plus1, int) else 0
-        else:
-            reactions_raw = None
-
-        milestone = raw.get("milestone")
-        if isinstance(milestone, dict) and milestone.get("due_on"):
-            milestone_due: str | None = str(milestone["due_on"])
-        else:
-            milestone_due = None
-
         participants = set(comment_authors.get(number, set()))
         participants |= review_authors.get(number, set())
         # The item's own author is subject to the same bot exclusion as the
@@ -2803,7 +2874,7 @@ def _triage_features(
             # the feature is MISSING, not zero.
             blocking_open = None
         elif row["dependencies_blocking"] is not None:
-            blocking_open = int(row["dependencies_blocking"])
+            blocking_open = _dependency_count(row["dependencies_blocking"])
         else:
             blocking_open = 0
 
@@ -2826,8 +2897,8 @@ def _triage_features(
             "number": number,
             "title": row["title"],
             "item_type": row["item_type"],
-            "reactions_plus1": reactions_raw,
-            "milestone_due": milestone_due,
+            "reactions_plus1": row["reactions_plus1"],
+            "milestone_due": row["milestone_due"],
             "participants": len(participants),
             "comments": comments,
             "inbound_duplicates": inbound_dups.get(number, 0),
@@ -2864,6 +2935,8 @@ def _triage_features(
             else "absent (pre-v7 store)"
         ),
         "open_blockers": open_blockers,
+        "listing_blocker_counts": listing_blocker_counts,
+        "unresolved_blocker_counts": unresolved_blocker_counts,
         "requires_notes": requires_notes,
         "closeable_trackers": sorted(closeable_trackers),
         "claims_gate": claims_gate,
@@ -3256,6 +3329,8 @@ def _triage_compute(
         "asof": asof,
         "blocking_source": base["blocking_source"],
         "open_blockers": base["open_blockers"],
+        "listing_blocker_counts": base["listing_blocker_counts"],
+        "unresolved_blocker_counts": base["unresolved_blocker_counts"],
         "closeable_trackers": base["closeable_trackers"],
         "claims_gate": base["claims_gate"],
         "claims_config": base["claims_config"],
@@ -3621,19 +3696,24 @@ def _bundle_config_hash(cfg: dict) -> str:
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
 
 
-def _open_pr_files(conn: sqlite3.Connection, repo: str) -> dict[str, set[int]]:
-    """Open PRs' file sets — the collision surface."""
+def _open_pr_files(conn: sqlite3.Connection, repo: str) -> tuple[dict[str, set[int]], int]:
+    """Index current and known former paths of open PRs for bundle collisions."""
     out: dict[str, set[int]] = {}
+    unknown_origins = 0
+    columns = _collision_file_columns(conn)
     for row in conn.execute(
-        "SELECT pf.number, pf.path FROM pr_files pf"
+        f"SELECT pf.number, {columns} FROM pr_files pf"
         " JOIN items i ON i.repo = pf.repo AND i.number = pf.number"
         " WHERE pf.repo = ? AND i.kind = 'pr' AND i.state = 'open'",
         (repo,),
     ):
-        path = _norm_path(row["path"])
-        if path:
-            out.setdefault(path, set()).add(row["number"])
-    return out
+        touched, unknown = _collision_paths(row)
+        unknown_origins += unknown
+        for raw_path in touched:
+            path = _norm_path(raw_path)
+            if path:
+                out.setdefault(path, set()).add(row["number"])
+    return out, unknown_origins
 
 
 def _pair_evidence(info: dict) -> dict:
@@ -3795,6 +3875,7 @@ def _bundle(
     # checks prerequisites again before any relaxed member can be seated.
     relaxed: set[int] = set()
     open_blockers = compute["open_blockers"]
+    unresolved_blockers = compute["unresolved_blocker_counts"]
     all_rows = {r["number"]: r for r in compute["rows"]}
     changed = True
     while changed:
@@ -3805,6 +3886,8 @@ def _bundle(
             if requested is not None and number not in requested:
                 continue
             if list(row["gates"]) != ["blocked"]:
+                continue
+            if unresolved_blockers.get(number, 0) > 0:
                 continue
             blockers = open_blockers.get(number)
             if blockers and blockers <= members:
@@ -3955,7 +4038,7 @@ def _bundle(
                     }
                 )
 
-    open_prs = _open_pr_files(conn, repo)
+    open_prs, unknown_origins = _open_pr_files(conn, repo)
 
     def _direct_paths(number: int) -> set[str]:
         item = items.get(number)
@@ -4179,6 +4262,8 @@ def _bundle(
         "formula_version": cfg["formula_version"],
         "derived": True,
     }
+    if unknown_origins:
+        payload["unknown_rename_origins"] = unknown_origins
     if budget_tokens is not None:
         payload["budget_tokens"] = budget_tokens
     # As-of echo (final-critic F2): a payload answered from a prepared
@@ -5504,23 +5589,35 @@ def _brief(
         blocker_count = len(blockers)
         if blocking_source == "dependencies_blocking":
             blocking_source = "dependencies_blocked_by"
-            blocker_count = conn.execute(
-                "SELECT dependencies_blocked_by FROM items WHERE repo = ? AND number = ?",
-                (repo, number),
-            ).fetchone()[0]
+            blocker_count = compute["listing_blocker_counts"].get(number)
         elif blocking_source != "edges":
             blocker_count = None
+        blocking = {
+            "source": blocking_source,
+            "open_items": blockers,
+            "count": blocker_count,
+        }
+        unresolved_count = compute["unresolved_blocker_counts"].get(number, 0)
+        # Pure listing-count answers already expose the total and its source.
+        # On a partial edge stream, keep known IDs and disclose the shortfall.
+        if unresolved_count and blocking_source != "dependencies_blocked_by":
+            reported = len(blockers) + unresolved_count
+            blocking["count"] = reported
+            blocking["source"] = "dependencies_blocked_by"
+            blocking["unresolved"] = {
+                "count": unresolved_count,
+                "source": "dependencies_blocked_by",
+                "basis": "reported_open_count_minus_known_local_open_count",
+                "reported_open_count": reported,
+                "known_local_open_count": len(blockers),
+            }
         decision = {
             "view": "decision",
             "repo": repo,
             "number": number,
             "title": features["title"],
             "gates": features["gates"],
-            "blocking": {
-                "source": blocking_source,
-                "open_items": blockers,
-                "count": blocker_count,
-            },
+            "blocking": blocking,
             "claim_evidence": claim_evidence,
             "ranked": features["ranked"],
             "coverage": {

@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.11.0 hash=d43d11ff26e2582e747556d5d3202f644672c964924a74d0805f438bb36e8ba6 -->
+<!-- zaxbygraph skill-version: 0.11.0 hash=2d5d9d79f37f4e8f3856e3525620ed3a907aea2c3d68a8fc1bb8911b014b7f2d -->
 
 # ZaxbyGraph
 
@@ -472,7 +472,10 @@ answers a bare list of item rows. Conditional keys (`next_cursor`,
 `bots_omitted`, `warnings`, `window_only` (when true), and the `claims`
 command's `claims`/`stale_claims` listings — a live read that fails keeps its outcome
 payload and never fabricates an empty listing) are not listed; only
-always-present keys are.
+always-present keys are. `overlap` includes `unknown_rename_origins`
+when affected renames have no usable prior path. A decision view
+includes `blocking.unresolved` when the reported counts establish
+open dependencies beyond the known open local blockers.
 
 On an `open` PR row, use `draft`, `created_at` and `latest_reviews` for
 review context. `closes` lists GitHub-reported references and
