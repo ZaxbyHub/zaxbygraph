@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.10.0 hash=6ceda6573e85101a4687b4f8d1a5ba928df417a8e1ffc02ea75c525674272d25 -->
+<!-- zaxbygraph skill-version: 0.10.0 hash=680f42b4cb6963a9287114212d663fd8617e0830f4a95f3ce32206d6257edcff -->
 
 # ZaxbyGraph
 
@@ -48,9 +48,11 @@ expected while its ordinary background refresh is in progress; use
 `graph_status` to watch it rather than starting another sync. When no refresh
 is in progress, `complete: false` or a non-null `last_error` means the last
 sync stopped early — including an ordinary listing that committed a prefix but
-still has an active recovery floor. Re-run the same `sync`: it re-drains from
-that run's durable start floor (which may be broader than the advanced per-item
-watermark) and do not draw conclusions from the DB until it finishes clean.
+still has an active recovery floor. Re-run the same `sync` and wait for a clean
+finish. If `full_sync_pending` is set, its next ordinary listing starts from the
+beginning, even when the debt came from incremental work. Otherwise an active
+floor re-drains from the earlier of the floor and watermark. Do not draw
+conclusions from the DB until it finishes clean.
 If a `--max-age` read fails after starting its refresh, its envelope carries
 `freshness.observation: "pre_refresh"`: interpret that freshness as the state
 seen before the failed attempt, not as proof that any partially committed
@@ -212,8 +214,11 @@ as `item`, `related`, `similar`, and `explain`. Option values such as
 Start with `status`. For an MCP answer with `freshness.refreshing: true`,
 `complete: false` is normal while the ordinary background refresh runs. When
 no refresh is in progress, `complete: false` or a non-null `last_error` means
-the last sync stopped early and the DB is incomplete — re-run `sync` (the
-watermark resumes it) before drawing conclusions from counts.
+the last sync stopped early and the DB is incomplete — re-run `sync` and wait
+for a clean finish. When `full_sync_pending` is set, the next ordinary listing
+starts from the beginning, even for debt left by incremental work. Otherwise an
+active floor makes the listing re-drain from the earlier of the floor and
+watermark before you draw conclusions from counts.
 
 ## Workflow recipe: triage → bundle → brief
 

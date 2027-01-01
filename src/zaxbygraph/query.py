@@ -1723,6 +1723,7 @@ def related(
     budget_nodes = max(1, int(max_nodes))
     budget_bytes = max(1, int(max_bytes))
     seen_edges: list[dict] = []
+    edge_keys: set[tuple] = set()
     edges_bytes = 0
     frontier = [str(number)]
     visited = {str(number)}
@@ -1743,6 +1744,15 @@ def related(
             rows = _item_edge_rows(conn, repo, nid, source_available)
             for row in rows:
                 rec = _row_to_dict(row)
+                # An edge can be visited from both endpoints. Charge it only
+                # once, preserving direction and distinct provenance streams.
+                key = (
+                    rec["src_type"], rec["src_id"], rec["rel"],
+                    rec["dst_type"], rec["dst_id"], rec.get("source"),
+                )
+                if key in edge_keys:
+                    continue
+                edge_keys.add(key)
                 size = _serialized_size(rec)
                 if edges_bytes + size > budget_bytes:
                     truncated = True
