@@ -85,8 +85,10 @@ shouldn't.
   lost forever.
 - **`sync_state` counts are finish-time snapshots** that may lag after an interrupted run — exact after every completed run, possibly stale mid-run, so query the tables, not the counts, when a mid-run answer matters (docs/schema.md).
 - **Each item is ingested in one `BEGIN IMMEDIATE` that includes its own
-  watermark bump**, so an interrupted run resumes from the last fully committed
-  item rather than skipping or re-doing everything. (Exception: `sync
+  watermark bump**, so each item and its watermark commit together. Recovery
+  may re-drain from an earlier listing floor. When `full_sync_pending` is set,
+  the next ordinary listing starts from the beginning, even for debt from an
+  incremental run. (Exception: `sync
   --numbers` passes `advance_watermark=False` — a targeted refresh says
   nothing about listing coverage, so it never moves the watermark.)
 - **Ingest is idempotent.** Re-fetching the same row must upsert, not raise.
@@ -156,8 +158,11 @@ Collectors may run read commands and paste **truncated** JSON. They do not
 cluster, rank, assign severity, or propose fixes — that separation is the point
 of the audit program in `skills/frontier-audit-enhance/`.
 
-If `status` reports a non-null `last_error`, re-run `sync`; the watermark makes
-it resume. Use `--force` only when you suspect updates that never bumped
+If `status` reports a non-null `last_error`, re-run `sync` and wait for a clean
+finish. An active listing floor re-drains from the earlier of the floor and
+watermark. Whenever `full_sync_pending` is set, the next ordinary listing
+starts from the beginning, including for debt left by incremental work. Use
+`--force` only when you suspect updates that never bumped
 `updated_at`.
 
 ## Tests
