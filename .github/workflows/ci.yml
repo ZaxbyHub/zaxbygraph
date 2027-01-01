@@ -42,8 +42,12 @@ jobs:
           tests/test_seams_extended.py
           tests/test_mcp_server.py
           tests/test_cursor_grammar.py
+          tests/test_cli_contract_gaps.py
           tests/test_triage_bounds.py
           tests/test_hint_fallback.py
+          tests/test_as_of_current_fields.py
+          tests/test_as_of_no_bots.py
+          tests/test_historical_item_controls.py
           tests/test_token_canonicalization.py
           tests/test_device_names_extended.py
           tests/test_db_uri_open.py::test_authorizer_denies_fts3_tokenizer
@@ -53,5 +57,11 @@ jobs:
           tests/test_claim_fences.py
           tests/test_claim_unknown_post_recovery.py
           tests/test_full_sync_resume.py
+          tests/test_open_pr_rows.py
+          tests/test_issue_status_display.py
+          tests/test_issue_status_as_of.py
+          tests/test_open_observation_controls.py
+          tests/test_snapshot_history.py
+          tests/test_snapshot_history_controls.py
           -q
 

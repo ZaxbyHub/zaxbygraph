@@ -228,6 +228,100 @@ class PreV5ReadDegradeTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_open_pr_degrades_on_a_genuine_v4_database_without_writes(self) -> None:
+        import hashlib
+        import tempfile
+        from pathlib import Path
+
+        from zaxbygraph import query
+        from zaxbygraph.db import open_existing
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        db_path = Path(td.name) / "history.db"
+        v4 = sqlite3.connect(str(db_path))
+        try:
+            v4.executescript(V4_SCHEMA_SQL)
+            v4.execute("PRAGMA user_version = 4")
+            v4.executemany(
+                "INSERT INTO items(id, repo, number, kind, title, body, state,"
+                " author, created_at, updated_at, draft, raw_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, '{}')",
+                [
+                    (
+                        30010,
+                        REPO,
+                        10,
+                        "issue",
+                        "issue ten",
+                        "",
+                        "alice",
+                        "2026-01-01T00:00:00Z",
+                        "2026-01-02T00:00:00Z",
+                        0,
+                    ),
+                    (
+                        30011,
+                        REPO,
+                        11,
+                        "pr",
+                        "open pull request",
+                        "",
+                        "bob",
+                        "2026-01-03T00:00:00Z",
+                        "2026-01-04T00:00:00Z",
+                        1,
+                    ),
+                ],
+            )
+            v4.execute(
+                "INSERT INTO edges(repo, src_type, src_id, rel, dst_type, dst_id,"
+                " confidence, evidence)"
+                " VALUES (?, 'item', '11', 'closes', 'item', '10',"
+                " 'EXTRACTED', 'Fixes #10')",
+                (REPO,),
+            )
+            v4.execute(
+                "INSERT INTO reviews(repo, number, author, state, submitted_at, raw_json)"
+                " VALUES (?, 11, 'reviewer', 'APPROVED',"
+                " '2026-01-05T00:00:00Z', '{}')",
+                (REPO,),
+            )
+            v4.commit()
+        finally:
+            v4.close()
+
+        before = hashlib.sha256(db_path.read_bytes()).digest()
+        conn = open_existing(db_path)
+        try:
+            all_rows = query.open_items(conn, kind=None, repo=REPO)
+            pr_rows = query.open_items(conn, kind="pr", repo=REPO)
+            issue_rows = query.open_items(conn, kind="issue", repo=REPO)
+
+            self.assertEqual({row["number"] for row in all_rows}, {10, 11})
+            self.assertEqual([row["number"] for row in pr_rows], [11])
+            self.assertEqual([row["number"] for row in issue_rows], [10])
+
+            pr = pr_rows[0]
+            self.assertEqual(pr["closes"], [])
+            self.assertEqual(pr["closes_keyword"], [])
+            self.assertIs(pr["draft"], True)
+            self.assertEqual(pr["created_at"], "2026-01-03T00:00:00Z")
+            self.assertEqual(len(pr["latest_reviews"]), 1)
+            self.assertEqual(pr["latest_reviews"][0]["author"], "reviewer")
+        finally:
+            conn.close()
+
+        version_conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+        try:
+            self.assertEqual(
+                version_conn.execute("PRAGMA user_version").fetchone()[0],
+                4,
+            )
+        finally:
+            version_conn.close()
+        self.assertEqual(hashlib.sha256(db_path.read_bytes()).digest(), before)
+
     def test_v5_item_and_related_carry_source_without_the_flag(self) -> None:
         import tempfile
         from pathlib import Path

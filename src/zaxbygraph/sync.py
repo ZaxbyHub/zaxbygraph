@@ -3547,7 +3547,8 @@ def sync_repo(
                                 )
                             )
                         except GitHubError as exc:
-                            if exc.status in (404, 410):
+                            missing_status = exc.confirmed_missing_status
+                            if missing_status is not None:
                                 # Same rule as the replayed-gone branch: the
                                 # mark applies to every live 404/410
                                 # observation, the distinct-item count moves
@@ -3574,7 +3575,7 @@ def sync_repo(
                                 ):
                                     _assert_repository_readable(source, repo)
                                 marked = _ingest_and_mark_gone(
-                                    conn, repo, list_raw, number, exc.status,
+                                    conn, repo, list_raw, number, missing_status,
                                     include_patches=include_patches,
                                     jsonl_handle=jsonl_handle,
                                     advance_watermark=numbers is None,
