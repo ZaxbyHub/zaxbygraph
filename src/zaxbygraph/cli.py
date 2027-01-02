@@ -2934,6 +2934,38 @@ def cmd_release(args: argparse.Namespace) -> int:
     return _run_claims_live(args, _flow)
 
 
+def cmd_threads(args: argparse.Namespace) -> int:
+    """Read unresolved review threads without consulting the local store."""
+    from .threads import ThreadReadError, read_threads
+
+    if args.number > 2**31 - 1:
+        return emit_failure(args, 2, "threads requires a PR number in the GraphQL Int range")
+    if args.fields is not None or getattr(args, "projection_diagnostics", False):
+        return emit_failure(args, 2, "threads does not support field projection")
+    try:
+        repo, host = _resolved_repo(args)
+    except RepoError:
+        return emit_failure(args, 2, "could not determine repo for threads")
+    if not repo:
+        return emit_failure(args, 2, "threads requires a repository", code_key="repo_required")
+    # The store can encode a port as a path-safe suffix. That key cannot
+    # distinguish an actual host name from a host and a port for live gh.
+    if "_" in host and host.rsplit("_", 1)[1].isdecimal():
+        return emit_failure(args, 2, "cannot determine the live forge host", slug=repo)
+    try:
+        data = read_threads(repo, args.number, host)
+    except ThreadReadError as exc:
+        return emit_failure(
+            args,
+            exc.exit_code,
+            str(exc),
+            slug=repo,
+            code_key=exc.code_key,
+        )
+    emit_result(args, data, slug=repo, identity=False, truncated=data["incomplete"])
+    return 0
+
+
 def cmd_pr_guard(args: argparse.Namespace) -> int:
     numbers = [int(n) for n in args.numbers]
 
@@ -5024,6 +5056,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Graphify artifact for --graphify-check",
     )
     sp.set_defaults(func=cmd_doctor)
+
+    sp = sub.add_parser(
+        "threads",
+        help="Read unresolved review threads and coverage for one live PR",
+    )
+    add_common(sp)
+    sp.add_argument("number", type=_positional_number, metavar="NUMBER")
+    sp.set_defaults(func=cmd_threads)
 
     sp = sub.add_parser(
         "overlap",

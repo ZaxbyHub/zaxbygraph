@@ -84,7 +84,8 @@ def _guardrail_commands() -> list[list[str]]:
     claimed/not_applicable/taken/lost_race/github_unreachable, data
     preserved -- are pinned by tests/test_claim_cmd.py and
     tests/test_claims_ext.py); the derived `claims` listing stays covered
-    here."""
+    here. The live `threads` read uses a fake GraphQL transport in
+    tests/test_thread_controls.py to pin its success envelope."""
     return [
         ["status"],
         ["changes"],
@@ -451,6 +452,9 @@ class EnvelopeContractTests(unittest.TestCase):
             # Live gh-writing claim commands (issues #77/#74): outcome
             # envelopes pinned by test_claim_cmd.py / test_claims_ext.py.
             "claim", "release", "pr-guard",
+            # Live read-only GitHub call. test_thread_controls.py pins the
+            # envelope without starting gh or touching a local store.
+            "threads",
             # First use (issue #73): init drives gh and the first sync,
             # a network write path whose outcome envelopes (gh_missing /
             # gh_unauthenticated / the first-sync result) are pinned by

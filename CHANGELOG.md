@@ -10,6 +10,9 @@
   brief, bundle, search or related. CLI projections can opt into diagnostics.
 - **#193** Eval adds deterministic `--sample` and `--pair-replay` diagnostics,
   including visibility, attribution, operation costs, and coded refusal details.
+- **#228** Run `zaxbygraph threads N` to list unresolved review threads on a
+  pull request. The command reports the head, total thread count and coverage
+  gaps it can detect. It reads GitHub directly and leaves the index unchanged.
 - **#164** Start an optional local foreground reader with `mcp --warm-read`.
   Set `ZAXBYGRAPH_IPC=1` and `ZAXBYGRAPH_IPC_SESSION` to the printed session
   ID to opt in to repeated `item`, `open` and `search` reads. Unsupported
