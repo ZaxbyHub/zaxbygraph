@@ -560,9 +560,28 @@ class BriefLiveGhTests(_StoreTestCase):
             canned_reviews = (
                 '[{"state": "APPROVED", "body": "LIVEMARK-review attached note"}]'
             )
+            canned_graphql = json.dumps(
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "reviews": {
+                                    "nodes": [
+                                        {
+                                            "state": "APPROVED",
+                                            "body": "LIVEMARK-review attached note",
+                                        }
+                                    ],
+                                    "pageInfo": {"hasPreviousPage": False},
+                                }
+                            }
+                        }
+                    }
+                }
+            )
             for suffix, payload in (
                 ("pr", canned_pr_record), ("status", canned_status),
-                ("reviews", canned_reviews),
+                ("reviews", canned_reviews), ("graphql", canned_graphql),
             ):
                 (shim / f"gh.{suffix}").write_text(payload, encoding="utf-8")
 
@@ -1315,6 +1334,28 @@ class BriefEchoAndLiveBudgetTests(_StoreTestCase):
             )
             shim.joinpath("gh.reviews").write_text(
                 json.dumps([{"state": "COMMENTED", "body": fat_body}]),
+                encoding="ascii", newline="\n",
+            )
+            shim.joinpath("gh.graphql").write_text(
+                json.dumps(
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "reviews": {
+                                        "nodes": [
+                                            {
+                                                "state": "COMMENTED",
+                                                "body": fat_body,
+                                            }
+                                        ],
+                                        "pageInfo": {"hasPreviousPage": False},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ),
                 encoding="ascii", newline="\n",
             )
 

@@ -489,7 +489,7 @@ _REPO_BEARING_TABLES = (
     "items", "labels", "assignees", "issue_field_values", "comments",
     "reviews", "pr_files", "releases", "edges", "fetch_log", "sync_state",
     "revisions", "item_path_refs", "item_signatures", "item_events",
-    "pr_commits", "sync_pending",
+    "pr_commits", "sync_pending", "sync_attempt_items",
 )
 
 
@@ -598,6 +598,7 @@ def _staged_backup(conn: sqlite3.Connection, staged: Path) -> None:
         c2.execute("PRAGMA foreign_keys = OFF")
         c2.execute("BEGIN IMMEDIATE")
         try:
+            c2.execute("DELETE FROM meta WHERE key LIKE 'sidecar_%'")
             c2.execute("DROP TABLE IF EXISTS change_events")
             c2.execute("DROP TABLE IF EXISTS change_repos")
             c2.commit()

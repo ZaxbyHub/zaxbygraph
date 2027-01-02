@@ -67,6 +67,38 @@ class Rest:
             data = {"state": self.status, "statuses": [], "total_count": 0}
         elif route == f"repos/{REPO}/commits/{SHA}/check-runs":
             data = {"total_count": len(self.runs), "check_runs": self.page(self.runs, query)}
+        elif route == "graphql":
+            owner, name = REPO.split("/", 1)
+            api_args = list(argv[3:])
+            if (
+                len(api_args) != 8
+                or api_args[0] != "-f"
+                or not api_args[1].startswith("query=")
+                or "reviews(last: 30)" not in api_args[1]
+                or "repository(owner: $owner, name: $name)" not in api_args[1]
+                or "pullRequest(number: $number)" not in api_args[1]
+                or api_args[2:6] != [
+                    "-f", f"owner={owner}", "-f", f"name={name}",
+                ]
+                or api_args[6:] != ["-F", f"number={PR}"]
+            ):
+                raise AssertionError(
+                    f"unexpected offline gh GraphQL args: {api_args!r}"
+                )
+            data = {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviews": {
+                                "nodes": self.reviews[-30:],
+                                "pageInfo": {
+                                    "hasPreviousPage": len(self.reviews) > 30
+                                },
+                            }
+                        }
+                    }
+                }
+            }
         elif route == f"repos/{REPO}/pulls/{PR}/reviews":
             data = self.page(self.reviews, query)
         else:

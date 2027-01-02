@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.11.0]
+
 - **#154 / #155** Budgeted bundles retain selected issues and cohort evidence
   ahead of rejected pairs. Bundle and brief results report what a budget
   omitted and the compact minimum. MCP 2026-07-28 clients can send a budget for
@@ -12,6 +14,18 @@
   references and the latest reviews. Current issue reads distinguish an
   explicit empty status from missing evidence and report the observation
   time when the fetch log supports it.
+
+Durable full-sync resume and commit-bound `events.jsonl` sidecar replay on schema v16. The #229 scope includes durable skip memory, item and release bundle tokens, and replay settlement. The 22-tool registry digest remains
+`eaea70c3f7908cb56ae4b527fdf5f41b26bb10fd2c5d902b2701a46e245c787b`.
+
+- **#229** A resumed full sync no longer re-fetches the details the same
+  attempt already completed. A new `sync_attempt_items` table records one
+  skip-memory row per observation occurrence, scoped to the attempt id in
+  `sync_state.full_sync_attempt`; a resumed run skips an item whose details
+  are already persisted-complete while the deletion oracle still sees the
+  complete listing. `sync_pending.torn_occurrence` preserves the delivery
+  ordinal a torn observation tore at, so the torn retry records at that
+  ordinal. Pre-v16 stores keep current behavior (no skip).
 
 ## [0.10.0]
 

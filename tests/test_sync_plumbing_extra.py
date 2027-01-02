@@ -1255,8 +1255,15 @@ class FeedbackRoundTests(TempDBTest):
                 **gone[0]["payload"], "gone_verdict": "transferred"
             }
             transferred = Path(self._td.name) / "transferred.jsonl"
+            # A tokenized bundle is only eligible once acknowledged (issue #229
+            # SC-5): pair it with its post-commit ack, as a real sidecar does.
             transferred.write_text(
-                json.dumps(transferred_bundle) + "\n", encoding="utf-8"
+                json.dumps(transferred_bundle) + "\n"
+                + json.dumps({
+                    "resource": "item_bundle_commit",
+                    "payload": {"token": transferred_bundle["payload"]["token"]},
+                }) + "\n",
+                encoding="utf-8",
             )
             replay_conn.execute("DELETE FROM items")
             replay_conn.commit()
