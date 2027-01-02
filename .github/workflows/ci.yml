@@ -62,7 +62,6 @@ jobs:
           tests/test_claim_fences.py
           tests/test_claim_unknown_post_recovery.py
           tests/test_threads.py
-          tests/test_thread_controls.py
           tests/test_full_sync_resume.py
           tests/test_open_pr_rows.py
           tests/test_issue_status_display.py

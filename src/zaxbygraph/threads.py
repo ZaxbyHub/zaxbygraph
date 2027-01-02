@@ -9,6 +9,8 @@ import threading
 import time
 from typing import Callable
 
+from .repo import _valid_forge_host
+
 _MAX_PAGES = 50
 _PAGE_BYTES = 2 * 1024 * 1024
 _TOTAL_BYTES = 8 * 1024 * 1024
@@ -149,6 +151,15 @@ def _request_bytes(request: bytes, host: str, allowance: int, timeout: float) ->
             raise
         try:
             env = os.environ.copy()
+            original_gh_host = env.get("GH_HOST")
+            host_is_explicitly_bound = (
+                original_gh_host is not None
+                and _valid_forge_host(original_gh_host)
+                and original_gh_host.strip().lower() == host.strip().lower()
+            )
+            if not host_is_explicitly_bound:
+                env.pop("GH_ENTERPRISE_TOKEN", None)
+                env.pop("GITHUB_ENTERPRISE_TOKEN", None)
             env["GH_HOST"] = host
             proc = subprocess.run(
                 [_find_gh_executable(), "api", "graphql", "--input", "-"],

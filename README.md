@@ -1175,6 +1175,15 @@ github.com. The command refuses an ambiguous host key such as a stored
 host with a port suffix. It uses your existing `gh` authentication, reads
 no local index and never posts a reply or resolves a thread.
 
+For GitHub Enterprise Server, `GH_ENTERPRISE_TOKEN` and
+`GITHUB_ENTERPRISE_TOKEN` are passed to the `gh` child process only when the
+caller already set `GH_HOST` to the same selected forge host. Matching uses
+the accepted host syntax and case-insensitive normalization. Without that
+explicit match, the child receives neither enterprise token and `gh` can use
+the credentials stored for the selected host. `GH_TOKEN` and `GITHUB_TOKEN`
+keep their existing behavior. The command does not change the parent
+environment.
+
 The result includes `head_sha`, `total` across **all** threads, `incomplete`
 and an array of unresolved `threads`. Each entry has a path, line, author,
 outdated flag and `first_comment.untrusted_text`. A file-level comment
@@ -1382,6 +1391,76 @@ refuses device paths (`--out NUL`).
 > operational metadata: the full `fetch_log` (including free-text notes),
 > the `sync_state` row (including `last_error` text), and the global `meta`
 > table (which names the GitHub host and gh version the sync ran through).
+
+## Repeated local reads
+
+For repeated searches on a synced database, you can keep one foreground
+reader open. Start it in a separate terminal, using the same database and
+repository you will query.
+
+```sh
+zaxbygraph mcp --warm-read --repo owner/repo --db /path/to/history.db
+```
+
+Copy the `session` value from the first JSON line into the terminal that
+will run the queries. Treat this value as private to the local user.
+
+```sh
+export ZAXBYGRAPH_IPC=1
+export ZAXBYGRAPH_IPC_SESSION='paste-the-session-value-here'
+zaxbygraph search "maple cedar" --limit 20 --repo owner/repo --db /path/to/history.db
+zaxbygraph open --kind issue --limit 20 --repo owner/repo --db /path/to/history.db
+zaxbygraph item 7 --repo owner/repo --db /path/to/history.db
+zaxbygraph mcp --close-warm-read "$ZAXBYGRAPH_IPC_SESSION"
+unset ZAXBYGRAPH_IPC ZAXBYGRAPH_IPC_SESSION
+```
+
+In PowerShell, set `$env:ZAXBYGRAPH_IPC = '1'` and
+`$env:ZAXBYGRAPH_IPC_SESSION = 'paste-the-session-value-here'`. Use
+`$env:ZAXBYGRAPH_IPC_SESSION` as the close argument and clear both
+variables when done. The reader also exits on Ctrl+C or after five
+minutes without a successful request. Its final JSON line counts served
+requests, refusals and search reuses.
+
+The feature defaults to off. It uses a private local socket on POSIX or a
+local named pipe on Windows. Normal `mcp` still serves the stdio protocol.
+The CLI starts as usual and applies its own output, freshness and error
+handling. The peer opens the selected database read-only for each request
+and closes it before replying. The caller checks the file identity,
+inventory token, schema, repository and request before using a reply.
+Neither side starts a sync for this exchange.
+
+Only a single current `item`, a bounded `open` page and an ordinary
+`search` are eligible. Pages require limits from 1 through 1,000.
+History, batches, custom search policies, unfiltered repository reads
+and `--max-age` follow the original CLI path. A missing, busy or
+incompatible peer also falls back to a direct read. A request is limited
+to 64 KiB and a reply to 1 MiB. The reader has one second per request
+and the client allows 1.5 seconds for the exchange. Expensive queries may
+therefore time out and run again locally.
+
+The reader can reuse only its most recent eligible search result, up to
+128 KiB, for matching arguments and an unchanged inventory. It never
+caches rendered output. Each CLI invocation still pays startup and
+verification costs. Short queries can take longer with the reader enabled.
+See `tests/benchmark_warm_read.py` for the offline comparison.
+
+On Linux x86-64 with CPython 3.11.16, we measured the reader at commit
+`f91b5c0` on 4,000 offline issues (60 open). The table shows the median
+paired change in wall time for each command.
+Each cell covers 15 alternating-order pairs. A minus sign means faster.
+
+| Command | Same process | Fresh CLI |
+| --- | ---: | ---: |
+| `item 7` | +5.6 ms | +9.6 ms |
+| `open --limit 20 --kind issue` | +6.5 ms | +8.5 ms |
+| `search "maple cedar" --limit 20` | −85.9 ms | −83.5 ms |
+
+These measurements include local verification and rendering. The
+interpreter startup cost is included in the fresh CLI column. The run
+checked every output and observed 30 search reuses across 93 reads.
+The figures describe this corpus and machine. Measure your workload
+before enabling the reader for short queries.
 
 ## MCP server
 
