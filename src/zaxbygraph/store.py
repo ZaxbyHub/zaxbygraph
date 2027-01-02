@@ -32,7 +32,9 @@ from zaxbygraph.extract import (
     normalize_incomplete_connections,
     parse_error_signatures,
     parse_path_refs,
+    reconcile_dependency_counts,
     revert_title_variants,
+    stored_item_payload,
 )
 
 ISO_Z = "%Y-%m-%dT%H:%M:%SZ"
@@ -708,22 +710,26 @@ def upsert_item_row(
         )
     else:
         extracted.update(extract_pull_owned(pull_raw))
+    columns = _V7_MERGEABLE_COLUMNS
+    if extracted["dependencies_blocked_by"] is ABSENT and kind == "issue":
+        # Check older values before an omitted summary replaces the only
+        # payload that can still distinguish e.g. true from INTEGER 1.
+        columns += ("raw_json",)
     existing = conn.execute(
         "SELECT {} FROM items WHERE repo = ? AND number = ?".format(
-            ", ".join(_V7_MERGEABLE_COLUMNS)
+            ", ".join(columns)
         ),
         (repo, int(raw["number"])),
     ).fetchone()
     if existing is None:
         existing = conn.execute(
-            "SELECT {} FROM items WHERE id = ?".format(
-                ", ".join(_V7_MERGEABLE_COLUMNS)
-            ),
+            "SELECT {} FROM items WHERE id = ?".format(", ".join(columns)),
             (int(raw["id"]),),
         ).fetchone()
-    v7_values = merge_absent(
-        extracted, dict(zip(_V7_MERGEABLE_COLUMNS, tuple(existing))) if existing else {}
-    )
+    prior = dict(zip(columns, existing)) if existing is not None else {}
+    if "raw_json" in prior:
+        reconcile_dependency_counts(prior, stored_item_payload(prior.pop("raw_json")))
+    v7_values = merge_absent(extracted, prior)
     # The branch token (issue #67 AC5): the exactly-one-numeric-token rule
     # over the PR's head_ref, stored so the issue-ingest branch lookup is an
     # indexed equality seek instead of a whole-corpus scan. The column
@@ -1114,6 +1120,8 @@ def rebuild_edges(
     timeline: list[dict] | None = None,
     links: dict | None = None,
     links_incomplete: object = None,
+    *,
+    legacy_zero: bool = False,
 ) -> bool:
     def merge_commit_lookup(sha: str) -> int | None:
         row = conn.execute(
@@ -1149,10 +1157,10 @@ def rebuild_edges(
     # propagates and fails the run, per the report-don't-swallow invariant.
     faulted: list[str] = []
 
-    def contained(label: str, fn, *args):
+    def contained(label: str, fn, *args, **kwargs):
         conn.execute("SAVEPOINT extract")
         try:
-            return fn(*args)
+            return fn(*args, **kwargs)
         except sqlite3.Error:
             conn.execute("ROLLBACK TO SAVEPOINT extract")
             conn.execute("RELEASE SAVEPOINT extract")
@@ -1174,7 +1182,7 @@ def rebuild_edges(
         contained("timeline edges", edges_from_timeline, repo, number,
                   timeline or [], merge_commit_lookup),
         contained("pr-state edges", edges_from_pr_state, repo, item_raw,
-                  title_lookup, issue_number_lookup),
+                  title_lookup, issue_number_lookup, legacy_zero=legacy_zero),
     ):
         if edges:
             collected.extend(edges)
@@ -1324,7 +1332,7 @@ def rebuild_edges(
     # GitHub-reported links replace/union per connection BEFORE the keyword
     # edges insert (issue #27): the link stream's own exemption keeps a
     # degraded re-ingest from retracting them.
-    current_repo = comparison_repo(repo, item_raw)
+    current_repo = comparison_repo(repo, item_raw, legacy_zero=legacy_zero)
     if current_repo is not None:
         rebuild_links(conn, repo, number, links, links_incomplete,
                       current_repo=current_repo)
@@ -1394,17 +1402,26 @@ def recount(conn: sqlite3.Connection, repo: str) -> None:
 
 
 def write_pending(
-    conn: sqlite3.Connection, repo: str, numbers, reason: str
+    conn: sqlite3.Connection, repo: str, numbers, reason: str,
+    *, torn_occurrence: int | None = None,
 ) -> None:
     """Record the durable per-item retry set (issue #65/#66): the numbers a
     run could not resolve this time, keyed by reason ('torn' for an
     unresolved listing/pull tear, 'deletion' for a deletion pass that did
     not complete). Written BEFORE the unresolved work is attempted, so any
     raise leaves every number pending for the next run — the watermark can
-    never seal an item the run did not actually resolve. Idempotent."""
+    never seal an item the run did not actually resolve. Idempotent.
+
+    `torn_occurrence` (issue #229 SC-3) is written in the SAME transaction as
+    the pending row, so an interrupt can never leave a pending tear whose
+    delivery ordinal was lost to a second commit."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         stamp = utcnow()
+        has_torn_col = reason != "torn" or any(
+            r[1] == "torn_occurrence"
+            for r in conn.execute("PRAGMA table_info(sync_pending)")
+        )
         for n in sorted({int(x) for x in numbers}):
             # computed_at records WHEN the obligation was first recorded and
             # never moves (ON CONFLICT DO NOTHING): a row pending for weeks
@@ -1418,6 +1435,12 @@ def write_pending(
             if reason == "torn":
                 # A retry obligation and stale evidence must be visible together.
                 record_unavailable_connections(conn, repo, n)
+                if torn_occurrence is not None and has_torn_col:
+                    conn.execute(
+                        "UPDATE sync_pending SET torn_occurrence = ?"
+                        " WHERE repo = ? AND number = ? AND reason = 'torn'",
+                        (torn_occurrence, repo, n),
+                    )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -1626,6 +1649,25 @@ def mark_sync_finished(
             "rate_reset_at": rate_limit_reset_at,
         },
     )
+    # Issue #229: a clean, obligation-free finish retires the attempt's skip
+    # memory identity, so a later full sync starts a fresh attempt. A targeted
+    # finish or a finish with an obligation still open keeps it. A pre-v16
+    # store has no column and is a no-op.
+    if not targeted and obligation == 0:
+        state_cols = {r[1] for r in conn.execute("PRAGMA table_info(sync_state)")}
+        if "full_sync_attempt" in state_cols:
+            attempt = conn.execute(
+                "SELECT full_sync_attempt FROM sync_state WHERE repo = ?", (repo,)
+            ).fetchone()
+            if attempt is not None and attempt[0] is not None:
+                conn.execute(
+                    "DELETE FROM sync_attempt_items WHERE repo = ? AND attempt <> ?",
+                    (repo, attempt[0]),
+                )
+            conn.execute(
+                "UPDATE sync_state SET full_sync_attempt = NULL WHERE repo = ?",
+                (repo,),
+            )
 
 
 def log_fetch(
@@ -1735,6 +1777,7 @@ def ingest_item(
     pr_commits: list[dict] | None = None,
     advance_watermark: bool = True,
     is_replay: bool = False,
+    legacy_zero: bool = False,
 ) -> bool:
     """One item, caller owns the transaction.
 
@@ -1967,8 +2010,9 @@ def ingest_item(
         timeline=timeline,
         links=links,
         links_incomplete=incomplete_links,
+        legacy_zero=legacy_zero,
     )
-    current_repo = comparison_repo(repo, merged)
+    current_repo = comparison_repo(repo, merged, legacy_zero=legacy_zero)
     # Without a reliable owner we applied no connection. Mark carried reads
     # partial, including empty results that would normally retract old links.
     malformed_links = (

@@ -44,6 +44,13 @@ jobs:
           tests/test_cursor_grammar.py
           tests/test_cli_contract_gaps.py
           tests/test_triage_bounds.py
+          tests/test_brief_live_checks.py
+          tests/test_brief_live_controls.py
+          tests/test_overlap_renames.py
+          tests/test_foreign_blocker_gate.py
+          tests/test_blocker_coverage.py
+          tests/test_blocker_unknown_total.py
+          tests/test_overlap_blocker_controls.py
           tests/test_hint_fallback.py
           tests/test_as_of_current_fields.py
           tests/test_as_of_no_bots.py
@@ -53,14 +60,18 @@ jobs:
           tests/test_db_uri_open.py::test_authorizer_denies_fts3_tokenizer
           tests/test_export_alias_guard.py::test_dos_device_names_refused
           tests/test_claim_clock_lag.py
+          tests/test_239_v16_occurrence_controls.py
           tests/test_repo_rename_identity.py
           tests/test_transferred_issue_refresh.py
           tests/test_claim_unknown_post.py
           tests/test_claim_fences.py
           tests/test_claim_unknown_post_recovery.py
+          tests/test_full_sync_resume.py
           tests/test_open_pr_rows.py
           tests/test_issue_status_display.py
           tests/test_issue_status_as_of.py
           tests/test_open_observation_controls.py
+          tests/test_snapshot_history.py
+          tests/test_snapshot_history_controls.py
           -q
 

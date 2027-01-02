@@ -1,4 +1,4 @@
-# Schema reference (schema version 15, `PRAGMA user_version` = 15)
+# Schema reference (schema version 16, `PRAGMA user_version` = 16)
 
 Canonical column reference for `zaxbygraph sql`. Everything here was read from a
 live database with `PRAGMA table_info`; if you change `src/zaxbygraph/schema.sql`,
@@ -640,6 +640,14 @@ Replaced only when the commits section was fetched complete. The derived
 `commit <sha> closing keyword`) re-derive from these RETAINED rows on every
 ingest, so a REST or overflowed re-ingest never retracts them.
 
+`meta` may also hold commit-bound JSONL sidecar tokens. Keys beginning with
+`sidecar_` embed the resolved sidecar directory path and stay local to the
+store: corpus exports and published snapshots omit them. If
+`events.jsonl.recovery` exists, settlement and replay refuse the sidecar until
+an operator repairs the recording and deletes that marker file. Sidecar appends
+are flushed but not `fsync`ed: the recording survives a process exit but not an
+OS power loss, and the SQLite database is the authoritative record.
+
 ## sync_state
 
 One row per repo. What `zaxbygraph status` reads.
@@ -661,6 +669,7 @@ One row per repo. What `zaxbygraph status` reads.
 | `rate_limit_reset_at` | TEXT | When that window resets (verbatim from the source); `NULL` when the run saw no rate limit. |
 | `listing_floor` | TEXT | v12. The window an ordinary listing must re-drain: it is activated atomically **before** its iterator can commit an item, then remains after any ordinary-run failure or crash (including transport, child-fetch, non-quiescence, or malformed-listing faults). When `full_sync_pending` is `0`, the next ordinary listing uses the earlier of this and `issues_since`. When `full_sync_pending` is `1`, it starts from the beginning regardless of this floor. This run-start floor deliberately takes precedence over a later malformed-row timestamp, so recovery may replay a broader window. `NULL` **with** `listing_floor_active = 1` is a full run's floor — re-drain from the beginning, which subsumes any timestamp. While active, the store is incomplete even if `last_error` has not yet been recorded; strict export and snapshot publishing refuse it. Cleared only by the next clean, SKIP-FREE **non-targeted** finish (`sync --numbers` never re-drains the listing, so it never clears the floor). The floor tracks LISTING completeness (quiescence plus parseable rows), so an item-level `sync_pending` obligation that outlives the same finish is retried through its own seam and does not keep the floor standing — and folded by `doctor --consolidate` (earliest of the store's and the candidate's). |
 | `listing_floor_active` | INTEGER | v12. `1` from the start of every ordinary non-targeted sync until its clean, SKIP-FREE finish; it therefore remains `1` after any ordinary-run failure or crash (including transport, child-fetch, non-quiescence, or malformed-listing faults). When `full_sync_pending` is `0`, the next non-targeted run starts at the earlier of the active floor and `issues_since`. When `full_sync_pending` is `1`, it starts from the beginning regardless of the floor. A targeted refresh never moves the watermark, never clears the floor, and cannot clear `last_error` while the floor is active. A `NULL` watermark is never narrowed by the floor because from-the-beginning already covers its window, so `--force` still re-reads everything. |
+| `full_sync_attempt` | TEXT | v16 (issue #229). The attempt id whose per-item skip memory `sync_attempt_items` carries. Rotated to a fresh id on a fresh full-sync start and on `--force`; a resumed full sync KEEPS it (generating one if absent) so its skip memory keeps its identity. Cleared only by a clean, obligation-free finish. `NULL` on a pre-v16 store or before the first full sync; a run with no attempt writes no skip rows and never skips. |
 
 The three counts are recomputed when a sync run finishes (and by
 `doctor --consolidate` and the schema migrations), not per ingested item:
@@ -673,7 +682,7 @@ can disagree with its live `counts[]` for the same reason.
 
 ### Schema versions and migrations
 
-`PRAGMA user_version` is the authoritative schema state (currently `15`). The
+`PRAGMA user_version` is the authoritative schema state (currently `16`). The
 `meta.schema_version` row is informational only. `init_schema` (which runs
 the migration chain) executes only on a WRITABLE open: a `sync`, an
 MCP-triggered sync, or `doctor --consolidate` (adoption migrates its temp
@@ -925,6 +934,14 @@ the durable retry set, keyed `(repo, number, reason)`.
  (issue #66); it never moves (`ON CONFLICT DO NOTHING`), so a row pending
  for weeks says so. NULL only on a row written by an intermediate build of
  this unreleased slot — `init_schema` converges that shape on open. |
+| `torn_occurrence` | INTEGER | v16 (issue #229). For a `torn` obligation,
+ the delivery ordinal the observation tore at. The torn retry upserts its
+ `sync_attempt_items` row at THIS ordinal, so a later tear never overwrites
+ an earlier observation's row and the next walk's matching delivery skips
+ it. NULL means "ordinal unknown" (a pre-v16 pending row or a tear that
+ predated the column): the retry then records at occurrence 0, a reserved
+ ordinal no listing delivery consults, so the item is re-fetched rather than
+ wrongly skipped. |
 
 Written **before** the unresolved work is attempted, so any raise
 leaves every number pending for the next run; a clean run of *other*
@@ -961,6 +978,31 @@ A wrong number from the same repository is still a malformed observation.
 An exact-number item read that still disagrees with the repository lookup is
 reread once after that lookup; an unclear reread fails without changing the
 stored row or clearing a pending retry.
+
+## sync_attempt_items
+
+One row per observation OCCURRENCE of a full sync's per-item skip memory
+(v16, issue #229), keyed `(repo, number, attempt, occurrence)`. A resumed
+full sync (`full_sync_pending = 1`, `numbers = None`) reads it to skip the
+detail fetch of an item the SAME attempt already completed with complete
+details, while the deletion oracle still sees the complete listing.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `repo` | TEXT | Folded slug, like every other table. |
+| `number` | INTEGER | The item. |
+| `attempt` | TEXT | The `sync_state.full_sync_attempt` id that produced the observation. |
+| `occurrence` | INTEGER | The delivery ordinal of that observation within the attempt, so two observations of one number (same `updated_at`, different children) are judged by their OWN row. Out-of-band targeted (`--numbers`) ingests write the reserved occurrence 0, which no listing delivery consults. |
+| `updated_at` | TEXT | The listing row's `updated_at` the details were fetched at; a changed value forces a re-fetch. |
+| `details_complete` | INTEGER | `1` when the attempt fetched the item's details completely. A plain-REST item's per-item-fetch provenance counts complete; only a genuine source-flagged truncation, partial observation, or non-REST degradation keeps it `0` (never skipped). |
+| `bulk_children` | INTEGER | `1` when the observation's children came from the bulk children call; a changed profile re-fetches. |
+| `include_patches` | INTEGER | The producing run's patch profile; a changed profile re-fetches. |
+| `fetched_at` | TEXT | When the row was written. |
+
+A NULL `full_sync_attempt` writes no row (so nothing is ever skipped). The
+table is a collision-loser child and a fold table like `sync_pending`, so
+`doctor --consolidate` adopts and folds it with the rest of the corpus. A
+pre-v16 store has no table and keeps current behavior (no skip).
 
 ## fetch_log
 
@@ -1212,8 +1254,14 @@ the work-selection layer of issue #30 — `triage` (two-stage ranking of
 open issues), `bundle` (greedy work bundles over the triage pool), and
 `brief` (one issue's work packet). All seven are computed at query time
 from the tables above and never stored (one exception reads past the
-store: `brief --live` fetches linked-PR CI state/reviews through `gh` at
-query time and stores nothing — the store-only claim holds for every
+store: `brief --live` reads the linked PR head's combined status and
+check runs and the newest 30 reviews via GraphQL `reviews(last: 30)`. A true
+`pageInfo.hasPreviousPage` means older reviews were omitted and sets
+`reviews_truncated: true`; `ci_incomplete: true` marks partial CI evidence. The `live_ci` object retains `sha`, `state` and `contexts`. The
+probe plus N ≤ 10 PRs costs at most 1 + N × (3 + 100) calls. Each call
+times out after 30 seconds and check requests share 30 seconds per PR
+(1,230 seconds of timeout allowance at N = 10). No live data is stored.
+The store-only claim holds for every
 command run without `--live`), under the same never-written /
 never-stored invariants as their #29 siblings. Every result carries
 `derived: true`. The invariants:

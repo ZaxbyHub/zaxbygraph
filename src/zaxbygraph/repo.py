@@ -189,14 +189,14 @@ def item_repository(raw: dict, *, legacy_zero: bool = False) -> str | None:
     return item_identity(raw, legacy_zero=legacy_zero)[0]
 
 
-def comparison_repo(repo: str, item: dict) -> str | None:
+def comparison_repo(repo: str, item: dict, *, legacy_zero: bool = False) -> str | None:
     """Return a comparison key, or None if the reported identity is unreliable.
 
     Only an absent owner permits the legacy storage-key fallback. A conflicting
     name can be the former slug of a renamed repository, now held by another.
     """
     try:
-        return item_repository(item) or repo.lower()
+        return item_repository(item, legacy_zero=legacy_zero) or repo.lower()
     except RepoError:
         return None
 

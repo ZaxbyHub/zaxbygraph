@@ -67,7 +67,7 @@ class RenameUpgradeReplayTests(unittest.TestCase):
                 conn = connect(db_path)
                 try:
                     init_schema(conn)
-                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 15)
+                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 16)
                     columns = {
                         row[1] for row in conn.execute("PRAGMA table_info(pr_files)")
                     }

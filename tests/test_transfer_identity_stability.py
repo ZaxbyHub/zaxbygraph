@@ -243,8 +243,38 @@ class TestTransferIdentityStability(TempDBTest):
         self.assertEqual((sidecar / "events.jsonl").read_text(encoding="utf-8"), "")
         self._assert_no_listing_floor()
 
+    def test_transfer_sidecar_precommit_fault_preserves_local_state_and_removes_tail(self) -> None:
+        self._seed_local_items(1, 3)
+        store.write_pending(self.conn, REPO, [1, 3], "torn")
+        saved = [tuple(self._row(n)) for n in (1, 3)]
+        sidecar = Path(self._td.name) / "transfer-fault"
+        foreign = item_in_repo(1, FOREIGN_REPO, title="foreign payload", item_id=90_001)
+        sentinel = "injected transfer precommit failure"
+        with (
+            patch.object(self.src, "list_issues", side_effect=lambda _since: iter(())),
+            patch.object(self.src, "get_issues", create=True, return_value={1: (foreign, 200)}),
+            patch.object(self.src, "canonical_repository", create=True, return_value=REPO),
+            patch("zaxbygraph.sync._mark_gone_stmts", side_effect=RuntimeError(sentinel)),
+        ):
+            try:
+                self.sync(jsonl_path=sidecar)
+            except RuntimeError as exc:
+                self.assertEqual(str(exc), sentinel)
+        self.assertEqual([tuple(self._row(n)) for n in (1, 3)], saved)
+        self.assertEqual(store.pending_numbers(self.conn, REPO, "torn")["torn"], [1, 3])
+        events = sidecar / "events.jsonl"
+        self.assertTrue(not events.exists() or events.read_bytes() == b"",
+                        "a failed transfer commit must not leave a replayable gone bundle")
+
     def test_torn_genuine_transfers_clear_only_matching_pending_rows(self) -> None:
         self._seed_local_items(1, 2, 3)
+        self.src.comment_on(1, "saved local comment for one")
+        self.src.comment_on(2, "saved local comment for two")
+        self.sync(numbers=[1, 2])
+        saved_items = [(self._row(n)["id"], self._row(n)["title"]) for n in (1, 2)]
+        saved_comments = {tuple(row) for row in self.conn.execute(
+            "SELECT * FROM comments WHERE repo=?", (REPO,),
+        )}
         store.write_pending(self.conn, REPO, [1, 2, 3], "torn")
         first = item_in_repo(
             1, FOREIGN_REPO, title="foreign same number", item_id=90_001
@@ -282,6 +312,10 @@ class TestTransferIdentityStability(TempDBTest):
         self.assertEqual((self._row(1)["state"], self._row(2)["state"]),
                          ("transferred", "transferred"))
         self.assertEqual(self._row(3)["state"], "open")
+        self.assertEqual([(self._row(n)["id"], self._row(n)["title"]) for n in (1, 2)], saved_items)
+        self.assertEqual({tuple(row) for row in self.conn.execute(
+            "SELECT * FROM comments WHERE repo=?", (REPO,),
+        )}, saved_comments)
         self.assertEqual(
             get_issues.call_args_list,
             [call([1]), call([1]), call([2]), call([2]), call([3])],
@@ -292,9 +326,21 @@ class TestTransferIdentityStability(TempDBTest):
             json.loads(line)
             for line in (sidecar / "events.jsonl").read_text(encoding="utf-8").splitlines()
         ]
-        self.assertEqual([event["payload"]["number"] for event in events], [1, 2])
+        self.assertTrue(all(event["resource"] in {
+            "item_bundle", "item_bundle_commit", "release_bundle", "release_bundle_commit",
+        } for event in events))
+        bundles = [event["payload"] for event in events if event["resource"] == "item_bundle"]
+        self.assertEqual([bundle["number"] for bundle in bundles], [1, 2])
+        self.assertTrue(all(bundle["gone"] is True and bundle["gone_verdict"] == "transferred"
+                            for bundle in bundles))
+        tokens = [bundle["token"] for bundle in bundles]
+        self.assertTrue(all(isinstance(token, str) and token for token in tokens))
+        self.assertEqual(len(set(tokens)), 2)
+        acknowledgments = [event["payload"]["token"] for event in events
+                           if event["resource"] == "item_bundle_commit"]
+        self.assertEqual(acknowledgments, tokens)
         self.assertEqual(
-            [event["payload"]["gone_verdict"] for event in events],
+            [bundle["gone_verdict"] for bundle in bundles],
             ["transferred", "transferred"],
         )
 

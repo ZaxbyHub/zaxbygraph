@@ -25,6 +25,15 @@ COLUMN_NOTES: dict[str, dict[str, str]] = {
     "pr_files": {
         "patch": "NULL unless the sync used --include-patches",
     },
+    "sync_state": {
+        "full_sync_attempt": "v16 (issue #229). The attempt id whose per-item skip memory sync_attempt_items carries; rotated on a fresh start or --force, kept on resume, cleared only by a clean obligation-free finish",
+    },
+    "sync_pending": {
+        "torn_occurrence": "v16 (issue #229). The occurrence ordinal of a torn retry so its skip row keeps its identity across a resume",
+    },
+    "sync_attempt_items": {
+        "attempt": "v16 (issue #229). The full-sync attempt this skip row belongs to; rows of retired attempts are pruned at rotation and at clean finish",
+    },
     "assignees": {
         "login": "One row per listing-payload assignee; item-scoped, replaced with the other children on every re-ingest",
     },

@@ -6,7 +6,7 @@ description: >
   history question, recurrence hunt, regression archaeology, or "what touched this file"
   task for a GitHub repo.
 ---
-<!-- zaxbygraph skill-version: 0.10.0 hash=680f42b4cb6963a9287114212d663fd8617e0830f4a95f3ce32206d6257edcff -->
+<!-- zaxbygraph skill-version: 0.11.0 hash=abb585c155e1286e4b80f19a68a0ce0275e6abbe1dcf47a25434cc7c23b0bffd -->
 
 # ZaxbyGraph
 
@@ -175,6 +175,23 @@ zaxbygraph sql "SELECT c.kind, c.github_id, c.html_url, snippet(comments_fts, -1
 
 Older versions may pick a different snippet when BM25 ties. Cite the returned
 URL only after confirming that this row contains the evidence you need.
+
+## Optional foreground reader
+
+For repeated ordinary searches on one synced store, start
+`zaxbygraph mcp --warm-read --repo owner/repo --db PATH` in a separate
+terminal. Set `ZAXBYGRAPH_IPC=1` and assign the printed session ID to
+`ZAXBYGRAPH_IPC_SESSION` in the client environment. Keep the ID private.
+Use the same explicit repository and database on both sides.
+
+The CLI verifies the current store for each reply. A single current
+`item`, a bounded `open` page, and a default-policy `search` can use the
+reader. Only the most recent matching search can be reused. Unsupported
+operations, large results, unavailable or slow readers, and stale replies
+fall back to the usual read path. This does not replace a sync or change
+the freshness rules. Run `zaxbygraph mcp --close-warm-read SESSION` when
+finished and clear both environment variables. The foreground reader
+also exits after five minutes of inactivity.
 
 ## Which command answers which question
 
@@ -472,7 +489,10 @@ answers a bare list of item rows. Conditional keys (`next_cursor`,
 `bots_omitted`, `warnings`, `window_only` (when true), and the `claims`
 command's `claims`/`stale_claims` listings — a live read that fails keeps its outcome
 payload and never fabricates an empty listing) are not listed; only
-always-present keys are.
+always-present keys are. `overlap` includes `unknown_rename_origins`
+when affected renames have no usable prior path. A decision view
+includes `blocking.unresolved` when the reported counts establish
+open dependencies beyond the known open local blockers.
 
 On an `open` PR row, use `draft`, `created_at` and `latest_reviews` for
 review context. `closes` lists GitHub-reported references and
@@ -519,7 +539,7 @@ answers from the database you are querying.
 | --- | --- | --- |
 | `0` | Success | — |
 | `2` | Bad request: bad flags, non-read SQL, multiple statements, SQL missing names (`no_such_table` / `no_such_column`; compatibility change from exit 1), environment guards (SQLite too old, database newer than this build), the DB holds other repos but not the resolved one (the error lists them) — and every other snapshot guard rejection, including the four whose hint says to retry or re-pull (`git_timeout`, `dest_open`, `dest_sidecar_stale`, `corpus_mismatch`) | **Fix the request or the environment.** Retrying unchanged always fails again. Those four stay `2` by policy, not because of what caused them: two can have a busy or an uninspectable destination as their immediate cause (`dest_open` covers a store held open by another process; `dest_sidecar_stale`'s first leg is an uninspectable `-wal`), so the boundary cannot be stated as "transient causes answer 1". What the two exit-1 refusals share is that they fire *before* the destination is touched, so a retry is a genuinely fresh attempt. |
-| `1` | Runtime: item not found, sync failure, authorizer denial, or one of the per-attempt refusals — `snapshot pull`'s `dest_uninspectable` (the destination cannot be stat-ed or opened), `snapshot pull`'s `source_unreachable` (git could not reach the snapshot SOURCE: transport or auth failure, carrying git's own message), and `export-corpus`'s `out_is_database` *on its cannot-inspect legs only* (the same code answers `2` on its alias, hard-link and device legs, so the code alone does not tell you the exit class) | Situational — may be a real absence, or worth one retry. **Narrow, not a general rule:** a guard rejection whose hint says "re-pull" does *not* by itself mean 1. Several pre-existing refusals that answer 1 are unrelated to this rule and are not snapshot guard rejections: `export-corpus --require-complete`'s `incomplete_store` (the store is genuinely not ready, so a retry after a sync can succeed), `bad_as_of` (a malformed `--as-of`; see `item`), `store_unreadable` (the store could not be opened at all), `refresh_failed` (a `--max-age` refresh failed), and the `runtime` class (a storage fault at execution time). |
+| `1` | Runtime: item not found, sync failure, authorizer denial, or one of the per-attempt refusals — `snapshot pull`'s `dest_uninspectable` (the destination cannot be stat-ed or opened), `source_unreachable` from `snapshot pull` or `snapshot publish` (Git could not read a snapshot ref because of a transport or authentication failure), and `export-corpus`'s `out_is_database` *on its cannot-inspect legs only* (the same code answers `2` on its alias, hard-link and device legs, so the code alone does not tell you the exit class) | Situational — may be a real absence, or worth one retry. **Narrow, not a general rule:** a guard rejection whose hint says "re-pull" does *not* by itself mean 1. Several pre-existing refusals that answer 1 are unrelated to this rule and are not snapshot guard rejections: `export-corpus --require-complete`'s `incomplete_store` (the store is genuinely not ready, so a retry after a sync can succeed), `bad_as_of` (a malformed `--as-of`; see `item`), `store_unreadable` (the store could not be opened at all), `refresh_failed` (a `--max-age` refresh failed), and the `runtime` class (a storage fault at execution time). |
 | `3` | No corpus for the resolved repo: zero items and no completed full sync (a failed first sync is still no corpus) | Run the printed `zaxbygraph sync --repo <slug>` — a retry without syncing cannot succeed |
 | `4` | `taken` (the claim commands): the issue is held by an active claim, is not an open issue, an open PR already closes it, a partial claim post was rolled back, a release matched no active claim, or `pr-guard` found collisions | Read `data.details` — the holder (token null when tokenless), the PR numbers, or the unreleased comment URLs; refresh the stored view with the printed `sync --numbers` line, and pick different work |
 | `5` | `lost_race`: a competitor's claim landed between the pre-read and the post-settle read and survived the one retry | The winner is named in `data.details.winner`; re-claim only after that claim expires or is released |

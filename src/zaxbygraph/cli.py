@@ -1205,8 +1205,19 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
     finally:
         ro.close()
 
+def _warm_candidate(args: argparse.Namespace, op: str, **params):
+    if os.environ.get("ZAXBYGRAPH_IPC") != "1" or getattr(args, "max_age", None) is not None:
+        return None
+    session = os.environ.get("ZAXBYGRAPH_IPC_SESSION")
+    if not session:
+        return None
+    from .warm_read import Candidate
+
+    return Candidate(session, op, params)
+
+
 def _open_for_read(
-    args: argparse.Namespace, *, allow_uninitialized: bool = False
+    args: argparse.Namespace, *, allow_uninitialized: bool = False, warm=None
 ) -> tuple[sqlite3.Connection, str | None, Path]:
     """Resolution + corpus guards for every read command (issue #2 AC3/AC4).
 
@@ -1265,8 +1276,14 @@ def _open_for_read(
             )
         return conn, None, db_path
     slug = repo
+    if warm is not None:
+        # Do not pin a local SQLite reader while waiting for a peer.
+        warm.fetch(db_path, slug)
     try:
         conn = open_existing(db_path)
+        if warm is not None and not warm.verify(conn, db_path):
+            conn.close()
+            conn = open_existing(db_path)
         # PR #98 review P5: recorded the moment the open succeeds, BEFORE
         # any guard below can refuse — a guard refusal (mismatched casing,
         # no-corpus) is still a post-open failure whose envelope deserves
@@ -1347,18 +1364,31 @@ def _open_for_read(
     return conn, slug, db_path
 
 
-def _run_read(args: argparse.Namespace, query_fn, *extra, with_truncation=False) -> int:
+def _open_candidate_read(args: argparse.Namespace, warm):
+    """Keep the ordinary reader unchanged for operations without a candidate."""
+    if warm is None:
+        return _open_for_read(args)
+    return _open_for_read(args, warm=warm)
+
+
+def _run_read(args: argparse.Namespace, query_fn, *extra, warm=None, with_truncation=False) -> int:
     repo: str | None = None
     db_path: Path | None = None
     try:
-        conn, repo, db_path = _open_for_read(args)
+        conn, repo, db_path = _open_candidate_read(args, warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
-        data = query_fn(conn, *extra, repo=repo)
-        truncated = False
-        if with_truncation:
-            data, truncated = data
+        if warm and warm.hit:
+            if with_truncation:
+                data, truncated = warm.data["rows"], warm.data["truncated"]
+            else:
+                data, truncated = warm.data, False
+        else:
+            data = query_fn(conn, *extra, repo=repo)
+            truncated = False
+            if with_truncation:
+                data, truncated = data
         fresh = _freshness(conn, repo)
         line = _identity_line(conn, repo, db_path)
     except LookupError as exc:
@@ -1682,7 +1712,13 @@ def cmd_search(args: argparse.Namespace) -> int:
             match_policy=args.match_policy,
         )
 
-    return _run_read_promote_truncated(args, _query)
+    warm = None
+    if args.intent == "all" and args.match_policy == "default":
+        warm = _warm_candidate(
+            args, "search", query=args.query, limit=args.limit, offset=offset,
+            exclude_bots=exclude_bots,
+        )
+    return _run_read_promote_truncated(args, _query, warm=warm)
 
 
 def _parse_as_of(value: str) -> datetime:
@@ -1709,8 +1745,14 @@ def _item_not_found_row(number: int) -> dict:
 def cmd_item(args: argparse.Namespace) -> int:
     repo: str | None = None
     db_path: Path | None = None
+    warm = None
+    numbers = list(getattr(args, "number") or [])
+    exclude_bots = bool(getattr(args, "no_bots", False))
+    if (len(numbers) == 1 and not getattr(args, "history", False)
+            and getattr(args, "as_of", None) is None):
+        warm = _warm_candidate(args, "item", number=numbers[0], exclude_bots=exclude_bots)
     try:
-        conn, repo, db_path = _open_for_read(args)
+        conn, repo, db_path = _open_candidate_read(args, warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
@@ -1738,8 +1780,6 @@ def cmd_item(args: argparse.Namespace) -> int:
                     db_path=db_path,
                     code_key="bad_as_of",
                 )
-        numbers = list(getattr(args, "number") or [])
-        exclude_bots = bool(getattr(args, "no_bots", False))
         if len(numbers) <= 1:
             # Single number: return the historical object payload when neither
             # evidence-history flag is passed (including current issue fields).
@@ -1749,7 +1789,8 @@ def cmd_item(args: argparse.Namespace) -> int:
             elif getattr(args, "history", False):
                 data = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
             else:
-                data = item(conn, number, repo=repo, exclude_bots=exclude_bots)
+                data = (warm.data if warm and warm.hit
+                        else item(conn, number, repo=repo, exclude_bots=exclude_bots))
             if data is not None:
                 # --max-body-chars keeps its explicit semantics (issue #25
                 # AC6; 0 = the explicit uncapped override, 08b review Q2);
@@ -2031,6 +2072,18 @@ def cmd_changes(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _open_page(conn, limit, offset, *, kind, label, repo):
+    page_size = _clamp_limit(limit) if limit is not None else None
+    fetch = page_size
+    if page_size is not None and page_size < _MAX_SQL_LIMIT:
+        fetch += 1
+    rows = open_items(conn, fetch, offset, kind=kind, label=label, repo=repo)
+    truncated = page_size is not None and len(rows) > page_size
+    if truncated:
+        rows.pop()
+    return rows, truncated
+
+
 def cmd_open(args: argparse.Namespace) -> int:
     limit = getattr(args, "limit", None)
     offset = getattr(args, "offset", 0)
@@ -2038,18 +2091,10 @@ def cmd_open(args: argparse.Namespace) -> int:
     label = getattr(args, "label", None)
 
     def _query(conn: sqlite3.Connection, repo: str | None):
-        page_size = _clamp_limit(limit) if limit is not None else None
-        # Keep the default unbounded and never overflow SQLite's signed LIMIT.
-        fetch = page_size
-        if page_size is not None and page_size < _MAX_SQL_LIMIT:
-            fetch += 1
-        rows = open_items(conn, fetch, offset, kind=kind, label=label, repo=repo)
-        truncated = page_size is not None and len(rows) > page_size
-        if truncated:
-            rows.pop()
-        return rows, truncated
+        return _open_page(conn, limit, offset, kind=kind, label=label, repo=repo)
 
-    return _run_read(args, _query, with_truncation=True)
+    warm = _warm_candidate(args, "open_page", limit=limit, offset=offset, kind=kind, label=label)
+    return _run_read(args, _query, warm=warm, with_truncation=True)
 
 
 def cmd_path(args: argparse.Namespace) -> int:
@@ -2967,7 +3012,7 @@ def cmd_claims(args: argparse.Namespace) -> int:
 
 
 def _run_read_promote_truncated(
-    args: argparse.Namespace, query_fn, *extra
+    args: argparse.Namespace, query_fn, *extra, warm=None
 ) -> int:
     """_run_read for the product queries (issue #7): a data-level
     `truncated` key (file_history's over-fetch evidence) is promoted to
@@ -2975,11 +3020,11 @@ def _run_read_promote_truncated(
     repo: str | None = None
     db_path: Path | None = None
     try:
-        conn, repo, db_path = _open_for_read(args)
+        conn, repo, db_path = _open_candidate_read(args, warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
-        data = query_fn(conn, *extra, repo=repo)
+        data = warm.data if warm and warm.hit else query_fn(conn, *extra, repo=repo)
         truncated = False
         if isinstance(data, dict) and "truncated" in data:
             truncated = bool(data.pop("truncated"))
@@ -3452,6 +3497,24 @@ def cmd_skill(args: argparse.Namespace) -> int:
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
+    if getattr(args, "close_warm_read", None) is not None:
+        from .warm_ipc import close_session
+
+        if not close_session(args.close_warm_read):
+            return emit_failure(args, 1, "warm read session did not acknowledge close")
+        return 0
+    if getattr(args, "warm_read", False):
+        if not args.repo or not args.db:
+            return emit_failure(args, 2, "--warm-read requires explicit --repo and --db")
+        from .mcp_server import serve_warm_read
+
+        try:
+            conn, repo, db_path = _open_for_read(args)
+        except _ReadFailure as exc:
+            return _emit_read_failure(args, exc, args.repo, args.db)
+        conn.close()
+        serve_warm_read(sys.stdout, db_path, repo)
+        return 0
     # Deferred import: mcp_server imports this module's helpers, so the
     # dependency only ever points one way at import time.
     from zaxbygraph.mcp_server import serve
@@ -3933,18 +3996,13 @@ def cmd_snapshot_publish(args: argparse.Namespace) -> int:
     # than the null block the connection-less envelope defaulted to.
     pre_fresh = _snapshot_freshness(store_db, repo)
     try:
-        result = snapshot_publish(store_db, args.target, args.publisher,
-                               expected_repo=repo)
+        result = snapshot_publish(
+            store_db, args.target, args.publisher, expected_repo=repo,
+            allow_revision_loss=args.allow_revision_loss,
+        )
     except SnapshotError as exc:
-        # The refusal's own exit code, honoured here as in cmd_snapshot_pull.
-        # The exit-1 raises are the per-attempt inspection refusal
-        # (dest_uninspectable: a stat/open fault on the destination or store
-        # path). Every publish-reachable raise -- including git_timeout,
-        # whose hint says to retry -- uses the default 2. That is a policy,
-        # not a claim about causes: dest_open can be a busy destination and
-        # dest_sidecar_stale's first leg is an uninspectable -wal, and
-        # git_timeout fires from the transport before the destination is
-        # inspected at all. So this is consistency, not a behaviour change.
+        # Publish reports a source_unreachable fetch failure even when another
+        # snapshot ref is readable. A guard refusal retains its own code.
         return _emit_snapshot_failure(
             args, exc.exit_code, exc.message, slug=repo, db_path=store_db,
             code_key=exc.code, hint=exc.hint, freshness=pre_fresh)
@@ -4918,6 +4976,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp_pub)
     sp_pub.add_argument("target", help="Target git repository (path or URL)")
     sp_pub.add_argument("--publisher", default=None, help="Publisher name recorded in the manifest")
+    sp_pub.add_argument(
+        "--allow-revision-loss", action="store_true",
+        help="Allow replacing more remote revisions or an invalid revision count",
+    )
     sp_pub.set_defaults(func=cmd_snapshot_publish)
     sp_pull = snap_sub.add_parser("pull", help="Verify and install a snapshot")
     add_common(sp_pull)
@@ -5043,6 +5105,11 @@ def build_parser() -> argparse.ArgumentParser:
             "(default 900; env ZAXBYGRAPH_MCP_STALE_SECONDS)"
         ),
     )
+    session = sp.add_mutually_exclusive_group()
+    session.add_argument("--warm-read", action="store_true",
+                         help="Serve local item, open and search reads for --repo and --db")
+    session.add_argument("--close-warm-read", metavar="SESSION",
+                         help="Close a local foreground read session")
     sp.set_defaults(func=cmd_mcp)
     return p
 

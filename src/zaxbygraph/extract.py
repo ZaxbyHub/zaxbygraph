@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Iterable
 
@@ -994,6 +995,8 @@ def edges_from_pr_state(
     raw: dict,
     title_lookup: Callable[[str], list[int]] | None = None,
     number_lookup: Callable[[list[int]], set[int]] | None = None,
+    *,
+    legacy_zero: bool = False,
 ) -> list[tuple]:
     """EXTRACTED PR-structural edges (issue #6): merged_by, merged_commit,
     closingIssueReferences closes edges, and reverts.
@@ -1035,7 +1038,7 @@ def edges_from_pr_state(
         edges.append(
             ("item", nid, "merged_commit", "commit", merge_sha.strip(), "pull mergeCommit", "payload")
         )
-    current_repo = comparison_repo(repo, raw)
+    current_repo = comparison_repo(repo, raw, legacy_zero=legacy_zero)
     for ref in raw.get("closing_issues_references") or []:
         if not isinstance(ref, dict):
             continue
@@ -1134,6 +1137,41 @@ def _object_field(value: object, field: str):
     return value.get(field) if isinstance(value, dict) else None
 
 
+def _dependency_count(value: object, field: str) -> int | None:
+    # Reject malformed counts before SQLite can turn True, "1" or 1.0
+    # into a credible open blocker. Its INTEGER binding is signed 64-bit.
+    count = _object_field(value, field)
+    return count if type(count) is int and 0 <= count < 2**63 else None
+
+
+def stored_item_payload(raw_json: str) -> dict:
+    """Decode a stored item without assuming older rows contain an object."""
+    try:
+        raw = json.loads(raw_json)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def reconcile_dependency_counts(columns: dict, raw: dict) -> None:
+    """Discard stored counts contradicted by a retained listing summary.
+
+    Older stores can hold INTEGER 1 for both JSON true and JSON 1. A
+    genuinely absent summary preserves earlier values, and an absent
+    column must never be synthesized from the raw payload.
+    """
+    if "issue_dependencies_summary" not in raw:
+        return
+    summary = raw["issue_dependencies_summary"]
+    for field in ("blocked_by", "blocking", "total_blocked_by", "total_blocking"):
+        column = "dependencies_" + field
+        value = columns.get(column)
+        if value is not None and (
+            type(value) is not int or _dependency_count(summary, field) != value
+        ):
+            columns[column] = None
+
+
 def _login_of(value: object):
     if isinstance(value, dict):
         return value.get("login")
@@ -1163,22 +1201,22 @@ LISTING_SIGNAL_EXTRACTIONS = (
     (
         "dependencies_blocked_by",
         "issue_dependencies_summary",
-        lambda v: _object_field(v, "blocked_by"),
+        lambda v: _dependency_count(v, "blocked_by"),
     ),
     (
         "dependencies_blocking",
         "issue_dependencies_summary",
-        lambda v: _object_field(v, "blocking"),
+        lambda v: _dependency_count(v, "blocking"),
     ),
     (
         "dependencies_total_blocked_by",
         "issue_dependencies_summary",
-        lambda v: _object_field(v, "total_blocked_by"),
+        lambda v: _dependency_count(v, "total_blocked_by"),
     ),
     (
         "dependencies_total_blocking",
         "issue_dependencies_summary",
-        lambda v: _object_field(v, "total_blocking"),
+        lambda v: _dependency_count(v, "total_blocking"),
     ),
     ("author_association", "author_association", None),
 )

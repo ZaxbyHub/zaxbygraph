@@ -55,6 +55,19 @@ class ItemUrlNumberConsistencyTests(unittest.TestCase):
         with self.assertRaises(claims._GhFailure):
             claims._same_repo_ref(record, REPO, current=REPO, forge="github.com")
 
+    def test_url_less_closing_references_reject_malformed_numbers(self):
+        for number in (True, 1.5):
+            for repository in ({}, {"repository_url": f"https://api.github.com/repos/{REPO}"}):
+                with self.subTest(number=number, repository=repository):
+                    with self.assertRaises(claims._GhFailure):
+                        claims._same_repo_ref(
+                            {"number": number, **repository}, REPO,
+                            current=REPO, forge="github.com",
+                        )
+        self.assertTrue(
+            claims._same_repo_ref({"number": 7}, REPO, current=REPO, forge="github.com")
+        )
+
     def test_same_number_foreign_closing_reference_stays_foreign(self):
         record = github_issue(7, "other-owner/other-project")
 

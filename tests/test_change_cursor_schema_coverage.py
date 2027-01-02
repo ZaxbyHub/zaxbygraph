@@ -26,6 +26,7 @@ ITEM_TABLES = {
 OPERATIONAL_REPO_NUMBER_TABLES = {
     "change_events",
     "sync_pending",
+    "sync_attempt_items",
 }
 
 # Every schema table must be accounted for.  FTS5 creates version-dependent
@@ -34,8 +35,8 @@ OPERATIONAL_REPO_NUMBER_TABLES = {
 NON_ITEM_EVIDENCE_TABLES = {"actors", "edges", "releases"}
 OPERATIONAL_TABLES = {
     "meta", "fetch_log", "sync_state", "change_repos", "change_events",
-    "sync_pending", "items_fts", "comments_fts", "reviews_fts",
-    "sqlite_sequence", "inventory_epoch",
+    "sync_pending", "sync_attempt_items", "items_fts", "comments_fts",
+    "reviews_fts", "sqlite_sequence", "inventory_epoch",
 }
 OPERATIONAL_TABLE_PREFIXES = (
     "items_fts_",
