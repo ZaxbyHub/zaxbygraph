@@ -34,8 +34,10 @@ import fnmatch
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
+import subprocess
 import threading
 import tomllib
 from collections import Counter
@@ -46,12 +48,21 @@ from functools import wraps
 from itertools import groupby
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
+from time import monotonic
 
 from zaxbygraph import claims as _claims
-from zaxbygraph.gh_route import gh_command
-from zaxbygraph.extract import _MAX_REF_DIGITS
+from zaxbygraph.gh_route import gh_command, gh_environment
+from zaxbygraph.extract import (
+    _MAX_REF_DIGITS, reconcile_dependency_counts, stored_item_payload,
+)
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
-from zaxbygraph.query import _clamp_limit
+from zaxbygraph.query import (
+    _clamp_limit,
+    _collision_file_columns,
+    _collision_paths,
+    _read_snapshot,
+    issue_statuses,
+)
 from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, snapshot_read
 
 #: Default per-signal weights. Overrides live in ``[derive]`` tables of
@@ -2325,6 +2336,38 @@ def _synced_at(conn: sqlite3.Connection, repo: str) -> str | None:
     return row["last_incr_sync_at"] or row["last_full_sync_at"]
 
 
+def _dependency_count(value: object) -> int | None:
+    """A malformed listing field provides no usable count.
+
+    SQLite's INTEGER affinity can retain text and fractional values. Never
+    truncate them into a gate or discard known edges because of a bad row.
+    """
+    return value if type(value) is int and value >= 0 else None
+
+
+def _unresolved_open_blockers(
+    reported_open_count: int,
+    local_open_count: int,
+    known_item_count: int,
+    reported_total_count: int | None,
+    has_unknown_foreign_or_missing: bool,
+) -> int:
+    """Return excess open blockers only when the report implies missing IDs."""
+    if reported_open_count <= local_open_count:
+        return 0
+    # A stale open count alone does not establish that a blocker is missing.
+    if (
+        has_unknown_foreign_or_missing
+        or reported_open_count > known_item_count
+        or (
+            reported_total_count is not None
+            and reported_total_count > known_item_count
+        )
+    ):
+        return reported_open_count - local_open_count
+    return 0
+
+
 def _triage_features(
     conn: sqlite3.Connection,
     repo: str,
@@ -2359,10 +2402,10 @@ def _triage_features(
     has_sub_issues = (
         "sub_issues_total" in item_cols and "sub_issues_completed" in item_cols
     )
-    has_dependencies = (
-        "dependencies_blocked_by" in item_cols
-        and "dependencies_blocking" in item_cols
-    )
+    has_dependencies_blocked_by = "dependencies_blocked_by" in item_cols
+    has_dependencies_blocking = "dependencies_blocking" in item_cols
+    has_dependencies_total_blocked_by = "dependencies_total_blocked_by" in item_cols
+    has_dependencies = has_dependencies_blocked_by and has_dependencies_blocking
 
     # Column list assembled per capability: absent v7 columns select NULL so
     # the feature lands MISSING downstream instead of crashing the read.
@@ -2375,12 +2418,16 @@ def _triage_features(
         else "NULL AS sub_issues_completed"
     )
     cols.append(
-        "dependencies_blocked_by" if has_dependencies
+        "dependencies_blocked_by" if has_dependencies_blocked_by
         else "NULL AS dependencies_blocked_by"
     )
     cols.append(
-        "dependencies_blocking" if has_dependencies
+        "dependencies_blocking" if has_dependencies_blocking
         else "NULL AS dependencies_blocking"
+    )
+    cols.append(
+        "dependencies_total_blocked_by" if has_dependencies_total_blocked_by
+        else "NULL AS dependencies_total_blocked_by"
     )
 
     rows: dict[int, dict] = {}
@@ -2389,7 +2436,25 @@ def _triage_features(
         " WHERE repo = ? AND kind = 'issue' AND state = 'open'",
         (repo,),
     ):
-        rows[row["number"]] = dict(row)
+        values = dict(row)
+        raw = stored_item_payload(values.pop("raw_json"))
+        reconcile_dependency_counts(values, raw)
+        # Extract the two other raw signals now and release the payload.
+        reactions = raw.get("reactions")
+        if isinstance(reactions, dict):
+            plus1 = reactions.get("+1", 0)
+            reactions_raw: int | None = plus1 if isinstance(plus1, int) else 0
+        else:
+            reactions_raw = None
+
+        milestone = raw.get("milestone")
+        if isinstance(milestone, dict) and milestone.get("due_on"):
+            milestone_due: str | None = str(milestone["due_on"])
+        else:
+            milestone_due = None
+        values["reactions_plus1"] = reactions_raw
+        values["milestone_due"] = milestone_due
+        rows[values["number"]] = values
 
     # Bot exclusion (issue #69 AC2): participants counts PEOPLE. Bot
     # logins come from actors.is_bot (the [bot]-suffix verdict the real
@@ -2463,6 +2528,7 @@ def _triage_features(
             continue
 
     blocked_by_edges: list[tuple[int, int]] = []
+    unknown_blocker_sources: set[int] = set()
     any_blocked_by = False
     for row in conn.execute(
         "SELECT src_id, dst_id FROM edges WHERE repo = ? AND rel = 'blocked_by'"
@@ -2471,9 +2537,15 @@ def _triage_features(
     ):
         any_blocked_by = True
         try:
-            blocked_by_edges.append((int(row["src_id"]), int(row["dst_id"])))
+            src = int(row["src_id"])
         except (TypeError, ValueError):
             continue
+        try:
+            dst = int(row["dst_id"])
+        except (TypeError, ValueError):
+            unknown_blocker_sources.add(src)
+            continue
+        blocked_by_edges.append((src, dst))
     states = _item_state_map(conn, repo)
 
     reverted_prs: set[int] = set()
@@ -2511,17 +2583,41 @@ def _triage_features(
             if row["value"] is not None:
                 field_values.setdefault(row["number"], []).append(row["value"])
 
-    # Per-item blocking: the edge stream wins when it carries any rows,
-    # else the dependencies_blocking column (echoed as blocking_source).
+    # Per-item inbound blocking counts still use the edge stream when it
+    # carries any rows, else dependencies_blocking (echoed as blocking_source).
     # blocking_open counts open AND UNGATED blocked items — rankable work N
     # unblocks. Counting a gated blocked item would float a blocker of
     # already-excluded work above every other row without unblocking
     # anything the ranking could act on.
     blocking_open_edges: dict[int, int] = {}
+    known_blockers: dict[int, set[int]] = {}
     open_blockers: dict[int, set[int]] = {}
     for src, dst in blocked_by_edges:
-        if states.get(dst, {}).get("state") == "open":
+        target_state = states.get(dst, {}).get("state")
+        if target_state not in ("open", "closed"):
+            unknown_blocker_sources.add(src)
+            continue
+        known_blockers.setdefault(src, set()).add(dst)
+        if target_state == "open":
             open_blockers.setdefault(src, set()).add(dst)
+
+    unresolved_blocker_counts: dict[int, int] = {}
+    listing_blocker_counts: dict[int, int] = {}
+    for number, row in rows.items():
+        # Only a usable open count can establish an excess over known IDs.
+        reported_open = _dependency_count(row["dependencies_blocked_by"])
+        if not any_blocked_by and reported_open is not None:
+            listing_blocker_counts[number] = reported_open
+        reported_total = _dependency_count(row["dependencies_total_blocked_by"])
+        unresolved = _unresolved_open_blockers(
+            reported_open or 0,
+            len(open_blockers.get(number, set())),
+            len(known_blockers.get(number, set())),
+            reported_total,
+            number in unknown_blocker_sources,
+        )
+        if unresolved:
+            unresolved_blocker_counts[number] = unresolved
 
     linked_pr_dsts: dict[int, set[int]] = {}
     for row in conn.execute(
@@ -2685,11 +2781,9 @@ def _triage_features(
         gates: list[str] = []
         if number in claims_gate:
             gates.append("claimed")
-        if any_blocked_by:
-            is_blocked = bool(open_blockers.get(number))
-        else:
-            dep_blocked = row["dependencies_blocked_by"]
-            is_blocked = bool(dep_blocked and int(dep_blocked) > 0)
+        is_blocked = bool(open_blockers.get(number)) or bool(
+            unresolved_blocker_counts.get(number)
+        )
         if is_blocked:
             gates.append("blocked")
         if number in assignees:
@@ -2767,26 +2861,6 @@ def _triage_features(
 
     out: dict[int, dict] = {}
     for number, row in rows.items():
-        try:
-            raw = json.loads(row["raw_json"])
-        except (TypeError, ValueError):
-            raw = {}
-        if not isinstance(raw, dict):
-            raw = {}
-
-        reactions = raw.get("reactions")
-        if isinstance(reactions, dict):
-            plus1 = reactions.get("+1", 0)
-            reactions_raw: int | None = plus1 if isinstance(plus1, int) else 0
-        else:
-            reactions_raw = None
-
-        milestone = raw.get("milestone")
-        if isinstance(milestone, dict) and milestone.get("due_on"):
-            milestone_due: str | None = str(milestone["due_on"])
-        else:
-            milestone_due = None
-
         participants = set(comment_authors.get(number, set()))
         participants |= review_authors.get(number, set())
         # The item's own author is subject to the same bot exclusion as the
@@ -2804,7 +2878,7 @@ def _triage_features(
             # the feature is MISSING, not zero.
             blocking_open = None
         elif row["dependencies_blocking"] is not None:
-            blocking_open = int(row["dependencies_blocking"])
+            blocking_open = _dependency_count(row["dependencies_blocking"])
         else:
             blocking_open = 0
 
@@ -2827,8 +2901,8 @@ def _triage_features(
             "number": number,
             "title": row["title"],
             "item_type": row["item_type"],
-            "reactions_plus1": reactions_raw,
-            "milestone_due": milestone_due,
+            "reactions_plus1": row["reactions_plus1"],
+            "milestone_due": row["milestone_due"],
             "participants": len(participants),
             "comments": comments,
             "inbound_duplicates": inbound_dups.get(number, 0),
@@ -2865,6 +2939,8 @@ def _triage_features(
             else "absent (pre-v7 store)"
         ),
         "open_blockers": open_blockers,
+        "listing_blocker_counts": listing_blocker_counts,
+        "unresolved_blocker_counts": unresolved_blocker_counts,
         "requires_notes": requires_notes,
         "closeable_trackers": sorted(closeable_trackers),
         "claims_gate": claims_gate,
@@ -3257,6 +3333,8 @@ def _triage_compute(
         "asof": asof,
         "blocking_source": base["blocking_source"],
         "open_blockers": base["open_blockers"],
+        "listing_blocker_counts": base["listing_blocker_counts"],
+        "unresolved_blocker_counts": base["unresolved_blocker_counts"],
         "closeable_trackers": base["closeable_trackers"],
         "claims_gate": base["claims_gate"],
         "claims_config": base["claims_config"],
@@ -3473,10 +3551,11 @@ def triage(
                            _analog_admissions=_analog_admissions)
         finally:
             drop_snapshot(conn)
-    return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
-                   include_gated, weights, claims_explicit=config,
-                   explain=explain, route=route, _visible_paths=_visible_paths,
-                   _analog_admissions=_analog_admissions)
+    with _read_snapshot(conn):
+        return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
+                       include_gated, weights, claims_explicit=config,
+                       explain=explain, route=route, _visible_paths=_visible_paths,
+                       _analog_admissions=_analog_admissions)
 
 
 def _triage(
@@ -3552,6 +3631,12 @@ def _triage(
             _triage_slim_row(row, items.get(row["number"]))
             for row in page
         ]
+    # Current display evidence is attached after ranking and paging. It has
+    # no historical window, so the projector skips prepared snapshots.
+    statuses = issue_statuses(conn, repo, (row["number"] for row in rows_payload))
+    for row in rows_payload:
+        if row["number"] in statuses:
+            row["issue_status"] = statuses[row["number"]]
     result = {
         "repo": repo,
         "rows": rows_payload,
@@ -3615,19 +3700,24 @@ def _bundle_config_hash(cfg: dict) -> str:
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
 
 
-def _open_pr_files(conn: sqlite3.Connection, repo: str) -> dict[str, set[int]]:
-    """Open PRs' file sets — the collision surface."""
+def _open_pr_files(conn: sqlite3.Connection, repo: str) -> tuple[dict[str, set[int]], int]:
+    """Index current and known former paths of open PRs for bundle collisions."""
     out: dict[str, set[int]] = {}
+    unknown_origins = 0
+    columns = _collision_file_columns(conn)
     for row in conn.execute(
-        "SELECT pf.number, pf.path FROM pr_files pf"
+        f"SELECT pf.number, {columns} FROM pr_files pf"
         " JOIN items i ON i.repo = pf.repo AND i.number = pf.number"
         " WHERE pf.repo = ? AND i.kind = 'pr' AND i.state = 'open'",
         (repo,),
     ):
-        path = _norm_path(row["path"])
-        if path:
-            out.setdefault(path, set()).add(row["number"])
-    return out
+        touched, unknown = _collision_paths(row)
+        unknown_origins += unknown
+        for raw_path in touched:
+            path = _norm_path(raw_path)
+            if path:
+                out.setdefault(path, set()).add(row["number"])
+    return out, unknown_origins
 
 
 def _pair_evidence(info: dict) -> dict:
@@ -3789,6 +3879,7 @@ def _bundle(
     # checks prerequisites again before any relaxed member can be seated.
     relaxed: set[int] = set()
     open_blockers = compute["open_blockers"]
+    unresolved_blockers = compute["unresolved_blocker_counts"]
     all_rows = {r["number"]: r for r in compute["rows"]}
     changed = True
     while changed:
@@ -3799,6 +3890,8 @@ def _bundle(
             if requested is not None and number not in requested:
                 continue
             if list(row["gates"]) != ["blocked"]:
+                continue
+            if unresolved_blockers.get(number, 0) > 0:
                 continue
             blockers = open_blockers.get(number)
             if blockers and blockers <= members:
@@ -3949,7 +4042,7 @@ def _bundle(
                     }
                 )
 
-    open_prs = _open_pr_files(conn, repo)
+    open_prs, unknown_origins = _open_pr_files(conn, repo)
 
     def _direct_paths(number: int) -> set[str]:
         item = items.get(number)
@@ -4173,6 +4266,8 @@ def _bundle(
         "formula_version": cfg["formula_version"],
         "derived": True,
     }
+    if unknown_origins:
+        payload["unknown_rename_origins"] = unknown_origins
     if budget_tokens is not None:
         payload["budget_tokens"] = budget_tokens
     # As-of echo (final-critic F2): a payload answered from a prepared
@@ -4853,18 +4948,198 @@ def _wrap_live_entry(entry: dict, keep: tuple[str, ...]) -> dict:
     return out
 
 
-#: Captured gh stdout is capped at this many bytes BEFORE parsing: time is
-#: already bounded (timeout=30) and this bounds the bytes — a runaway gh
-#: response must not flow into an unbounded packet. A response past the
-#: cap no longer parses and degrades the live block like any gh failure.
+#: Reject an oversized live response before JSON decoding.
 _GH_STDOUT_BYTE_CAP = 262144
 
 
-#: Aggregate bound on the inline gh fan (pr49 review PRR-010): every call
-#: is individually time- and byte-bounded, but 1+3N calls run in the
-#: caller's loop, so the PR list is capped to its last members and the
-#: live block discloses the trim instead of silently dropping PRs.
+#: At most N linked PRs and L check requests per PR, including retries.
+#: Check requests for one head share a single 30-second timeout budget.
 _BRIEF_LIVE_MAX_PRS = 10
+_BRIEF_CHECK_MAX_PAGES = 100
+
+
+class _LivePageTooLarge(ValueError):
+    """An individual REST response exceeded the live packet input limit."""
+
+
+def _live_check_state(gh, path: str, combined: dict) -> tuple[str | None, bool]:
+    """Fold check runs into the head's legacy status, tracking partial reads."""
+    legacy = combined.get("state")
+    failed = legacy in ("failure", "error")
+    # With no status contexts, GitHub reports pending even when Actions
+    # has finished. A real pending context must still block success.
+    legacy_count = combined.get("total_count")
+    empty = combined.get("statuses") == [] and type(legacy_count) is int and legacy_count == 0
+    pending = legacy != "success" and not (legacy == "pending" and empty)
+    # Compute elapsed time first. On a coarse clock, adding a deadline and
+    # subtracting the same tick can round the first timeout above 30 seconds.
+    started = monotonic()
+    page, size = 1, 20
+    expected = None
+    seen = 0
+    ids: set[int] = set()
+    complete = False
+    for _ in range(_BRIEF_CHECK_MAX_PAGES):
+        remaining = 30 - (monotonic() - started)
+        if remaining <= 0:
+            break
+        try:
+            result = gh(f"{path}?per_page={size}&page={page}", timeout=remaining)
+        except _LivePageTooLarge:
+            # Output fields can be large. Resume at the same offset with
+            # a smaller divisor to avoid skipping or double-counting runs.
+            if size == 1:
+                break
+            offset = (page - 1) * size
+            size = 5 if size == 20 else 1
+            page = offset // size + 1
+            continue
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+            break
+        if not isinstance(result, dict):
+            break
+        runs, total = result.get("check_runs"), result.get("total_count")
+        if not isinstance(runs, list) or type(total) is not int or total < 0:
+            break
+        if expected is None:
+            expected = total
+        inconsistent = expected != total or len(runs) > size
+        for run in runs:
+            if not isinstance(run, dict):
+                inconsistent = True
+                continue
+            run_id = run.get("id")
+            if type(run_id) is int:
+                if run_id in ids:
+                    inconsistent = True
+                ids.add(run_id)
+            conclusion = run.get("conclusion")
+            if conclusion in (
+                "failure", "cancelled", "timed_out", "action_required",
+                "startup_failure", "stale",
+            ):
+                failed = True
+            elif run.get("status") != "completed" or conclusion not in (
+                "success", "neutral", "skipped",
+            ):
+                pending = True
+        seen += len(runs)
+        if inconsistent or seen > total:
+            break
+        if seen == total:
+            # The row count alone cannot establish coverage. Unidentified
+            # runs may repeat across pages, even when all look successful.
+            complete = len(ids) == seen
+            break
+        if not runs:
+            break
+        page += 1
+
+    if failed:
+        return "failure", not complete
+    if not complete:
+        return "pending", True
+    if not seen:
+        return legacy, False
+    return ("pending" if pending else "success"), False
+
+
+def _live_truncated(block: dict | None) -> bool:
+    return bool(block and (block.get("omitted_prs") or any(
+        pr.get("reviews_truncated") or pr.get("ci_incomplete")
+        for pr in block.get("prs", [])
+    )))
+
+
+def _live_pipe_reader(fd: int):
+    """Return immediately when the pipe has no bytes, even on Windows 3.11."""
+    if os.name != "nt":
+        os.set_blocking(fd, False)
+
+        def read(size):
+            try:
+                return os.read(fd, size)
+            except BlockingIOError:
+                return b""
+
+        return read
+
+    # Windows 3.11 does not support os.set_blocking on pipes. There is a
+    # single reader, so the bytes PeekNamedPipe reports cannot disappear.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    count = ctypes.POINTER(wintypes.DWORD)
+    peek.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                     count, count, count)
+    peek.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(fd)
+
+    def read_windows(size):
+        available = wintypes.DWORD()
+        if not peek(handle, None, 0, None, ctypes.byref(available), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return os.read(fd, min(size, available.value)) if available.value else b""
+
+    return read_windows
+
+
+def _live_api_bytes(gh_path: str, api_path: str, timeout: float, api_args: tuple[str, ...] = ()) -> bytes:
+    """Keep at most one byte past the response limit, including on failed calls."""
+    done = threading.Event()
+    output = bytearray()
+    failures = []
+    reader, writer = os.pipe()
+
+    def drain():
+        try:
+            read = _live_pipe_reader(reader)
+            while len(output) <= _GH_STDOUT_BYTE_CAP:
+                # Observe process completion before checking for buffered data.
+                # A helper that inherited stdout must not keep this call alive.
+                finished = done.is_set()
+                chunk = read(min(65536, _GH_STDOUT_BYTE_CAP + 1 - len(output)))
+                if chunk:
+                    output.extend(chunk)
+                elif finished:
+                    return
+                else:
+                    done.wait(0.001)
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            os.close(reader)
+
+    try:
+        try:
+            worker = threading.Thread(target=drain)
+            worker.start()
+        except BaseException:
+            os.close(reader)
+            raise
+        try:
+            proc = subprocess.run(
+                gh_command([gh_path, "api", api_path, *api_args]), stdout=writer,
+                stderr=subprocess.DEVNULL, timeout=timeout, env=gh_environment(),
+            )
+        finally:
+            done.set()
+            worker.join()
+    finally:
+        os.close(writer)
+
+    if failures:
+        raise RuntimeError("could not read gh response") from failures[0]
+    data = output if proc.stdout is None else proc.stdout
+    # Closing an oversized pipe can make the writer exit nonzero. Prefer
+    # the size signal so the check-run reader can retry with a smaller page.
+    if len(data) > _GH_STDOUT_BYTE_CAP:
+        raise _LivePageTooLarge(f"gh api {api_path}: response too large")
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh api {api_path} exited {proc.returncode}")
+    return bytes(data)
 
 
 def _brief_live(
@@ -4873,45 +5148,31 @@ def _brief_live(
     """gh-backed live CI/review reads for the linked PRs (argv list, no
     shell, results never stored). One cheap reachability probe runs first,
     so a broken gh degrades the block even when there are no linked PRs to
-    read. Any failure degrades the whole live block to ``(None, error
-    note)`` — the packet still returns. Each call is bounded in time
-    (timeout=30) and in bytes: stdout is truncated to
-    ``_GH_STDOUT_BYTE_CAP`` (256 KiB) before parsing, so an oversized
-    response degrades rather than bloats the packet.
+    read. An error fetching the PR, status or reviews degrades the live
+    block to (None, error note). A partial check-run read is marked on
+    that PR so a known failure and the reviews remain visible.
 
-    The CI leg costs TWO gh calls per PR (accepted cost, documented
-    here), both single-response surfaces: the PR record itself — whose
-    ``head.sha`` names the head commit CI ran against, read from one
-    un-paginated response — and that sha's combined status, the real CI
-    state surface. The head sha therefore always comes from the PR
-    record, so ``live_ci`` is always the HEAD's CI state, never a
-    mid-PR commit's. It reports real fields only: ``{"sha", "state",
-    "contexts"}``, where contexts are the combined status's per-check
-    entries reduced to ``{"state", "context"}`` and capped at the first
-    10. The reviews leg is one more call per PR (real review objects
-    carry ``state``/``body``)."""
-    import subprocess
+    One probe plus at most N * (3 + L) calls for N <= 10 linked PRs:
+    the PR record supplies head.sha, then its combined status, at most
+    L = 100 check pages including size retries, and one review page.
+    Each call has a 30s timeout. All check requests for one PR share
+    30s, so the total timeout budget is 30 * (1 + 4N) seconds. The
+    256 KiB response limit applies while reading. Only the first ten
+    legacy contexts and the newest 30 reviews are displayed."""
 
-    def _gh(api_path: str):
-        proc = subprocess.run(
-            gh_command([gh_path, "api", api_path]),
-            capture_output=True,
-            timeout=30,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"gh api {api_path} exited {proc.returncode}")
-        capped = proc.stdout[:_GH_STDOUT_BYTE_CAP]
-        return json.loads(capped.decode("utf-8", "replace"))
+    def _gh(api_path: str, timeout: float = 30, api_args: tuple[str, ...] = ()):
+        if api_args:
+            data = _live_api_bytes(gh_path, api_path, timeout, api_args)
+        else:
+            data = _live_api_bytes(gh_path, api_path, timeout)
+        return json.loads(data.decode("utf-8", "replace"))
 
     try:
         _gh(f"repos/{repo}")
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
         return None, f"gh probe failed: {exc}"
 
-    # Aggregate bound on the inline gh fan (pr49 review PRR-010): each call
-    # is individually time- and byte-bounded, but 1+3N calls run in the
-    # caller's loop, so the PR list is capped to its last members and the
-    # live block discloses the trim instead of silently dropping PRs.
+    # Keep the latest linked PRs and disclose how many were omitted.
     omitted_prs = 0
     if len(pr_numbers) > _BRIEF_LIVE_MAX_PRS:
         omitted_prs = len(pr_numbers) - _BRIEF_LIVE_MAX_PRS
@@ -4934,8 +5195,8 @@ def _brief_live(
         # mid-PR and the last element stops being the head.
         head_obj = pr_record.get("head")
         head = head_obj.get("sha") if isinstance(head_obj, dict) else None
-        if not isinstance(head, str):
-            # a PR with no commits has no CI surface to report
+        if not isinstance(head, str) or re.fullmatch(r"[0-9a-fA-F]{40}", head) is None:
+            # CI is commit-specific. Reviews can still be read for this PR.
             entry["live_ci"] = None
         else:
             status_path = f"repos/{repo}/commits/{head}/status"
@@ -4951,9 +5212,14 @@ def _brief_live(
             if not isinstance(combined, dict):
                 return None, f"gh api {status_path}: unexpected payload shape"
             raw_statuses = combined.get("statuses")
+            state, incomplete = _live_check_state(
+                _gh, f"repos/{repo}/commits/{head}/check-runs", combined
+            )
+            if incomplete:
+                entry["ci_incomplete"] = True
             entry["live_ci"] = {
                 "sha": _untrusted(head),
-                "state": _wrap_live_entry(combined, ("state",)).get("state"),
+                "state": _untrusted(state) if isinstance(state, str) else None,
                 "contexts": [
                     _wrap_live_entry(s, ("state", "context"))
                     for s in (
@@ -4962,17 +5228,70 @@ def _brief_live(
                     if isinstance(s, dict)
                 ],
             }
-        reviews_path = f"repos/{repo}/pulls/{pr}/reviews"
+        reviews_operation = "gh api graphql reviews"
         try:
-            reviews = _gh(reviews_path)
+            owner, name = repo.split("/", 1)
+        except ValueError:
+            return None, f"{reviews_operation}: invalid repository"
+        if not owner or not name:
+            return None, f"{reviews_operation}: invalid repository"
+        review_query = (
+            "query ($owner: String!, $name: String!, $number: Int!) { "
+            "repository(owner: $owner, name: $name) { "
+            "pullRequest(number: $number) { "
+            "reviews(last: 30) { nodes { state body } "
+            "pageInfo { hasPreviousPage } } } } }"
+        )
+        try:
+            result = _gh(
+                "graphql",
+                api_args=(
+                    "-f",
+                    f"query={review_query}",
+                    "-f",
+                    f"owner={owner}",
+                    "-f",
+                    f"name={name}",
+                    "-F",
+                    f"number={pr}",
+                ),
+            )
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
-            return None, f"gh api {reviews_path} failed: {exc}"
-        if not isinstance(reviews, list):
-            return None, f"gh api {reviews_path}: unexpected payload shape"
+            return None, f"{reviews_operation} failed: {exc}"
+        if not isinstance(result, dict):
+            return None, f"{reviews_operation}: unexpected payload shape"
+        if result.get("errors"):
+            return None, f"{reviews_operation}: GraphQL errors"
+        data = result.get("data")
+        repository = data.get("repository") if isinstance(data, dict) else None
+        pull_request = (
+            repository.get("pullRequest") if isinstance(repository, dict) else None
+        )
+        connection = (
+            pull_request.get("reviews") if isinstance(pull_request, dict) else None
+        )
+        if not isinstance(connection, dict):
+            return None, f"{reviews_operation}: unexpected payload shape"
+        reviews = connection.get("nodes")
+        page_info = connection.get("pageInfo")
+        if (
+            not isinstance(reviews, list)
+            or len(reviews) > 30
+            or not isinstance(page_info, dict)
+            or type(page_info.get("hasPreviousPage")) is not bool
+        ):
+            return None, f"{reviews_operation}: unexpected payload shape"
+        if page_info["hasPreviousPage"]:
+            entry["reviews_truncated"] = True
+        for review in reviews:
+            if (
+                not isinstance(review, dict)
+                or not isinstance(review.get("body"), str)
+                or not isinstance(review.get("state"), str)
+            ):
+                return None, f"{reviews_operation}: unexpected payload shape"
         entry["live_review"] = [
-            _wrap_live_entry(e, ("state", "body"))
-            for e in reviews
-            if isinstance(e, dict)
+            _wrap_live_entry(review, ("state", "body")) for review in reviews
         ]
         prs.append(entry)
     return {"prs": prs, "omitted_prs": omitted_prs}, None
@@ -5381,6 +5700,16 @@ def _brief(
 
     features = _triage_row_payload(row)
     features["title"] = _untrusted(features["title"])
+    statuses = (
+        _prepared["issue_statuses"]
+        if _prepared is not None and "issue_statuses" in _prepared
+        else issue_statuses(conn, repo, [number])
+    )
+    if number in statuses:
+        features["issue_status"] = {
+            key: _untrusted(value) if key in ("name", "category") else value
+            for key, value in statuses[number].items()
+        }
     # Brief budget contract (issues #74/#77): the packet is budget-sensitive,
     # so the ADDITIVE claims fields are deliberately STRIPPED from its
     # payload -- claim_evidence here (the gated report block and the
@@ -5442,10 +5771,7 @@ def _brief(
         else:
             live_block, live_error = _brief_live(repo, sorted(live_prs), gh_path)
             packet["live"] = live_block
-            if live_block is not None and live_block.get("omitted_prs"):
-                # The live fan is aggregate-capped (pr49 review PRR-010); the
-                # packet must not look complete when linked PRs were trimmed
-                # (cubic r2, comment 4434043108).
+            if _live_truncated(live_block):
                 packet["truncated"] = True
             if live_error is not None:
                 packet["live_error"] = live_error
@@ -5488,23 +5814,35 @@ def _brief(
         blocker_count = len(blockers)
         if blocking_source == "dependencies_blocking":
             blocking_source = "dependencies_blocked_by"
-            blocker_count = conn.execute(
-                "SELECT dependencies_blocked_by FROM items WHERE repo = ? AND number = ?",
-                (repo, number),
-            ).fetchone()[0]
+            blocker_count = compute["listing_blocker_counts"].get(number)
         elif blocking_source != "edges":
             blocker_count = None
+        blocking = {
+            "source": blocking_source,
+            "open_items": blockers,
+            "count": blocker_count,
+        }
+        unresolved_count = compute["unresolved_blocker_counts"].get(number, 0)
+        # Pure listing-count answers already expose the total and its source.
+        # On a partial edge stream, keep known IDs and disclose the shortfall.
+        if unresolved_count and blocking_source != "dependencies_blocked_by":
+            reported = len(blockers) + unresolved_count
+            blocking["count"] = reported
+            blocking["source"] = "dependencies_blocked_by"
+            blocking["unresolved"] = {
+                "count": unresolved_count,
+                "source": "dependencies_blocked_by",
+                "basis": "reported_open_count_minus_known_local_open_count",
+                "reported_open_count": reported,
+                "known_local_open_count": len(blockers),
+            }
         decision = {
             "view": "decision",
             "repo": repo,
             "number": number,
             "title": features["title"],
             "gates": features["gates"],
-            "blocking": {
-                "source": blocking_source,
-                "open_items": blockers,
-                "count": blocker_count,
-            },
+            "blocking": blocking,
             "claim_evidence": claim_evidence,
             "ranked": features["ranked"],
             "coverage": {
@@ -5536,6 +5874,8 @@ def _brief(
             "truncated": bool(packet.get("truncated") or packet.get("live_error")),
             "derived": True,
         }
+        if "issue_status" in features:
+            decision["issue_status"] = features["issue_status"]
         return decision if _defer_budget else _budget_decision(decision, budget_tokens)
 
     packet["derived"] = True
@@ -5556,14 +5896,14 @@ def brief(
 ) -> dict:
     """Build the work packet, then do optional live enrichment outside the lock."""
     if not live:
-        with _SCORING_LOCK:
+        with _SCORING_LOCK, _read_snapshot(conn):
             return _brief(
                 conn, repo, number, budget_tokens, config, False, gh_path,
                 weights, exclude_bots, view,
             )
 
     live_prs: list[int] = []
-    with _SCORING_LOCK:
+    with _SCORING_LOCK, _read_snapshot(conn):
         packet = _brief(
             conn, repo, number, budget_tokens, config, True, gh_path,
             weights, exclude_bots, view, _live_prs_out=live_prs,
@@ -5572,7 +5912,7 @@ def brief(
 
     live_block, live_error = _brief_live(repo, live_prs, gh_path)
     packet["live"] = live_block
-    if live_block is not None and live_block.get("omitted_prs"):
+    if _live_truncated(live_block):
         packet["truncated"] = True
     if live_error is not None:
         packet["live_error"] = live_error
@@ -5619,7 +5959,7 @@ def brief_many(
     if owned:
         conn.execute("BEGIN")
     try:
-        prepared = {}
+        prepared = {"issue_statuses": issue_statuses(conn, repo, numbers)}
         return [
             _brief(
                 conn, repo, number, budget_tokens=budget_tokens, config=config,

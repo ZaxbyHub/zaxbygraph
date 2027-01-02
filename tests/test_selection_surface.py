@@ -472,10 +472,10 @@ class DerivedScaleTests(_StoreTestCase):
             )
             self.assertEqual(packet.get("number"), 1001)
             # row-equality half (plan-critic round 4): the packet's row and
-            # the full-triage row differ ONLY in representation (title is
-            # wrapped as {"untrusted_text": ...} in the serialized packet
-            # and the internal stage1 key is omitted), so compare the
-            # scoring projection with both deltas stripped on BOTH sides.
+            # the raw triage row share scoring facts. The packet wraps its
+            # title, omits the internal stage1 key, and includes separately
+            # read display evidence. Compare the scoring fields apart from
+            # those representation differences.
             # Preserving-green at base: the base brief picks its row from
             # the same compute, so the stripped comparison is equal there
             # too.
@@ -486,6 +486,11 @@ class DerivedScaleTests(_StoreTestCase):
             )
             self.assertIsNotNone(full_row, "full triage must rank 1001")
             packet_row = dict(packet.get("features") or {})
+            self.assertEqual(
+                packet_row.pop("issue_status"),
+                {"label": "not observed", "observed_at": "unknown"},
+            )
+            self.assertNotIn("issue_status", full_row)
             expected_row = dict(full_row)
 
             def _scoring_projection(row: dict) -> dict:

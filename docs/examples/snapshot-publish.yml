@@ -31,15 +31,33 @@ jobs:
             "git+https://github.com/ZaxbyHub/zaxbygraph.git@<commit-sha>"
 
       - name: Restore the previous snapshot so the sync is incremental
-        # Each scheduled run starts on a fresh runner with no store: pull
-        # the prior snapshot first (a cold sync otherwise re-fetches the
-        # whole corpus daily). The first run has nothing to pull - the
-        # fallback is a full sync.
+        # A failed read must not start a fresh store over an existing one.
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          zaxbygraph snapshot pull "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --repo OWNER/REPO || echo "no prior snapshot yet; cold sync"
+          if reply=$(zaxbygraph snapshot pull "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --repo OWNER/REPO --format json); then
+            printf '%s\n' "$reply"
+          else
+            code=$?
+            if [ "$code" -ne 2 ]; then
+              printf '%s\n' "$reply" >&2
+              exit "$code"
+            fi
+            python -c '
+          import json, sys
+          try:
+              reply = json.load(sys.stdin)
+          except (ValueError, RecursionError):
+              sys.exit("Snapshot restore returned invalid JSON")
+          error = reply.get("error") if isinstance(reply, dict) else None
+          if not (isinstance(error, dict) and reply.get("ok") is False
+                  and error.get("code") == "snapshot_absent"):
+              sys.exit("Snapshot restore failed: " + str(error))
+          print("No prior snapshot. Starting a cold sync.")
+          ' <<< "$reply"
+          fi
 
       - name: Sync and publish
         env:

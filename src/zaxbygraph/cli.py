@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import difflib
 import errno
 import json
@@ -51,6 +52,8 @@ from zaxbygraph.query import (
     item,
     item_as_of,
     item_history,
+    _read_snapshot,
+    issue_statuses,
     open_items,
     path_between,
     pr_overlap,
@@ -67,7 +70,13 @@ from zaxbygraph.query import (
     what_closed,
 )
 from zaxbygraph.repo import DEFAULT_HOST, GitDiscoveryTimeout, RepoError, remote_info, validate_slug
-from zaxbygraph.resolve import NoCorpusError, list_references, parse_reference, resolve_reference
+from zaxbygraph.resolve import (
+    NoCorpusError,
+    list_references,
+    parse_reference,
+    require_live_store_host,
+    resolve_reference,
+)
 from zaxbygraph.schema_notes import describe_schema
 from zaxbygraph.sync import (
     SyncError,
@@ -296,7 +305,7 @@ def _project(row: Any, fields: list[str]) -> Any:
 #: whose list is that command's row stream for --fields projection and
 #: --format jsonl. Commands whose data is already a bare list (open, churn,
 #: multi-number item) need no selector; payloads without an entry here keep
-#: their existing paths (single-number item stays a byte-identical object,
+#: their existing paths (single-number item stays an object with current fields,
 #: sql keeps its {columns, rows} projection).
 _LIST_KEY_BY_COMMAND = {
     "search": "items",
@@ -1075,6 +1084,15 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
         if age is not None and age <= budget:
             return False
         try:
+            require_live_store_host(
+                db_path, slug, getattr(args, "_resolved_host", None)
+            )
+        except RepoError as exc:
+            raise _ReadFailure(
+                1, f"refresh failed: {exc}", code_key="refresh_failed",
+                repo=slug, db_path=db_path,
+            ) from exc
+        try:
             wait_timeout = getattr(args, "wait_timeout", None)
             if wait_timeout is None:
                 lock = acquire_sync_lock(db_path, wait=True)
@@ -1204,8 +1222,19 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
     finally:
         ro.close()
 
+def _warm_candidate(args: argparse.Namespace, op: str, **params):
+    if os.environ.get("ZAXBYGRAPH_IPC") != "1" or getattr(args, "max_age", None) is not None:
+        return None
+    session = os.environ.get("ZAXBYGRAPH_IPC_SESSION")
+    if not session:
+        return None
+    from .warm_read import Candidate
+
+    return Candidate(session, op, params)
+
+
 def _open_for_read(
-    args: argparse.Namespace, *, allow_uninitialized: bool = False
+    args: argparse.Namespace, *, allow_uninitialized: bool = False, warm=None
 ) -> tuple[sqlite3.Connection, str | None, Path]:
     """Resolution + corpus guards for every read command (issue #2 AC3/AC4).
 
@@ -1265,8 +1294,14 @@ def _open_for_read(
             )
         return conn, None, db_path
     slug = repo
+    if warm is not None:
+        # Do not pin a local SQLite reader while waiting for a peer.
+        warm.fetch(db_path, slug)
     try:
         conn = open_existing(db_path)
+        if warm is not None and not warm.verify(conn, db_path):
+            conn.close()
+            conn = open_existing(db_path)
         # PR #98 review P5: recorded the moment the open succeeds, BEFORE
         # any guard below can refuse — a guard refusal (mismatched casing,
         # no-corpus) is still a post-open failure whose envelope deserves
@@ -1347,18 +1382,31 @@ def _open_for_read(
     return conn, slug, db_path
 
 
-def _run_read(args: argparse.Namespace, query_fn, *extra, with_truncation=False) -> int:
+def _open_candidate_read(args: argparse.Namespace, warm):
+    """Keep the ordinary reader unchanged for operations without a candidate."""
+    if warm is None:
+        return _open_for_read(args)
+    return _open_for_read(args, warm=warm)
+
+
+def _run_read(args: argparse.Namespace, query_fn, *extra, warm=None, with_truncation=False) -> int:
     repo: str | None = None
     db_path: Path | None = None
     try:
-        conn, repo, db_path = _open_for_read(args)
+        conn, repo, db_path = _open_candidate_read(args, warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
-        data = query_fn(conn, *extra, repo=repo)
-        truncated = False
-        if with_truncation:
-            data, truncated = data
+        if warm and warm.hit:
+            if with_truncation:
+                data, truncated = warm.data["rows"], warm.data["truncated"]
+            else:
+                data, truncated = warm.data, False
+        else:
+            data = query_fn(conn, *extra, repo=repo)
+            truncated = False
+            if with_truncation:
+                data, truncated = data
         fresh = _freshness(conn, repo)
         line = _identity_line(conn, repo, db_path)
     except LookupError as exc:
@@ -1444,6 +1492,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
         db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=slug)
+    try:
+        require_live_store_host(db_path, slug, host)
+    except RepoError as exc:
+        return emit_failure(
+            args, 2, str(exc), slug=slug, db_path=db_path, code_key="bad_request"
+        )
     wait = bool(getattr(args, "wait", False))
     wait_timeout = getattr(args, "wait_timeout", None)
     if wait_timeout is not None and not wait:
@@ -1684,7 +1738,13 @@ def cmd_search(args: argparse.Namespace) -> int:
             match_policy=args.match_policy,
         )
 
-    return _run_read_promote_truncated(args, _query)
+    warm = None
+    if args.intent == "all" and args.match_policy == "default":
+        warm = _warm_candidate(
+            args, "search", query=args.query, limit=args.limit, offset=offset,
+            exclude_bots=exclude_bots,
+        )
+    return _run_read_promote_truncated(args, _query, warm=warm)
 
 
 def _parse_as_of(value: str) -> datetime:
@@ -1711,8 +1771,14 @@ def _item_not_found_row(number: int) -> dict:
 def cmd_item(args: argparse.Namespace) -> int:
     repo: str | None = None
     db_path: Path | None = None
+    warm = None
+    numbers = list(getattr(args, "number") or [])
+    exclude_bots = bool(getattr(args, "no_bots", False))
+    if (len(numbers) == 1 and not getattr(args, "history", False)
+            and getattr(args, "as_of", None) is None):
+        warm = _warm_candidate(args, "item", number=numbers[0], exclude_bots=exclude_bots)
     try:
-        conn, repo, db_path = _open_for_read(args)
+        conn, repo, db_path = _open_candidate_read(args, warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
@@ -1740,18 +1806,17 @@ def cmd_item(args: argparse.Namespace) -> int:
                     db_path=db_path,
                     code_key="bad_as_of",
                 )
-        numbers = list(getattr(args, "number") or [])
-        exclude_bots = bool(getattr(args, "no_bots", False))
         if len(numbers) <= 1:
-            # Single number: the historical object payload, byte-identical to
-            # the pre-v8 shape when neither evidence-history flag is passed.
+            # Single number: return the historical object payload when neither
+            # evidence-history flag is passed (including current issue fields).
             number = numbers[0] if numbers else None
-            data = item(conn, number, repo=repo, exclude_bots=exclude_bots)
-            if data is not None:
-                if at is not None:
-                    data = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
-                elif getattr(args, "history", False):
-                    data = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
+            if at is not None:
+                data = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
+            elif getattr(args, "history", False):
+                data = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
+            else:
+                data = (warm.data if warm and warm.hit
+                        else item(conn, number, repo=repo, exclude_bots=exclude_bots))
             if data is not None:
                 # --max-body-chars keeps its explicit semantics (issue #25
                 # AC6; 0 = the explicit uncapped override, 08b review Q2);
@@ -1772,26 +1837,42 @@ def cmd_item(args: argparse.Namespace) -> int:
             # input order — unstored numbers answer per-row not_found entries
             # instead of failing the call (all-missing included), and every
             # row gets the same --max-comments/--max-body-chars treatment.
-            rows: list[dict] = []
-            truncated = False
-            for number in numbers:
-                row = item(conn, number, repo=repo, exclude_bots=exclude_bots)
-                if row is not None and at is not None:
-                    row = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
-                elif row is not None and getattr(args, "history", False):
-                    row = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
-                if row is None:
-                    rows.append(_item_not_found_row(number))
-                    continue
-                row_cut = _truncate_bodies(row, args.max_body_chars)
-                row_cut = apply_item_bounds(
-                    row,
-                    repo,
-                    max_body_chars=args.max_body_chars,
-                    max_comments=getattr(args, "max_comments", None),
-                ) or row_cut
-                truncated = truncated or row_cut
-                rows.append(row)
+            with (
+                _read_snapshot(conn)
+                if at is None and not getattr(args, "history", False)
+                else nullcontext()
+            ):
+                rows: list[dict] = []
+                truncated = False
+                for number in numbers:
+                    if at is not None:
+                        row = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
+                    elif getattr(args, "history", False):
+                        row = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
+                    else:
+                        row = item(conn, number, repo=repo, exclude_bots=exclude_bots, _include_status=False)
+                    if row is None:
+                        rows.append(_item_not_found_row(number))
+                        continue
+                    row_cut = _truncate_bodies(row, args.max_body_chars)
+                    row_cut = apply_item_bounds(
+                        row,
+                        repo,
+                        max_body_chars=args.max_body_chars,
+                        max_comments=getattr(args, "max_comments", None),
+                    ) or row_cut
+                    truncated = truncated or row_cut
+                    rows.append(row)
+                if at is None and not getattr(args, "history", False):
+                    by_repo: dict[str, list[dict]] = {}
+                    for row in rows:
+                        if row.get("kind") == "issue":
+                            by_repo.setdefault(row["repo"], []).append(row)
+                    for row_repo, issues in by_repo.items():
+                        statuses = issue_statuses(conn, row_repo, (r["number"] for r in issues))
+                        for row in issues:
+                            if row["number"] in statuses:
+                                row["issue_status"] = statuses[row["number"]]
             data = rows
             fresh = _freshness(conn, repo)
             line = _identity_line(conn, repo, db_path)
@@ -2017,6 +2098,18 @@ def cmd_changes(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _open_page(conn, limit, offset, *, kind, label, repo):
+    page_size = _clamp_limit(limit) if limit is not None else None
+    fetch = page_size
+    if page_size is not None and page_size < _MAX_SQL_LIMIT:
+        fetch += 1
+    rows = open_items(conn, fetch, offset, kind=kind, label=label, repo=repo)
+    truncated = page_size is not None and len(rows) > page_size
+    if truncated:
+        rows.pop()
+    return rows, truncated
+
+
 def cmd_open(args: argparse.Namespace) -> int:
     limit = getattr(args, "limit", None)
     offset = getattr(args, "offset", 0)
@@ -2024,18 +2117,10 @@ def cmd_open(args: argparse.Namespace) -> int:
     label = getattr(args, "label", None)
 
     def _query(conn: sqlite3.Connection, repo: str | None):
-        page_size = _clamp_limit(limit) if limit is not None else None
-        # Keep the default unbounded and never overflow SQLite's signed LIMIT.
-        fetch = page_size
-        if page_size is not None and page_size < _MAX_SQL_LIMIT:
-            fetch += 1
-        rows = open_items(conn, fetch, offset, kind=kind, label=label, repo=repo)
-        truncated = page_size is not None and len(rows) > page_size
-        if truncated:
-            rows.pop()
-        return rows, truncated
+        return _open_page(conn, limit, offset, kind=kind, label=label, repo=repo)
 
-    return _run_read(args, _query, with_truncation=True)
+    warm = _warm_candidate(args, "open_page", limit=limit, offset=offset, kind=kind, label=label)
+    return _run_read(args, _query, warm=warm, with_truncation=True)
 
 
 def cmd_path(args: argparse.Namespace) -> int:
@@ -2093,10 +2178,16 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
         )
     try:
         live_host = getattr(args, "_resolved_host", None) if getattr(args, "live", False) else None
+        if getattr(args, "live", False):
+            require_live_store_host(db_path, repo, live_host)
         with github_host(live_host):
             data = query_fn(conn, *extra, repo=repo, db_path=db_path)
         fresh = _freshness(conn, repo)
         line = _identity_line(conn, repo, db_path)
+    except RepoError as exc:
+        return emit_failure(
+            args, 2, str(exc), slug=repo, db_path=db_path, code_key="bad_request"
+        )
     except LookupError as exc:
         return emit_failure(
             args, 1, str(exc), slug=repo, db_path=db_path, code_key="not_found"
@@ -2818,6 +2909,12 @@ def _run_claims_live(
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=repo)
     try:
+        require_live_store_host(db_path, repo, host)
+    except RepoError as exc:
+        return emit_failure(
+            args, 2, str(exc), slug=repo, db_path=db_path, code_key="bad_request"
+        )
+    try:
         cfg = _claims_config_for(args, db_path)
     except claims_mod.ConfigError as exc:
         message = str(exc) + (f" (config file: {exc.path})" if exc.path else "")
@@ -2959,7 +3056,7 @@ def cmd_claims(args: argparse.Namespace) -> int:
 
 
 def _run_read_promote_truncated(
-    args: argparse.Namespace, query_fn, *extra
+    args: argparse.Namespace, query_fn, *extra, warm=None
 ) -> int:
     """_run_read for the product queries (issue #7): a data-level
     `truncated` key (file_history's over-fetch evidence) is promoted to
@@ -2967,11 +3064,11 @@ def _run_read_promote_truncated(
     repo: str | None = None
     db_path: Path | None = None
     try:
-        conn, repo, db_path = _open_for_read(args)
+        conn, repo, db_path = _open_candidate_read(args, warm)
     except _ReadFailure as exc:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
-        data = query_fn(conn, *extra, repo=repo)
+        data = warm.data if warm and warm.hit else query_fn(conn, *extra, repo=repo)
         truncated = False
         if isinstance(data, dict) and "truncated" in data:
             truncated = bool(data.pop("truncated"))
@@ -3149,7 +3246,8 @@ def _preflight_gh(host: str) -> tuple[str, str | None]:
         # gh is present but --version itself failed for an unmatched
         # reason: an unavailability verdict, never an auth diagnosis.
         return "gh_unavailable", (err or out).strip()[:300] or "gh --version failed"
-    rc, out, err = runner(["gh", "auth", "status", "--hostname", host])
+    with github_host(host):
+        rc, out, err = runner(["gh", "auth", "status", "--hostname", host])
     if rc != 0:
         combined = f"{out} {err}".lower()
         # gh distinguishes a timeout verbatim — the one network case with
@@ -3199,6 +3297,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=slug)
+    try:
+        require_live_store_host(db_path, slug, host)
+    except RepoError as exc:
+        return emit_failure(
+            args, 2, str(exc), slug=slug, db_path=db_path, code_key="bad_request"
+        )
     # Preflight BEFORE any store work (AC3): a missing, unauthenticated, or
     # unreachable gh fails fast with its coded error and never attempts the
     # first sync.
@@ -3446,6 +3550,24 @@ def cmd_skill(args: argparse.Namespace) -> int:
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
+    if getattr(args, "close_warm_read", None) is not None:
+        from .warm_ipc import close_session
+
+        if not close_session(args.close_warm_read):
+            return emit_failure(args, 1, "warm read session did not acknowledge close")
+        return 0
+    if getattr(args, "warm_read", False):
+        if not args.repo or not args.db:
+            return emit_failure(args, 2, "--warm-read requires explicit --repo and --db")
+        from .mcp_server import serve_warm_read
+
+        try:
+            conn, repo, db_path = _open_for_read(args)
+        except _ReadFailure as exc:
+            return _emit_read_failure(args, exc, args.repo, args.db)
+        conn.close()
+        serve_warm_read(sys.stdout, db_path, repo)
+        return 0
     # Deferred import: mcp_server imports this module's helpers, so the
     # dependency only ever points one way at import time.
     from zaxbygraph.mcp_server import serve
@@ -3927,18 +4049,13 @@ def cmd_snapshot_publish(args: argparse.Namespace) -> int:
     # than the null block the connection-less envelope defaulted to.
     pre_fresh = _snapshot_freshness(store_db, repo)
     try:
-        result = snapshot_publish(store_db, args.target, args.publisher,
-                               expected_repo=repo)
+        result = snapshot_publish(
+            store_db, args.target, args.publisher, expected_repo=repo,
+            allow_revision_loss=args.allow_revision_loss,
+        )
     except SnapshotError as exc:
-        # The refusal's own exit code, honoured here as in cmd_snapshot_pull.
-        # The exit-1 raises are the per-attempt inspection refusal
-        # (dest_uninspectable: a stat/open fault on the destination or store
-        # path). Every publish-reachable raise -- including git_timeout,
-        # whose hint says to retry -- uses the default 2. That is a policy,
-        # not a claim about causes: dest_open can be a busy destination and
-        # dest_sidecar_stale's first leg is an uninspectable -wal, and
-        # git_timeout fires from the transport before the destination is
-        # inspected at all. So this is consistency, not a behaviour change.
+        # Publish reports a source_unreachable fetch failure even when another
+        # snapshot ref is readable. A guard refusal retains its own code.
         return _emit_snapshot_failure(
             args, exc.exit_code, exc.message, slug=repo, db_path=store_db,
             code_key=exc.code, hint=exc.hint, freshness=pre_fresh)
@@ -3969,9 +4086,18 @@ def cmd_snapshot_pull(args: argparse.Namespace) -> int:
     # the whole file, so the pre-operation stamp is the only honest one a
     # refusal can report.
     pre_fresh = _snapshot_freshness(store_db, repo)
+    verify_sample = max(0, int(args.verify_sample))
+    if verify_sample > 0:
+        try:
+            require_live_store_host(store_db, repo, host)
+        except RepoError as exc:
+            return _emit_snapshot_failure(
+                args, 2, str(exc), slug=repo, db_path=store_db,
+                code_key="bad_request", freshness=pre_fresh,
+            )
     try:
         result = snapshot_pull(store_db, args.source, force=args.force,
-                               verify_sample=max(0, int(args.verify_sample)),
+                               verify_sample=verify_sample,
                                expected_repo=repo, expected_host=host)
     except SnapshotError as exc:
         # The refusal's own exit code. The default is 2; the exit-1 raises
@@ -4271,14 +4397,31 @@ def _full_envelope_schema(command: str) -> dict:
         # data.items (typed rows: labels/assignees arrays of string,
         # linked_open_prs array of integer).
         row_props: dict = {}
-        for field in _TOOL_SHAPES["open_items"]["row_fields"]["items"]:
+        open_shape = _TOOL_SHAPES["open_items"]
+        for field in (
+            open_shape["row_fields"]["items"]
+            + open_shape["conditional_row_fields"]["items"]
+        ):
             if field == "number":
                 row_props[field] = {"type": "integer"}
             elif field in ("labels", "assignees"):
                 row_props[field] = {"type": "array", "items": {"type": "string"}}
-            elif field == "linked_open_prs":
+            elif field in ("linked_open_prs", "closes", "closes_keyword"):
                 row_props[field] = {"type": "array", "items": {"type": "integer"}}
-            elif field in ("author", "html_url", "updated_at"):
+            elif field == "draft":
+                row_props[field] = {"type": ["boolean", "null"]}
+            elif field == "latest_reviews":
+                row_props[field] = {"type": "array", "items": {
+                    "type": "object", "properties": {
+                        key: {"type": ["string", "null"]}
+                        for key in ("author", "state", "submitted_at")
+                    },
+                }}
+            elif field == "issue_status":
+                row_props[field] = copy.deepcopy(
+                    _TOOL_SHAPES["get_item"]["data"]["properties"]["issue_status"]
+                )
+            elif field in ("author", "html_url", "updated_at", "created_at"):
                 # PR #98 review P7: genuinely nullable columns (schema.sql
                 # leaves them without NOT NULL) — a ghost/legacy row with
                 # NULL identity fields must still validate.
@@ -4895,6 +5038,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp_pub)
     sp_pub.add_argument("target", help="Target git repository (path or URL)")
     sp_pub.add_argument("--publisher", default=None, help="Publisher name recorded in the manifest")
+    sp_pub.add_argument(
+        "--allow-revision-loss", action="store_true",
+        help="Allow replacing more remote revisions or an invalid revision count",
+    )
     sp_pub.set_defaults(func=cmd_snapshot_publish)
     sp_pull = snap_sub.add_parser("pull", help="Verify and install a snapshot")
     add_common(sp_pull)
@@ -5020,6 +5167,11 @@ def build_parser() -> argparse.ArgumentParser:
             "(default 900; env ZAXBYGRAPH_MCP_STALE_SECONDS)"
         ),
     )
+    session = sp.add_mutually_exclusive_group()
+    session.add_argument("--warm-read", action="store_true",
+                         help="Serve local item, open and search reads for --repo and --db")
+    session.add_argument("--close-warm-read", metavar="SESSION",
+                         help="Close a local foreground read session")
     sp.set_defaults(func=cmd_mcp)
     return p
 

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Protocol
 from urllib.parse import quote
 
-from zaxbygraph.gh_route import gh_command
+from zaxbygraph.gh_route import gh_command, gh_environment
 from zaxbygraph.repo import validate_slug
 
 #: Issues listing page size (also the "is there another page" threshold).
@@ -264,6 +264,7 @@ class GhApiSource:
                 check=False,
                 capture_output=True,
                 **({} if strict_bytes else {"encoding": "utf-8", "errors": "replace"}),
+                env=gh_environment(),
                 timeout=GH_TIMEOUT_S,
             )
         except FileNotFoundError as exc:

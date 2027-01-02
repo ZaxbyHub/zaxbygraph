@@ -479,9 +479,13 @@ def test_floor_stays_pinned_until_fixed():
         state = _state(conn)
         assert state["listing_floor_active"] == 1, "floor stays pinned"
         assert run2["last_error"] is not None, "run answers incomplete"
-        # The re-drained window re-serves only boundary good rows; the
-        # malformed row itself is never counted in either run.
-        assert run2["ingested"] >= 1, "boundary good rows may re-count"
+        # The re-drained window re-serves the boundary good rows, but the
+        # attempt's persisted skip memory (issue #229) already holds them
+        # complete from run 1, so run 2 re-drains WITHOUT re-fetching them:
+        # ingested is 0. The malformed row itself is never counted in either
+        # run, and items 1 and 3 stay stored.
+        assert run2["ingested"] == 0, \
+            "the attempt's skip memory must cover the re-drained good rows"
         assert _items(conn) == [1, 3], "malformed row never stored"
         assert 2 not in _bundle_numbers(_sidecar(td)), \
             "malformed row never bundled"

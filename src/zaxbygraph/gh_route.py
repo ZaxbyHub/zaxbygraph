@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+import os
 
 from zaxbygraph.repo import DEFAULT_HOST, HOST_RE, RepoError
 
@@ -45,6 +46,31 @@ def github_host(host: str | None) -> Iterator[None]:
         yield
     finally:
         _HOST.reset(token)
+
+
+def gh_environment() -> dict[str, str] | None:
+    """Scope child gh credentials to the selected Enterprise host."""
+    host = current_host()
+    if host is None:
+        return None
+    environment = os.environ.copy()
+    original_host = environment.get("GH_HOST")
+    normalized_original_host = (
+        original_host.lower()
+        if original_host is not None and original_host.isascii()
+        else None
+    )
+    host_matches = (
+        normalized_original_host is not None
+        and HOST_RE.fullmatch(normalized_original_host) is not None
+        and ".." not in normalized_original_host
+        and normalized_original_host.casefold() == host.casefold()
+    )
+    if not host_matches:
+        environment.pop("GH_ENTERPRISE_TOKEN", None)
+        environment.pop("GITHUB_ENTERPRISE_TOKEN", None)
+    environment["GH_HOST"] = host
+    return environment
 
 
 def gh_command(argv: list[str]) -> list[str]:

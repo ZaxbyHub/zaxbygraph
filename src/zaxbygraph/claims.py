@@ -34,7 +34,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Sequence
 
-from zaxbygraph.gh_route import gh_command
+from zaxbygraph.gh_route import gh_command, gh_environment
 
 try:  # Python 3.11+ stdlib
     import tomllib
@@ -862,6 +862,7 @@ def run_gh(argv: list[str]) -> tuple[int, str, str]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=gh_environment(),
             timeout=budget,
         )
     except subprocess.TimeoutExpired:

@@ -37,8 +37,9 @@ import subprocess
 import sys
 import tempfile
 import zlib
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 
 from .db import CURRENT_USER_VERSION, _readonly_uri, connect, init_schema
@@ -490,7 +491,7 @@ _REPO_BEARING_TABLES = (
     "items", "labels", "assignees", "issue_field_values", "comments",
     "reviews", "pr_files", "releases", "edges", "fetch_log", "sync_state",
     "revisions", "item_path_refs", "item_signatures", "item_events",
-    "pr_commits", "sync_pending",
+    "pr_commits", "sync_pending", "sync_attempt_items",
 )
 
 
@@ -599,6 +600,7 @@ def _staged_backup(conn: sqlite3.Connection, staged: Path) -> None:
         c2.execute("PRAGMA foreign_keys = OFF")
         c2.execute("BEGIN IMMEDIATE")
         try:
+            c2.execute("DELETE FROM meta WHERE key LIKE 'sidecar_%'")
             c2.execute("DROP TABLE IF EXISTS change_events")
             c2.execute("DROP TABLE IF EXISTS change_repos")
             c2.commit()
@@ -611,7 +613,8 @@ def _staged_backup(conn: sqlite3.Connection, staged: Path) -> None:
 
 
 def publish(db_path: Path, target: str, publisher: str,
-            expected_repo: str | None = None) -> dict:
+            expected_repo: str | None = None, *,
+            allow_revision_loss: bool = False) -> dict:
     """snapshot publish (issue #34 AC1-AC2): verified orphan-commit
     transport under the sync lock; every manifest field derives from one
     staged backup."""
@@ -714,19 +717,29 @@ def publish(db_path: Path, target: str, publisher: str,
                 " database to migrate",
                 hint="snapshot transport needs a v10+ store",
             )
-        return _publish_staged(staged, tmp, target, publisher, repo, db_path)
+        return _publish_staged(
+            staged, tmp, target, publisher, repo, db_path,
+            allow_revision_loss=allow_revision_loss,
+        )
     finally:
         if tmp is not None:
             shutil.rmtree(tmp, ignore_errors=True)
         lock.release_owned()
+
+
 def _publish_staged(staged: Path, tmp: Path, target: str,
-                    publisher: str, repo: str, db_path: Path) -> dict:
+                    publisher: str, repo: str, db_path: Path, *,
+                    allow_revision_loss: bool = False) -> dict:
     """Manifest assembly + push; every field derives from the staged file."""
     sc = sqlite3.connect(str(staged))
     sc.row_factory = sqlite3.Row
     try:
         _check_completeness(sc, repo)
         uv = int(sc.execute("PRAGMA user_version").fetchone()[0])
+        revision_count = (
+            sc.execute("SELECT COUNT(*) FROM revisions").fetchone()[0]
+            if _has_revisions(sc) else 0
+        )
         watermark = sc.execute(
             "SELECT MIN(issues_since) FROM sync_state WHERE lower(repo) = ?",
             (repo.lower(),)
@@ -780,6 +793,7 @@ def _publish_staged(staged: Path, tmp: Path, target: str,
         "repo": repo,
         "host": _host_of(db_path),
         "watermark": watermark,
+        "revision_count": revision_count,
         "corpus_sha256": corpus_sha256,
         "gz_sha256": gz_sha256,
         "db_sha256": db_sha256,
@@ -792,8 +806,16 @@ def _publish_staged(staged: Path, tmp: Path, target: str,
     if len(json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")) > PULL_MAX_MANIFEST_BYTES:
         raise SnapshotError("snapshot_too_large", "snapshot manifest exceeds pull intake limit",
                             hint="reduce snapshot metadata before publishing")
-    commit_sha, pushed_ref = _git_publish(tmp, target, publisher, parts, manifest, gzip_path)
-    return {"manifest": manifest, "commit": commit_sha, "pushed_ref": pushed_ref}
+    commit, ref, warnings = _git_publish(
+        tmp, target, publisher, parts, manifest, gzip_path,
+        allow_revision_loss=allow_revision_loss,
+    )
+    result = {"manifest": manifest, "commit": commit, "pushed_ref": ref}
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
 def _host_of(db_path: Path) -> str:
     """The store's origin host: the capability-probe meta key carries it
     (the segment between the prefix and the next colon); the slug-keyed
@@ -820,11 +842,12 @@ def _host_of(db_path: Path) -> str:
     except OSError:
         pass
     return "unknown"
+
+
 def _git_publish(tmp: Path, target: str, publisher: str,
-                 parts: list[dict], manifest: dict, gzip_path: Path) -> tuple[str, str]:
-    """One orphan commit in a temp git repo, pushed to the AC6 default ref
-    with the branch fallback. Deterministic identity; refusal = the push
-    command's refusal (never a network/auth reinterpretation)."""
+                 parts: list[dict], manifest: dict, gzip_path: Path, *,
+                 allow_revision_loss: bool) -> tuple[str, str, list[str]]:
+    """Publish one orphan commit, protecting the observed destination ref."""
     wd = tmp / "work"
     wd.mkdir()
     _run_git(["init", "-b", "main"], wd)
@@ -845,17 +868,196 @@ def _git_publish(tmp: Path, target: str, publisher: str,
     ident = ["-c", "user.name=" + publisher,
              "-c", "user.email=publisher@snapshot.invalid"]
     commit = _run_git([*ident, "commit-tree", tree, "-m", "zaxbygraph snapshot"], wd).stdout.decode().strip()
-    push = None
+    candidates = _snapshot_candidates(wd, target, publishing=True)
+    selected = _newest_ref(candidates) if candidates else None
+    counts = {}
+    warnings = []
+    for name, (_, _, payload) in candidates.items():
+        prior = _decode_manifest(payload)
+        counts[name] = _prior_revision_count(prior, allow_revision_loss=allow_revision_loss)
+        if "revision_count" not in prior:
+            warnings.append(f"{name} has no revision_count. History loss cannot be ruled out.")
+        elif counts[name] is None:
+            warnings.append(f"{name} has an invalid revision_count. History loss cannot be ruled out.")
+
     for ref in (SNAPSHOT_REF, "refs/heads/" + SNAPSHOT_BRANCH):
-        push = _run_git(["push", target, commit + ":" + ref, "--force"],
-                        wd, check=False)
+        # Guard the ref a reader would select as well as the one being
+        # overwritten. They can differ after a namespace refusal.
+        if not allow_revision_loss:
+            for name in (selected, ref):
+                count = counts.get(name)
+                if count is not None and count > manifest["revision_count"]:
+                    raise SnapshotError(
+                        "revision_loss",
+                        f"{name} has {count} revisions, the local snapshot has"
+                        f" {manifest['revision_count']}",
+                        hint="restore the previous snapshot first or explicitly"
+                             " accept the loss with --allow-revision-loss",
+                    )
+        expected = candidates[ref][1] if ref in candidates else ""
+        # An empty expectation protects creation, too.
+        push = _run_git(
+            ["push", "--porcelain", f"--force-with-lease={ref}:{expected}",
+             target, commit + ":" + ref], wd, check=False,
+        )
         if push.returncode == 0:
-            return commit, ref
+            return commit, ref, warnings
+        if not _can_try_branch(wd, target, commit, ref, expected, push.stdout):
+            break
     raise SnapshotError(
-        "push_refused",
-        "target refused the snapshot ref and the fallback branch",
+        "push_refused", f"target refused the snapshot at {ref}",
         hint=_tail(push.stderr),
     )
+
+
+def _prior_manifest_error(ref: str) -> SnapshotError:
+    return SnapshotError(
+        "bad_manifest", f"cannot inspect the prior snapshot manifest at {ref}",
+        hint="preserve the prior evidence, then repair or remove the unusable ref",
+    )
+
+
+def _prior_revision_count(manifest: dict, *, allow_revision_loss: bool) -> int | None:
+    if "revision_count" not in manifest:
+        return None
+    count = manifest["revision_count"]
+    if type(count) is int and count >= 0:
+        return count
+    if allow_revision_loss:
+        return None
+    raise SnapshotError(
+        "bad_manifest", "snapshot revision_count must be a non-negative integer",
+        hint="republish from a verified store",
+    )
+
+
+def _push_status(output: bytes, ref: str) -> tuple[bytes, bytes]:
+    """Read only Git's porcelain status for the requested destination."""
+    for line in output.splitlines():
+        fields = line.split(b"\t", 2)
+        if len(fields) == 3 and fields[1].partition(b":")[2] == ref.encode("ascii"):
+            return fields[0], fields[2]
+    return b"", b""
+
+
+def _can_try_branch(wd: Path, target: str, commit: str, ref: str,
+                    expected: str, output: bytes) -> bool:
+    """Do not mask a writer race as a custom-namespace refusal."""
+    flag, reason = _push_status(output, ref)
+    if flag != b"!":
+        return False
+    # A move can happen before the advertisement or during receive-pack.
+    # Check both, including deletion and concurrent creation.
+    fetch = _run_git(["fetch", target, ref], wd, check=False)
+    if fetch.returncode:
+        failure = _fetch_failure(fetch.stderr, ref, target)
+        if failure is not None:
+            raise failure
+        actual = ""
+    else:
+        actual = _run_git(["rev-parse", "FETCH_HEAD"], wd).stdout.decode().strip()
+    if actual == expected:
+        if not reason.startswith(b"[rejected] (stale info)"):
+            return ref == SNAPSHOT_REF and reason.startswith(b"[remote rejected]")
+        if ref == SNAPSHOT_REF and expected:
+            # receive.hideRefs may hide an existing ref from push while
+            # fetch still sees it. An empty lease must then predict creation.
+            probe = _run_git(
+                ["push", "--dry-run", "--porcelain", f"--force-with-lease={ref}:",
+                 target, commit + ":" + ref], wd, check=False,
+            )
+            if probe.returncode == 0 and _push_status(probe.stdout, ref)[0] == b"*":
+                return True
+    raise SnapshotError(
+        "snapshot_changed", f"the remote snapshot at {ref} changed during publication",
+        hint="pull the current snapshot before publishing again",
+    )
+
+
+def _has_revisions(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'revisions'"
+    ).fetchone() is not None
+
+
+def _revision_keys(conn: sqlite3.Connection):
+    """Stream typed payload identities, ignoring only the local surrogate id."""
+    if not _has_revisions(conn):
+        return  # a database from before history tracking
+    for row in conn.execute(
+        "SELECT repo, number, entity, entity_id, kind, origin, content,"
+        " valid_from, valid_to FROM revisions"
+    ):
+        # SQLite returns built-in scalar types. Tuple repr distinguishes NULL
+        # from the strings 'None' and '', quotes text, and also handles BLOBs.
+        yield hashlib.sha256(repr(tuple(row)).encode("utf-8")).digest()
+
+
+def _local_revision_keys(destination: Path):
+    """Keep local inspection errors distinct from temporary storage failures."""
+    try:
+        with closing(_open_readonly(destination)) as local:
+            try:
+                if not _has_revisions(local):
+                    return
+            except sqlite3.Error as exc:
+                # Keep the existing recovery for a readable non-store.
+                _reject_unless_not_a_store(exc, destination)
+                return
+            yield from _revision_keys(local)
+    except sqlite3.Error as exc:
+        raise _dest_uninspectable(destination) from exc
+
+
+def _revisions_dropped(destination: Path, staged: Path) -> int:
+    """Count local versions absent from the incoming store, including repeats."""
+    try:
+        if not stat.S_ISREG(destination.stat().st_mode):
+            return 0
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as exc:
+        raise _dest_uninspectable(destination) from exc
+    with closing(_local_revision_keys(destination)) as keys:
+        first = next(keys, None)
+        if first is None:
+            return 0
+        # Unlike the downloaded snapshot, local history has no transport
+        # ceiling. Spill the multiset beside the staging file. Only digests
+        # and multiplicities leave the two read-only input connections.
+        try:
+            with tempfile.TemporaryDirectory(dir=staged.parent) as scratch, closing(
+                sqlite3.connect(Path(scratch) / "counts.db")
+            ) as counts:
+                counts.execute("PRAGMA cache_size = -1024")
+                counts.execute(
+                    "CREATE TABLE copies (digest BLOB PRIMARY KEY, n INTEGER NOT NULL)"
+                    " WITHOUT ROWID"
+                )
+                counts.executemany(
+                    "INSERT INTO copies VALUES (?, 1)"
+                    " ON CONFLICT(digest) DO UPDATE SET n = n + 1",
+                    ((key,) for key in chain((first,), keys)),
+                )
+                # Each upsert counts one local version, including duplicates.
+                remaining = counts.total_changes
+                with closing(_open_readonly(staged)) as incoming:
+                    for key in _revision_keys(incoming):
+                        remaining -= counts.execute(
+                            "UPDATE copies SET n = n - 1 WHERE digest = ? AND n > 0",
+                            (key,),
+                        ).rowcount
+                        if remaining == 0:
+                            break
+                return remaining
+        except (sqlite3.Error, OSError) as exc:
+            raise SnapshotError(
+                "revision_comparison_failed",
+                "could not compare revision histories before installation",
+                hint="check available temporary storage before pulling again",
+            ) from exc
+
+
 def pull(db_path: Path, source: str, force: bool = False,
          verify_sample: int = 0, source_factory=None,
          expected_repo: str | None = None,
@@ -911,6 +1113,7 @@ def pull(db_path: Path, source: str, force: bool = False,
                             staged, manifest["repo"], verify_sample, source_factory)
                 except RepoError as exc:
                     raise SnapshotError("verify_failed", str(exc)) from exc
+            dropped = _revisions_dropped(db_path, staged)
             _write_provenance(staged, manifest)
             installed_digest = _reset_staged_change_identity(staged, manifest)
             _install(staged, db_path)
@@ -919,34 +1122,34 @@ def pull(db_path: Path, source: str, force: bool = False,
             if sample is not None:
                 result["verify_sample"] = sample
             result["manifest"] = manifest
+            result["revisions_dropped"] = dropped
+            if "revision_count" not in manifest:
+                result["warnings"] = ["Legacy snapshot has no revision_count."]
             return result
         finally:
             lock.release_owned()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, Path]:
-    """Fetch the snapshot ref (branch fallback), read the manifest, verify
-    every part sha, stream the gzip payload to a temporary file, and return
-    (manifest, gzip_path). Refusal = the specific
-    verification step's refusal."""
-    wd = tmp / "work"
-    wd.mkdir()
-    _run_git(["init", "-b", "main"], wd)
-    # fetch EVERY candidate ref and install the NEWEST manifest: a stale
-    # custom ref left behind by a namespace refusal must not keep serving
-    # the first snapshot forever (swarm-pr-review PRR-H)
+
+
+def _snapshot_candidates(
+    wd: Path, source: str, *, publishing: bool,
+) -> dict[str, tuple[str, str, bytes]]:
+    """Return watermark, commit and bounded manifest bytes for each ref.
+
+    Pull may use a readable sibling. A writer must account for both refs
+    before replacing either one, including a valid but stale primary.
+    """
     candidates = {}
     fetch_failures: list[SnapshotError | None] = []
     any_fetch_ok = False
     for ref in (SNAPSHOT_REF, "refs/heads/" + SNAPSHOT_BRANCH):
         f = _run_git(["fetch", source, ref], wd, check=False)
         if f.returncode != 0:
-            # Classified, not swallowed (issue #72 C16): a fetch that failed
-            # WITHOUT the absent-ref signature is a transport/auth failure
-            # against the source. It only RAISES below, when no fetch at all
-            # reached the source -- a fetch that succeeded for the other ref
-            # still leaves the source reachable and the pull serviceable.
-            fetch_failures.append(_fetch_failure(f.stderr, ref, source))
+            failure = _fetch_failure(f.stderr, ref, source)
+            if publishing and failure is not None:
+                raise failure
+            fetch_failures.append(failure)
             continue
         any_fetch_ok = True
         commit = _run_git(["rev-parse", "FETCH_HEAD"], wd).stdout.decode().strip()
@@ -954,6 +1157,8 @@ def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, Path]:
         manifest_size = _run_git(["cat-file", "-s", manifest_object], wd,
                                  check=False)
         if manifest_size.returncode != 0:
+            if publishing:
+                raise _prior_manifest_error(ref)
             continue
         try:
             manifest_bytes = int(manifest_size.stdout.decode("ascii").strip())
@@ -972,21 +1177,24 @@ def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, Path]:
         mbytes = _run_git(["cat-file", "blob", manifest_object], wd,
                           check=False)
         if mbytes.returncode != 0:
+            if publishing:
+                raise _prior_manifest_error(ref)
             continue
         try:
             cand = json.loads(mbytes.stdout.decode("utf-8"))
-        except ValueError:
+        except (ValueError, RecursionError):
             # unparseable: keep the candidate so the downstream decoder
             # produces the coded bad_manifest refusal
             cand = None
-        if isinstance(cand, dict) and isinstance(cand.get("watermark"), str)                 and cand["watermark"]:
+        if (isinstance(cand, dict) and isinstance(cand.get("watermark"), str)
+                and cand["watermark"]):
             wm = cand["watermark"]
         else:
             # malformed/absent watermark sorts lowest but is still served,
             # so the manifest validation below refuses it with its code
             wm = ""
         candidates[ref] = (wm, commit, mbytes.stdout)
-    if not candidates:
+    if not candidates and not publishing:
         # No ref answered. Which failure that IS depends on git's own words
         # (issue #72 C16): every fetch failing with the absent-ref signature
         # is a REACHED source holding no snapshot (snapshot_absent, exit 2);
@@ -1005,14 +1213,18 @@ def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, Path]:
             f"source has neither {SNAPSHOT_REF} nor the fallback branch",
             hint="publish first, or point pull at the right repo",
         )
-    # newest watermark wins; ties break toward the custom ref so a stable
-    # source keeps a deterministic answer
-    fetched = max(candidates,
-                  key=lambda r: (candidates[r][0], r == SNAPSHOT_REF))
-    watermark, commit, mbytes = candidates[fetched]
+    return candidates
+
+
+def _newest_ref(candidates: dict[str, tuple[str, str, bytes]]) -> str:
+    # Ties prefer the custom namespace, as in the original pull path.
+    return max(candidates, key=lambda ref: (candidates[ref][0], ref == SNAPSHOT_REF))
+
+
+def _decode_manifest(mbytes: bytes) -> dict:
     try:
         manifest = json.loads(mbytes.decode("utf-8"))
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise SnapshotError(
             "bad_manifest",
             f"snapshot manifest is not valid JSON: {exc}",
@@ -1113,6 +1325,22 @@ def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, Path]:
             f"manifest format {manifest.get('format')!r} != {MANIFEST_FORMAT!r}",
             hint="not a zaxbygraph snapshot",
         )
+    return manifest
+
+
+def _fetch_and_verify_parts(tmp: Path, source: str) -> tuple[dict, Path]:
+    """Fetch the snapshot ref (branch fallback), read the manifest, verify
+    every part sha, stream the gzip payload to a temporary file, and return
+    (manifest, gzip_path). Refusal = the specific
+    verification step's refusal."""
+    wd = tmp / "work"
+    wd.mkdir()
+    _run_git(["init", "-b", "main"], wd)
+    candidates = _snapshot_candidates(wd, source, publishing=False)
+    _, commit, mbytes = candidates[_newest_ref(candidates)]
+    manifest = _decode_manifest(mbytes)
+    _prior_revision_count(manifest, allow_revision_loss=False)
+    parts = manifest["parts"]
     gz_path = tmp / "snapshot.gz"
     with _staged_writer(gz_path) as gz_out:
         for part in parts:

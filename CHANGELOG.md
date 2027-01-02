@@ -2,12 +2,42 @@
 
 ## [Unreleased]
 
+- **#211 / #212** Live operations, including snapshot sampling, refuse a
+  canonical store whose host conflicts with the resolved repository host.
+  Enterprise environment tokens require a matching original `GH_HOST`; the
+  comparison accepts case differences and preserves public token behavior.
+
+## [0.11.0]
+
 - **#154 / #155** Budgeted bundles retain selected issues and cohort evidence
   ahead of rejected pairs. Bundle and brief results report what a budget
   omitted and the compact minimum. MCP 2026-07-28 clients can send a budget for
   brief, bundle, search or related. CLI projections can opt into diagnostics.
 - **#193** Eval adds deterministic `--sample` and `--pair-replay` diagnostics,
   including visibility, attribution, operation costs, and coded refusal details.
+- **#164** Start an optional local foreground reader with `mcp --warm-read`.
+  Set `ZAXBYGRAPH_IPC=1` and `ZAXBYGRAPH_IPC_SESSION` to the printed session
+  ID to opt in to repeated `item`, `open` and `search` reads. Unsupported
+  requests and unavailable or stale replies fall back to a direct read.
+  Use `mcp --close-warm-read SESSION` to stop the reader. The published
+  performance measurements cover Linux only. Open queries also use a SQLite
+  planner hint in both direct and warm-reader paths.
+- **#226, #227** Open PR rows show draft state, creation time, closing
+  references and the latest reviews. Current issue reads distinguish an
+  explicit empty status from missing evidence and report the observation
+  time when the fetch log supports it.
+
+Durable full-sync resume and commit-bound `events.jsonl` sidecar replay on schema v16. The #229 scope includes durable skip memory, item and release bundle tokens, and replay settlement. The 22-tool registry digest remains
+`eaea70c3f7908cb56ae4b527fdf5f41b26bb10fd2c5d902b2701a46e245c787b`.
+
+- **#229** A resumed full sync no longer re-fetches the details the same
+  attempt already completed. A new `sync_attempt_items` table records one
+  skip-memory row per observation occurrence, scoped to the attempt id in
+  `sync_state.full_sync_attempt`; a resumed run skips an item whose details
+  are already persisted-complete while the deletion oracle still sees the
+  complete listing. `sync_pending.torn_occurrence` preserves the delivery
+  ordinal a torn observation tore at, so the torn retry records at that
+  ordinal. Pre-v16 stores keep current behavior (no skip).
 
 - **#211 / #212** Store discovery normalizes supported GitHub remote forms and
   keeps Enterprise host keys separate. Live reads use the bound host. Origins

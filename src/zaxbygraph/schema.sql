@@ -252,7 +252,16 @@ CREATE TABLE IF NOT EXISTS sync_state (
     -- order matches a migrated one's. A NULL floor with the flag set is a
     -- full run's floor: re-drain from the beginning.
     listing_floor        TEXT,
-    listing_floor_active INTEGER NOT NULL DEFAULT 0
+    listing_floor_active INTEGER NOT NULL DEFAULT 0,
+    -- v16 (issue #229): the attempt id of the full sync whose per-item skip
+    -- memory sync_attempt_items carries. A resumed full sync reads it to tell
+    -- "this attempt already completed item N" from "a later attempt did". NULL
+    -- on a pre-v16 store or before the first full sync; rotated on --force and
+    -- on a fresh full-sync start; cleared only when an obligation-free full
+    -- sync finishes. Declared LAST, in the order the v15->v16 migration's
+    -- guarded ALTER appends it, so a fresh store's column order matches a
+    -- migrated one's.
+    full_sync_attempt    TEXT
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
@@ -417,7 +426,43 @@ CREATE TABLE IF NOT EXISTS sync_pending (
     -- When this obligation was first recorded (issue #66): a pending row's
     -- age is the diagnostic for "how long has this retry been owed".
     computed_at TEXT,
+    -- v16 (issue #229): for a 'torn' obligation, the delivery ordinal the
+    -- observation tore at. The torn retry upserts its sync_attempt_items row
+    -- at THIS ordinal, so a later tear never overwrites an earlier
+    -- observation's row and the next walk's matching delivery skips it. NULL
+    -- means "ordinal unknown" (a pre-v16 pending row or a tear that predated
+    -- the column): the retry then records at occurrence 0, a reserved ordinal
+    -- no listing delivery consults, so the item is re-fetched rather than
+    -- wrongly skipped. Declared after computed_at to match the guarded-ALTER
+    -- append order.
+    torn_occurrence INTEGER,
     PRIMARY KEY (repo, number, reason)
+);
+
+
+-- The durable per-item skip memory of a full sync (migration v16, issue
+-- #229): one row per observation OCCURRENCE, scoped to the ATTEMPT that
+-- produced it. A resumed full sync (full_sync_pending=1, numbers=None) reads
+-- it to skip the detail fetch of an item the SAME attempt already completed
+-- with complete details, while the deletion oracle still sees the complete
+-- listing. Keyed (repo, number, attempt, occurrence): occurrence is the
+-- delivery ordinal of that observation within the attempt, so two
+-- observations of one number (same updated_at, different children) are
+-- judged by their OWN row. details_complete=1 means the attempt fetched the
+-- item's details completely; bulk_children / include_patches record the
+-- producing profile so a changed-profile resume re-fetches. A pre-v16 store
+-- has no table and keeps current behavior (no skip).
+CREATE TABLE IF NOT EXISTS sync_attempt_items (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    attempt TEXT NOT NULL,
+    occurrence INTEGER NOT NULL,
+    updated_at TEXT,
+    details_complete INTEGER NOT NULL DEFAULT 0,
+    bulk_children INTEGER NOT NULL DEFAULT 0,
+    include_patches INTEGER NOT NULL DEFAULT 0,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number, attempt, occurrence)
 );
 
 

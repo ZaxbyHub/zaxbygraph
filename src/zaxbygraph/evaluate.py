@@ -391,14 +391,19 @@ def prepare_snapshot(
             ):
                 if col in rec:
                     rec[col] = None
-            if rec.get("raw_json"):
-                try:
-                    raw = json.loads(rec["raw_json"])
-                except (TypeError, ValueError):
-                    raw = None
-                if isinstance(raw, dict):
+        # GitHub status is undated even on an item whose updated_at did
+        # not advance. Strip it from the temporary snapshot in either case.
+        if rec.get("raw_json") and (strip_payload or rec.get("kind") == "issue"):
+            try:
+                raw = json.loads(rec["raw_json"])
+            except (TypeError, ValueError, RecursionError):
+                raw = None
+            if isinstance(raw, dict):
+                if strip_payload:
                     for key in ("reactions", "milestone", "sub_issues_summary"):
                         raw.pop(key, None)
+                if strip_payload or "status" in raw:
+                    raw.pop("status", None)
                     rec["raw_json"] = json.dumps(raw)
         conn.execute(insert_sql, (*tuple(rec[c] for c in cols), real_merge))
 

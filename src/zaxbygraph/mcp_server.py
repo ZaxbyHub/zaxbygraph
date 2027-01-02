@@ -80,6 +80,7 @@ from zaxbygraph.resolve import (
     _source_repo,
     list_references,
     parse_reference,
+    require_live_store_host,
     resolve_reference,
 )
 from zaxbygraph.query import (
@@ -317,7 +318,9 @@ def _start_job(db_path: Path, slug: str, sync_runner) -> tuple[str, bool]:
     """
     # Validate on the reader before reserving a job. ContextVars and
     # thread-local request identity do not implicitly follow a new worker.
-    host = explicit_host(_call_state()["host"])
+    requested_host = _call_state()["host"]
+    require_live_store_host(db_path, slug, requested_host)
+    host = explicit_host(requested_host)
     key = str(db_path)
     with _JOBS_LOCK:
         for job_id, job in _JOBS.items():
@@ -1819,6 +1822,10 @@ def _tool_sync(arguments: dict, ctx) -> dict:
             hint="set ZAXBYGRAPH_CHANGE_RETENTION to an integer from 1 through 1000000",
         ) from exc
     slug, db_path = _resolve_target(arguments, ctx)
+    try:
+        require_live_store_host(db_path, slug, _call_state()["host"])
+    except RepoError as exc:
+        raise ToolError("bad_request", str(exc), slug=slug, db_path=db_path) from exc
     # The sync tool is the one explicit write surface: it may create what
     # a sync would create (cmd_sync's connect() does the same mkdir).
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2112,6 +2119,11 @@ def _tool_brief(arguments: dict, ctx) -> dict:
     if view not in ("full", "decision"):
         raise ToolError("bad_request", "brief view must be full or decision")
     slug, db_path = _resolve_target(arguments, ctx)
+    if live:
+        try:
+            require_live_store_host(db_path, slug, _call_state()["host"])
+        except RepoError as exc:
+            raise ToolError("bad_request", str(exc), slug=slug, db_path=db_path) from exc
     conn = _open_corpus(slug, db_path)
     try:
         if also:
@@ -2266,6 +2278,10 @@ def _live_claims_envelope(slug: str, db_path: Path, flow, *, tool: str) -> dict:
     object the envelope carries)."""
     from zaxbygraph.cli import claims_command_envelope
 
+    try:
+        require_live_store_host(db_path, slug, _call_state()["host"])
+    except RepoError as exc:
+        raise ToolError("bad_request", str(exc), slug=slug, db_path=db_path) from exc
     try:
         cfg = _claims_cfg_for(db_path)
     except Exception as exc:
@@ -2735,6 +2751,10 @@ _TOOL_SHAPES: dict[str, dict] = {
                 "updated_at": _STR_NULL,
                 "html_url": _STR_NULL,
                 "labels": _open_objects("label rows {name, color}"),
+                "issue_status": _props(
+                    {"name": _STR, "category": _STR, "label": _STR, "observed_at": _STR},
+                    ("observed_at",),
+                ),
                 "comments": _open_objects(
                     "comment rows {pk, github_id, kind, author, created_at,"
                     " body, html_url}"
@@ -2859,6 +2879,11 @@ _TOOL_SHAPES: dict[str, dict] = {
         "data_keys": ("pairs",),
         "data": _props(
             {
+                "unknown_rename_origins": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Renamed files without a usable former path, counted per PR.",
+                },
                 "pairs": {
                     "type": "array",
                     "items": _props(
@@ -2930,7 +2955,8 @@ _TOOL_SHAPES: dict[str, dict] = {
     "open_items": {
         "cli": None,  # the CLI `open` command streams the BARE row list
         "description": "Open issues and PRs enriched with labels,"
-        " assignees and linked_open_prs. MCP wraps the page one level"
+        " assignees, linked_open_prs, observed issue status and PR facts."
+        " MCP wraps the page one level"
         " ({items, next_cursor?}); the CLI open command returns the bare"
         " row list.",
         "data_keys": ("items",),
@@ -2939,11 +2965,16 @@ _TOOL_SHAPES: dict[str, dict] = {
                       "linked_open_prs", "number", "repo", "title",
                       "updated_at"),
         },
+        "conditional_row_fields": {
+            "items": ("closes", "closes_keyword", "created_at", "draft",
+                      "issue_status", "latest_reviews"),
+        },
         "data": _props(
             {
                 "items": _open_objects(
                     "{repo, number, kind, title, author, updated_at,"
-                    " html_url, labels, assignees, linked_open_prs}"
+                    " html_url, labels, assignees, linked_open_prs, issue_status?,"
+                    " draft?, created_at?, closes?, closes_keyword?, latest_reviews?}"
                 ),
                 "next_cursor": {
                     "type": "string",
@@ -3101,7 +3132,7 @@ _TOOL_SHAPES: dict[str, dict] = {
                       "weights"),
         "row_fields": {
             "rows": ("analog", "claim_evidence", "gates", "hotspot",
-                     "hotspot_raw", "note", "number", "ranked", "regression",
+                     "hotspot_raw", "issue_status", "note", "number", "ranked", "regression",
                      "resolved_paths", "scores", "stage2", "title",
                      "total_score"),
         },
@@ -3111,7 +3142,7 @@ _TOOL_SHAPES: dict[str, dict] = {
                 "rows": _open_objects(
                     "{number, title, gates, ranked, scores, total_score,"
                     " stage2, hotspot, hotspot_raw, regression, analog,"
-                    " resolved_paths, note?, claim_evidence?}"
+                    " resolved_paths, note?, claim_evidence?, issue_status?}"
                 ),
                 "weights": dict(
                     _OPEN_OBJ, description="the effective weight table"
@@ -3187,6 +3218,11 @@ _TOOL_SHAPES: dict[str, dict] = {
         "data": _props(
             {
                 "repo": _STR,
+                "unknown_rename_origins": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Renamed files without a usable former path, counted per PR.",
+                },
                 "bundles": _open_objects(
                     "bundle payloads: members, file sets, co-changed tests,"
                     " open-PR collisions, dependency order"
@@ -4148,6 +4184,54 @@ class _Context:
         #: session is ever asked roots/list; undeclared sessions fall
         #: through to the server pin/cwd during resolution.
         self.roots_declared = False
+
+
+def serve_warm_read(stdout, db_path: Path, repo: str, *, idle_seconds=300):
+    """Serve one explicitly selected store, without starting a sync worker."""
+    import signal
+
+    from . import warm_ipc
+    from .warm_read import Reader
+
+    reader = Reader(db_path, repo)
+    previous = {}
+    stopped = False
+
+    def stop(signum, frame):
+        nonlocal stopped
+        stopped = True
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                if hasattr(signal, name):
+                    signum = getattr(signal, name)
+                    previous[signum] = signal.signal(signum, stop)
+        with warm_ipc.listener() as endpoint:
+            print(json.dumps({"session": endpoint.session}), file=stdout, flush=True)
+            expires = time.monotonic() + idle_seconds
+            while not stopped and (now := time.monotonic()) < expires:
+                try:
+                    connection = endpoint.accept(min(expires, now + 0.2))
+                except TimeoutError:
+                    continue
+                try:
+                    with connection:
+                        deadline = min(expires, time.monotonic() + warm_ipc.SERVER_TIMEOUT)
+                        if reader.serve_one(connection, deadline):
+                            break
+                except (OSError, EOFError, ValueError, sqlite3.Error, RuntimeError,
+                        TypeError, OverflowError, LookupError):
+                    # A refused read has no result. Never echo a request or
+                    # extend the session lifetime on a failed exchange.
+                    reader.refused += 1
+                    continue
+                expires = time.monotonic() + idle_seconds
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    print(json.dumps({"served": reader.served, "refused": reader.refused,
+                      "reused": reader.reused}), file=stdout, flush=True)
 
 
 def serve(

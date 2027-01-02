@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import subprocess
 
-from zaxbygraph.gh_route import gh_command
+from zaxbygraph.gh_route import gh_command, gh_environment
 from zaxbygraph.github import (
     GitHubError,
     GitHubTransportError,
@@ -1023,6 +1023,7 @@ class GraphQLSource(GhApiSource):
                 encoding="utf-8",
                 errors="replace",
                 input=json.dumps({"query": query}),
+                env=gh_environment(),
                 timeout=GH_TIMEOUT_S,
             )
         except FileNotFoundError as exc:
