@@ -1241,8 +1241,14 @@ the work-selection layer of issue #30 — `triage` (two-stage ranking of
 open issues), `bundle` (greedy work bundles over the triage pool), and
 `brief` (one issue's work packet). All seven are computed at query time
 from the tables above and never stored (one exception reads past the
-store: `brief --live` fetches linked-PR CI state/reviews through `gh` at
-query time and stores nothing — the store-only claim holds for every
+store: `brief --live` reads the linked PR head's combined status and
+check runs and the newest 30 reviews via GraphQL `reviews(last: 30)`. A true
+`pageInfo.hasPreviousPage` means older reviews were omitted and sets
+`reviews_truncated: true`; `ci_incomplete: true` marks partial CI evidence. The `live_ci` object retains `sha`, `state` and `contexts`. The
+probe plus N ≤ 10 PRs costs at most 1 + N × (3 + 100) calls. Each call
+times out after 30 seconds and check requests share 30 seconds per PR
+(1,230 seconds of timeout allowance at N = 10). No live data is stored.
+The store-only claim holds for every
 command run without `--live`), under the same never-written /
 never-stored invariants as their #29 siblings. Every result carries
 `derived: true`. The invariants:
