@@ -31,6 +31,7 @@ from zaxbygraph.snapshot import SnapshotError, publish as snapshot_publish, pull
 # The default sync source is the GraphQL bulk source (issue #5); it is bound
 # under the name the test suite patches (`zaxbygraph.cli.GhApiSource`), and
 # the REST fallback stays reachable as GhRestSource for `--source rest`.
+from zaxbygraph.gh_route import explicit_host, github_host
 from zaxbygraph.github import GhApiSource as GhRestSource
 from zaxbygraph.graphql import GraphQLSource as GhApiSource
 from zaxbygraph.paths import (
@@ -69,7 +70,13 @@ from zaxbygraph.query import (
     what_closed,
 )
 from zaxbygraph.repo import DEFAULT_HOST, GitDiscoveryTimeout, RepoError, remote_info, validate_slug
-from zaxbygraph.resolve import NoCorpusError, list_references, parse_reference, resolve_reference
+from zaxbygraph.resolve import (
+    NoCorpusError,
+    list_references,
+    parse_reference,
+    require_live_store_host,
+    resolve_reference,
+)
 from zaxbygraph.schema_notes import describe_schema
 from zaxbygraph.sync import (
     SyncError,
@@ -1077,6 +1084,15 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
         if age is not None and age <= budget:
             return False
         try:
+            require_live_store_host(
+                db_path, slug, getattr(args, "_resolved_host", None)
+            )
+        except RepoError as exc:
+            raise _ReadFailure(
+                1, f"refresh failed: {exc}", code_key="refresh_failed",
+                repo=slug, db_path=db_path,
+            ) from exc
+        try:
             wait_timeout = getattr(args, "wait_timeout", None)
             if wait_timeout is None:
                 lock = acquire_sync_lock(db_path, wait=True)
@@ -1161,12 +1177,13 @@ def _refresh_if_stale(args: argparse.Namespace, db_path: Path, slug: str | None)
                     # is recorded. Mark the eventual error envelope as a
                     # pre-refresh observation rather than a post-failure one.
                     try:
-                        _run_refresh_sync(
-                            conn,
-                            slug,
-                            include_patches=refresh_patches,
-                            source_name=refresh_source,
-                        )
+                        with github_host(getattr(args, "_resolved_host", None)):
+                            _run_refresh_sync(
+                                conn,
+                                slug,
+                                include_patches=refresh_patches,
+                                source_name=refresh_source,
+                            )
                     except BaseException:
                         # Only the refresh's own failure makes the invocation
                         # snapshot pre-refresh.  A later command failure must
@@ -1246,6 +1263,7 @@ def _open_for_read(
         db_path, _chain = resolve_db(repo, explicit=explicit, host=host)
     except RepoError as exc:
         raise _ReadFailure(2, str(exc))
+    args._resolved_host = host
     if repo is not None and getattr(args, "max_age", None) is not None:
         # --max-age D (issue #31 AC5): refresh a stale store before reading.
         # Scoped to repo-resolved reads; the no-filter branch below skips it
@@ -1467,12 +1485,19 @@ def cmd_sync(args: argparse.Namespace) -> int:
             host = DEFAULT_HOST
         else:
             host, slug = remote_info()
+        explicit_host(host)  # reject ambiguous store keys before any live work
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=None)
     try:
         db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=slug)
+    try:
+        require_live_store_host(db_path, slug, host)
+    except RepoError as exc:
+        return emit_failure(
+            args, 2, str(exc), slug=slug, db_path=db_path, code_key="bad_request"
+        )
     wait = bool(getattr(args, "wait", False))
     wait_timeout = getattr(args, "wait_timeout", None)
     if wait_timeout is not None and not wait:
@@ -1634,16 +1659,17 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 args.include_patches if args.include_patches else stored_patches
             )
             effective_source = getattr(args, "source", None) or stored_source
-            result = _sync_core(
-                conn,
-                slug,
-                force=args.force,
-                include_patches=effective_patches,
-                jsonl_path=jsonl,
-                numbers=numbers,
-                source_name=effective_source,
-                stamp_source=getattr(args, "source", None),
-            )
+            with github_host(host):
+                result = _sync_core(
+                    conn,
+                    slug,
+                    force=args.force,
+                    include_patches=effective_patches,
+                    jsonl_path=jsonl,
+                    numbers=numbers,
+                    source_name=effective_source,
+                    stamp_source=getattr(args, "source", None),
+                )
         except SyncError as exc:
             emit_result(
                 args,
@@ -2151,9 +2177,17 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
             code_key="repo_required",
         )
     try:
-        data = query_fn(conn, *extra, repo=repo, db_path=db_path)
+        live_host = getattr(args, "_resolved_host", None) if getattr(args, "live", False) else None
+        if getattr(args, "live", False):
+            require_live_store_host(db_path, repo, live_host)
+        with github_host(live_host):
+            data = query_fn(conn, *extra, repo=repo, db_path=db_path)
         fresh = _freshness(conn, repo)
         line = _identity_line(conn, repo, db_path)
+    except RepoError as exc:
+        return emit_failure(
+            args, 2, str(exc), slug=repo, db_path=db_path, code_key="bad_request"
+        )
     except LookupError as exc:
         return emit_failure(
             args, 1, str(exc), slug=repo, db_path=db_path, code_key="not_found"
@@ -2875,13 +2909,23 @@ def _run_claims_live(
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=repo)
     try:
+        require_live_store_host(db_path, repo, host)
+    except RepoError as exc:
+        return emit_failure(
+            args, 2, str(exc), slug=repo, db_path=db_path, code_key="bad_request"
+        )
+    try:
         cfg = _claims_config_for(args, db_path)
     except claims_mod.ConfigError as exc:
         message = str(exc) + (f" (config file: {exc.path})" if exc.path else "")
         return emit_failure(
             args, 2, message, slug=repo, db_path=db_path, code_key="config_error"
         )
-    env, exit_code = claims_command_envelope(repo, db_path, cfg, flow)
+    try:
+        with github_host(host):
+            env, exit_code = claims_command_envelope(repo, db_path, cfg, flow)
+    except RepoError as exc:
+        return emit_failure(args, 2, str(exc), slug=repo, db_path=db_path, code_key="bad_request")
     _emit_claims_envelope(
         args,
         env.get("data"),
@@ -3202,7 +3246,8 @@ def _preflight_gh(host: str) -> tuple[str, str | None]:
         # gh is present but --version itself failed for an unmatched
         # reason: an unavailability verdict, never an auth diagnosis.
         return "gh_unavailable", (err or out).strip()[:300] or "gh --version failed"
-    rc, out, err = runner(["gh", "auth", "status", "--hostname", host])
+    with github_host(host):
+        rc, out, err = runner(["gh", "auth", "status", "--hostname", host])
     if rc != 0:
         combined = f"{out} {err}".lower()
         # gh distinguishes a timeout verbatim — the one network case with
@@ -3245,12 +3290,19 @@ def cmd_init(args: argparse.Namespace) -> int:
             host = DEFAULT_HOST
         else:
             host, slug = remote_info()
+        explicit_host(host)  # reject ambiguous store keys before any live work
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=None)
     try:
         db_path, _chain = resolve_db(slug, explicit=args.db, host=host)
     except RepoError as exc:
         return emit_failure(args, 2, str(exc), slug=slug)
+    try:
+        require_live_store_host(db_path, slug, host)
+    except RepoError as exc:
+        return emit_failure(
+            args, 2, str(exc), slug=slug, db_path=db_path, code_key="bad_request"
+        )
     # Preflight BEFORE any store work (AC3): a missing, unauthenticated, or
     # unreachable gh fails fast with its coded error and never attempts the
     # first sync.
@@ -3375,16 +3427,17 @@ def cmd_init(args: argparse.Namespace) -> int:
         stored_source = (
             stored["fetch_source"] if stored and stored["fetch_source"] else None
         ) or "graphql"
-        result = _sync_core(
-            conn,
-            slug,
-            force=False,
-            include_patches=stored_patches,
-            jsonl_path=None,
-            numbers=None,
-            source_name=stored_source,
-            stamp_source=None,
-        )
+        with github_host(host):
+            result = _sync_core(
+                conn,
+                slug,
+                force=False,
+                include_patches=stored_patches,
+                jsonl_path=None,
+                numbers=None,
+                source_name=stored_source,
+                stamp_source=None,
+            )
     except SyncError as exc:
         emit_result(
             args,
@@ -4033,9 +4086,18 @@ def cmd_snapshot_pull(args: argparse.Namespace) -> int:
     # the whole file, so the pre-operation stamp is the only honest one a
     # refusal can report.
     pre_fresh = _snapshot_freshness(store_db, repo)
+    verify_sample = max(0, int(args.verify_sample))
+    if verify_sample > 0:
+        try:
+            require_live_store_host(store_db, repo, host)
+        except RepoError as exc:
+            return _emit_snapshot_failure(
+                args, 2, str(exc), slug=repo, db_path=store_db,
+                code_key="bad_request", freshness=pre_fresh,
+            )
     try:
         result = snapshot_pull(store_db, args.source, force=args.force,
-                               verify_sample=max(0, int(args.verify_sample)),
+                               verify_sample=verify_sample,
                                expected_repo=repo, expected_host=host)
     except SnapshotError as exc:
         # The refusal's own exit code. The default is 2; the exit-1 raises

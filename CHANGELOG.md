@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- **#211 / #212** Live operations, including snapshot sampling, refuse a
+  canonical store whose host conflicts with the resolved repository host.
+  Enterprise environment tokens require a matching original `GH_HOST`; the
+  comparison accepts case differences and preserves public token behavior.
+
 ## [0.11.0]
 
 - **#154 / #155** Budgeted bundles retain selected issues and cohort evidence
@@ -33,6 +38,10 @@ Durable full-sync resume and commit-bound `events.jsonl` sidecar replay on schem
   complete listing. `sync_pending.torn_occurrence` preserves the delivery
   ordinal a torn observation tore at, so the torn retry records at that
   ordinal. Pre-v16 stores keep current behavior (no skip).
+
+- **#211 / #212** Store discovery normalizes supported GitHub remote forms and
+  keeps Enterprise host keys separate. Live reads use the bound host. Origins
+  that contain an ambiguous SSH alias receive a diagnostic.
 
 ## [0.10.0]
 

@@ -188,10 +188,42 @@ serving a legacy in-repo DB, before `doctor --consolidate`) run
 
 The store root is `%LOCALAPPDATA%\zaxbygraph` on Windows and
 `${XDG_DATA_HOME:-~/.local/share}/zaxbygraph` elsewhere; `ZAXBYGRAPH_HOME`
-overrides it. `<host>` comes from the origin URL host (`github.com` default —
-a bare `--repo OWNER/REPO` carries no host, so GitHub Enterprise users should
-sync from a checkout whose origin is the GHE URL rather than passing `--repo`
-by hand, or their store keys collide with github.com slugs).
+overrides it.
+
+For GitHub Enterprise, run `zaxbygraph sync` **without `--repo`** from a
+checkout whose origin uses the fully qualified Enterprise hostname.
+An explicit `--repo OWNER/REPO` or MCP `repo` argument uses `github.com` as
+the store host key, even in an Enterprise checkout. The resolution order
+above still determines the database path, and live calls on this public
+route leave network host selection to `gh`. Commands that infer the
+repository from a checkout use its origin host. Use the same selection
+when syncing and reading so both commands resolve to the intended store.
+
+- Public GitHub URLs, `www.github.com` and the public SSH endpoint
+  `ssh.github.com` (SSH port 443 or no explicit port) share the `github.com`
+  store. A trailing slash after `.git` is fine. Public commands keep the usual
+  `gh` defaults, including `GH_HOST`. Check that setting before syncing.
+- A fully qualified Enterprise host keeps its complete name, including any
+  `www.` prefix. Live API calls use `gh api --hostname HOST`, and PR listings
+  use `-R HOST/OWNER/REPO`. Child `gh` commands set `GH_HOST` to that host.
+  `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` are forwarded only when
+  the caller's valid `GH_HOST` matches it, ignoring case; `GH_TOKEN` and
+  `GITHUB_TOKEN` are preserved.
+- Live operations refuse a canonical store whose host differs from the resolved
+  repository host. Offline reads remain available, and a custom database path
+  is not used to infer a host.
+- A single-label SSH alias such as `git@work:OWNER/REPO.git` cannot identify the
+  forge reliably. Use a fully qualified hostname in the origin. ZaxbyGraph
+  does not run SSH or read your SSH config to guess the hostname. For an
+  offline read of an existing alias-keyed store, pass its path with `--db`
+  and its slug with `--repo OWNER/REPO` to bypass origin-based discovery.
+  Live operations still require a supported forge hostname.
+- Other explicit ports remain in separate `host_port` store keys. These stores
+  support offline reads only. The same restriction applies to literal hostnames
+  ending in an underscore followed by digits, since those keys look identical.
+  For live access, use the actual forge hostname without a port in the origin
+  and configure any SSH port in your SSH config. Sync again to populate the
+  corresponding store. Existing stores are never moved automatically.
 
 `ZAXBYGRAPH_BOT_LOGINS` (comma-separated **exact** logins, matched
 literally — no patterns, no case folding) adds actors to the
@@ -1507,11 +1539,18 @@ to a competing writer.
   the `schema` command.
 - **Repo resolution**: explicit `repo` argument, then a server pin
   (`zaxbygraph mcp --repo OWNER/REPO`; `--db PATH` pins the database file, not the repo), then — legacy clients
-  only — the client's MCP roots, then (still legacy-only) the server cwd's git origin;
-  modern (2026-07-28) requests resolve without Roots and answer
-  `input_required` when nothing pins a repo. All paths resolve to the one
-  slug-keyed store the CLI uses, so a worktree and its main checkout share one
-  graph.
+  only — the client's MCP roots, then (still legacy-only) the server cwd's git origin.
+  Modern (2026-07-28) requests resolve without Roots and answer
+  `input_required` when nothing pins a repo. If any client root uses an unsupported
+  SSH alias, legacy Roots resolution fails closed even when another root is valid.
+  Use explicit `--db PATH --repo OWNER/REPO` to select the database and repository.
+  Store discovery uses the host
+  and slug. A repo named by the call's `repo` argument or the server's
+  `--repo` uses github.com in both client eras. To read an Enterprise store
+  with either explicit selector, select its database with the server's
+  `--db PATH` option or `ZAXBYGRAPH_DB`. Legacy discovery through Roots or the
+  server's git origin uses that origin's host. Worktrees with the same origin
+  use the same host and slug.
 - **Staleness**: when a read answers and `freshness.age_s` exceeds the
   threshold (`--stale-seconds`, default 900, env
   `ZAXBYGRAPH_MCP_STALE_SECONDS`), the answer still comes from current data

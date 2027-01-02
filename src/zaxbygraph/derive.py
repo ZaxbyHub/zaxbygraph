@@ -51,6 +51,7 @@ from pathlib import Path, PurePosixPath
 from time import monotonic
 
 from zaxbygraph import claims as _claims
+from zaxbygraph.gh_route import gh_command, gh_environment
 from zaxbygraph.extract import (
     _MAX_REF_DIGITS, reconcile_dependency_counts, stored_item_payload,
 )
@@ -5120,8 +5121,8 @@ def _live_api_bytes(gh_path: str, api_path: str, timeout: float, api_args: tuple
             raise
         try:
             proc = subprocess.run(
-                [gh_path, "api", api_path, *api_args], stdout=writer,
-                stderr=subprocess.DEVNULL, timeout=timeout,
+                gh_command([gh_path, "api", api_path, *api_args]), stdout=writer,
+                stderr=subprocess.DEVNULL, timeout=timeout, env=gh_environment(),
             )
         finally:
             done.set()

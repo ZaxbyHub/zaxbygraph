@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import subprocess
 
+from zaxbygraph.gh_route import gh_command, gh_environment
 from zaxbygraph.github import (
     GitHubError,
     GitHubTransportError,
@@ -1013,7 +1014,7 @@ class GraphQLSource(GhApiSource):
         last_fetch_drops for fetch_log. Validation errors (data null) and
         anything not scoped to a known alias stay hard."""
         self.last_dropped_sections: dict[int, list[tuple[str, str, str]]] = {}
-        cmd = [self.gh_bin, "api", "graphql", "--input", "-"]
+        cmd = gh_command([self.gh_bin, "api", "graphql", "--input", "-"])
         try:
             proc = subprocess.run(
                 cmd,
@@ -1022,6 +1023,7 @@ class GraphQLSource(GhApiSource):
                 encoding="utf-8",
                 errors="replace",
                 input=json.dumps({"query": query}),
+                env=gh_environment(),
                 timeout=GH_TIMEOUT_S,
             )
         except FileNotFoundError as exc:

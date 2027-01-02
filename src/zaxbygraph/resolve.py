@@ -14,7 +14,14 @@ from zaxbygraph.paths import (
     legacy_db_paths,
     store_db_path,
 )
-from zaxbygraph.repo import DEFAULT_HOST, RepoError, _clean_host, remote_info, validate_slug
+from zaxbygraph.repo import (
+    DEFAULT_HOST,
+    RemoteAliasError,
+    RepoError,
+    _clean_host,
+    remote_info,
+    validate_slug,
+)
 
 DEFAULT_LIST_LIMIT = 50
 MAX_LIST_LIMIT = 200
@@ -109,19 +116,39 @@ def _source_repo(conn: sqlite3.Connection, repo: str | None) -> str:
     return validate_slug(held.pop())
 
 
+def _canonical_store_host(path: Path, repo: str) -> str | None:
+    """Return a host only for the canonical host/owner/repo/history.db path."""
+    try:
+        path = path.resolve()
+        candidate = path.parents[2].name
+        cleaned = _clean_host(candidate)
+        if cleaned and store_db_path(cleaned, repo).resolve() == path:
+            return cleaned
+    except (OSError, RuntimeError, IndexError, ValueError):
+        pass
+    return None
+
+
+def require_live_store_host(db_path: Path, repo: str, host: str | None) -> None:
+    """Refuse a live request whose selected host conflicts with a canonical store."""
+    identity_host = _canonical_store_host(db_path, repo)
+    if identity_host is None:
+        return
+    selected_host = DEFAULT_HOST if host is None else _clean_host(host)
+    if selected_host is None:
+        raise RepoError("invalid GitHub host for a live operation")
+    if selected_host != identity_host:
+        raise RepoError(
+            f"live host mismatch: resolved {selected_host!r}, but the database is "
+            f"the {identity_host!r} store for {repo!r}"
+        )
+
+
 def _host_from_db(conn: sqlite3.Connection, repo: str, host: str | None) -> str:
     rows = conn.execute("PRAGMA database_list").fetchall()
     main = next((row[2] for row in rows if row[1] == "main"), "")
     path = Path(main) if main else None
-    identity_host: str | None = None
-    if path is not None:
-        try:
-            candidate = path.parents[2].name
-            cleaned = _clean_host(candidate)
-            if cleaned and store_db_path(cleaned, repo) == path:
-                identity_host = cleaned
-        except (OSError, IndexError, ValueError):
-            pass
+    identity_host = _canonical_store_host(path, repo) if path is not None else None
     # The connection's own store-layout path is the authoritative source
     # identity when it resolves: an explicit `host` hint may not override
     # where the database actually lives, or a github.com source opened by an
@@ -146,6 +173,10 @@ def _host_from_db(conn: sqlite3.Connection, repo: str, host: str | None) -> str:
         return cleaned
     try:
         origin_host, origin_repo = remote_info()
+    except RemoteAliasError as exc:
+        if exc.slug == validate_slug(repo):
+            raise
+        return DEFAULT_HOST
     except RepoError:
         return DEFAULT_HOST
     if origin_repo != repo:
@@ -185,6 +216,10 @@ def _legacy_destination(host: str, repo: str) -> Path | None:
     """Return a legacy candidate only for the checkout's own origin identity."""
     try:
         origin_host, origin_repo = remote_info()
+    except RemoteAliasError as exc:
+        if exc.slug == validate_slug(repo):
+            raise
+        return None
     except RepoError:
         return None
     if (origin_host, origin_repo) != (host, repo):

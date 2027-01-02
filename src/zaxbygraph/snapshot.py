@@ -43,6 +43,8 @@ from itertools import chain
 from pathlib import Path
 
 from .db import CURRENT_USER_VERSION, _readonly_uri, connect, init_schema
+from .gh_route import github_host
+from .repo import RepoError
 from . import changes
 from .export import MIN_EXPORT_VERSION, canonical, iter_corpus_content_lines
 
@@ -1103,8 +1105,14 @@ def pull(db_path: Path, source: str, force: bool = False,
             # counts ride along in the result.
             sample = None
             if verify_sample > 0:
-                sample = _verify_sample(
-                    staged, manifest["repo"], verify_sample, source_factory)
+                # Only the caller's resolved destination may direct live
+                # requests. A snapshot's manifest is never route authority.
+                try:
+                    with github_host(expected_host):
+                        sample = _verify_sample(
+                            staged, manifest["repo"], verify_sample, source_factory)
+                except RepoError as exc:
+                    raise SnapshotError("verify_failed", str(exc)) from exc
             dropped = _revisions_dropped(db_path, staged)
             _write_provenance(staged, manifest)
             installed_digest = _reset_staged_change_identity(staged, manifest)

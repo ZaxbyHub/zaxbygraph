@@ -41,6 +41,12 @@ jobs:
           tests/test_seam_honesty.py
           tests/test_seams_extended.py
           tests/test_mcp_server.py
+          tests/test_enterprise_host_calls.py
+          tests/test_remote_url_forms.py
+          tests/test_public_host_calls.py
+          tests/test_remote_origin_controls.py
+          tests/test_gh_route_controls.py
+          tests/test_host_isolation.py
           tests/test_cursor_grammar.py
           tests/test_cli_contract_gaps.py
           tests/test_triage_bounds.py

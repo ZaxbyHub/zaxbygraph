@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Protocol
 from urllib.parse import quote
 
+from zaxbygraph.gh_route import gh_command, gh_environment
 from zaxbygraph.repo import validate_slug
 
 #: Issues listing page size (also the "is there another page" threshold).
@@ -248,7 +249,7 @@ class GhApiSource:
     ) -> object:
         if ".." in path or path.startswith(("/", "-")):
             raise GitHubError(f"refusing API path: {path!r}")
-        cmd = [self.gh_bin, "api", path]
+        cmd = gh_command([self.gh_bin, "api", path])
         if paginate:
             cmd.append("--paginate")
         # The rate-budget probe's answer must be RFC-valid before enrichment
@@ -263,6 +264,7 @@ class GhApiSource:
                 check=False,
                 capture_output=True,
                 **({} if strict_bytes else {"encoding": "utf-8", "errors": "replace"}),
+                env=gh_environment(),
                 timeout=GH_TIMEOUT_S,
             )
         except FileNotFoundError as exc:
