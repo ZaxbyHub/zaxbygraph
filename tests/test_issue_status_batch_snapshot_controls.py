@@ -132,7 +132,7 @@ class _AfterPageRowsCursor:
 class _AfterOpenPageRowsConnection:
     _PAGE_SELECT = (
         "select repo, number, kind, title, author, updated_at, html_url "
-        "from items where state = 'open'"
+        "from items where unlikely(state = 'open')"
     )
 
     def __init__(self, conn, after_page_rows) -> None:

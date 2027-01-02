@@ -4149,6 +4149,54 @@ class _Context:
         self.roots_declared = False
 
 
+def serve_warm_read(stdout, db_path: Path, repo: str, *, idle_seconds=300):
+    """Serve one explicitly selected store, without starting a sync worker."""
+    import signal
+
+    from . import warm_ipc
+    from .warm_read import Reader
+
+    reader = Reader(db_path, repo)
+    previous = {}
+    stopped = False
+
+    def stop(signum, frame):
+        nonlocal stopped
+        stopped = True
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                if hasattr(signal, name):
+                    signum = getattr(signal, name)
+                    previous[signum] = signal.signal(signum, stop)
+        with warm_ipc.listener() as endpoint:
+            print(json.dumps({"session": endpoint.session}), file=stdout, flush=True)
+            expires = time.monotonic() + idle_seconds
+            while not stopped and (now := time.monotonic()) < expires:
+                try:
+                    connection = endpoint.accept(min(expires, now + 0.2))
+                except TimeoutError:
+                    continue
+                try:
+                    with connection:
+                        deadline = min(expires, time.monotonic() + warm_ipc.SERVER_TIMEOUT)
+                        if reader.serve_one(connection, deadline):
+                            break
+                except (OSError, EOFError, ValueError, sqlite3.Error, RuntimeError,
+                        TypeError, OverflowError, LookupError):
+                    # A refused read has no result. Never echo a request or
+                    # extend the session lifetime on a failed exchange.
+                    reader.refused += 1
+                    continue
+                expires = time.monotonic() + idle_seconds
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    print(json.dumps({"served": reader.served, "refused": reader.refused,
+                      "reused": reader.reused}), file=stdout, flush=True)
+
+
 def serve(
     stdin=None,
     stdout=None,

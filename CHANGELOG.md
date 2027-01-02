@@ -10,6 +10,13 @@
   brief, bundle, search or related. CLI projections can opt into diagnostics.
 - **#193** Eval adds deterministic `--sample` and `--pair-replay` diagnostics,
   including visibility, attribution, operation costs, and coded refusal details.
+- **#164** Start an optional local foreground reader with `mcp --warm-read`.
+  Set `ZAXBYGRAPH_IPC=1` and `ZAXBYGRAPH_IPC_SESSION` to the printed session
+  ID to opt in to repeated `item`, `open` and `search` reads. Unsupported
+  requests and unavailable or stale replies fall back to a direct read.
+  Use `mcp --close-warm-read SESSION` to stop the reader. The published
+  performance measurements cover Linux only. Open queries also use a SQLite
+  planner hint in both direct and warm-reader paths.
 - **#226, #227** Open PR rows show draft state, creation time, closing
   references and the latest reviews. Current issue reads distinguish an
   explicit empty status from missing evidence and report the observation
