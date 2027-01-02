@@ -52,7 +52,7 @@ class DisplacedChildTests(ChangeCursorSupport, unittest.TestCase):
         finally:
             conn.close()
         cursor = self._head(repo=REPO)
-        moved = issue(2, title="same global id in another repository")
+        moved = issue(2, repo=other_repo, title="same global id in another repository")
         moved["id"] = first.issues[1]["id"]
         second.add_issue(moved)
         self._sync_numbers(second, 2, repo=other_repo)

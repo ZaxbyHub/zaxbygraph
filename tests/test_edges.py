@@ -185,6 +185,12 @@ class ProvenanceTests(EdgeIngestTest):
             ],
         )
         pr8 = issue(8, title="pr eight", kind="pr")
+        # The PR and its local closing reference must name the same owner.
+        pr8.update(
+            html_url=f"https://github.com/{REPO}/pull/8",
+            url=f"https://api.github.com/repos/{REPO}/issues/8",
+            pull_request={"url": f"https://api.github.com/repos/{REPO}/pulls/8"},
+        )
         self.ingest(pr8, pull_raw=pull8)
 
         # same-repo closing_issues_reference: stored under its own source

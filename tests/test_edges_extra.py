@@ -137,7 +137,7 @@ class DegradedReingestSurvivalTests(ExtraEdgeIngestTest):
             "source_number": 8,
             "source_repo": "ZaxbyHub/zaxbygraph",
         }
-        issue5 = issue(5, title="issue five")
+        issue5 = issue(5, repo=REPO, title="issue five")
         self.ingest(
             issue5,
             pull_raw=dict(
@@ -330,7 +330,7 @@ class SamePairTwoStreamsTests(ExtraEdgeIngestTest):
         return set(evidence.split("; "))
 
     def test_timeline_and_closing_ref_streams_merge_for_one_pair(self) -> None:
-        pr8 = issue(8, title="pr eight", kind="pr")
+        pr8 = issue(8, repo=REPO, title="pr eight", kind="pr")
         pull8 = dict(
             pull(8, merged=True),
             closing_issues_references=[{"number": 5, "repo": "ZaxbyHub/zaxbygraph"}],
@@ -359,7 +359,7 @@ class SamePairTwoStreamsTests(ExtraEdgeIngestTest):
         )
 
     def test_both_ingest_orders_converge_up_to_part_order(self) -> None:
-        pr8 = issue(8, title="pr eight", kind="pr")
+        pr8 = issue(8, repo=REPO, title="pr eight", kind="pr")
         pull8 = dict(
             pull(8, merged=True),
             closing_issues_references=[{"number": 5, "repo": "ZaxbyHub/zaxbygraph"}],
@@ -384,7 +384,7 @@ class SamePairTwoStreamsTests(ExtraEdgeIngestTest):
         self.assertEqual(self._parts(pr_first[0][1]), self._parts(issue_first[0][1]))
 
     def test_same_source_refresh_preserves_merged_evidence(self) -> None:
-        pr8 = issue(8, title="pr eight", kind="pr")
+        pr8 = issue(8, repo=REPO, title="pr eight", kind="pr")
         pull8 = dict(
             pull(8, merged=True),
             closing_issues_references=[{"number": 5, "repo": "ZaxbyHub/zaxbygraph"}],
@@ -408,7 +408,7 @@ class SamePairTwoStreamsTests(ExtraEdgeIngestTest):
     def test_what_closed_reports_one_entry_for_a_merged_pair(self) -> None:
         from zaxbygraph import query
 
-        pr8 = issue(8, title="pr eight", kind="pr")
+        pr8 = issue(8, repo=REPO, title="pr eight", kind="pr")
         pull8 = dict(
             pull(8, merged=True),
             closing_issues_references=[{"number": 5, "repo": "ZaxbyHub/zaxbygraph"}],
@@ -428,7 +428,7 @@ class SamePairTwoStreamsTests(ExtraEdgeIngestTest):
         # merge_evidence used to return None and insert_edge wrote NULL,
         # destroying both provenances on the survivor row
         big = "timeline closed event " + "t" * 600
-        pr8 = issue(8, title="pr eight", kind="pr")
+        pr8 = issue(8, repo=REPO, title="pr eight", kind="pr")
         self.ingest(issue(5, title="issue five"), timeline=[dict(self.CLOSED)])
         # simulate the pathological oversized evidence by inserting directly
         # through the store (the extractor caps event strings naturally)
@@ -486,7 +486,7 @@ class SamePairTwoStreamsTests(ExtraEdgeIngestTest):
         )
 
     def test_partial_index_fires_on_bypassing_writers(self) -> None:
-        pr8 = issue(8, title="pr eight", kind="pr")
+        pr8 = issue(8, repo=REPO, title="pr eight", kind="pr")
         pull8 = dict(
             pull(8, merged=True),
             closing_issues_references=[{"number": 5, "repo": "ZaxbyHub/zaxbygraph"}],

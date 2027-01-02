@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 
 from zaxbygraph import change_tracking, changes, observations
+from zaxbygraph.repo import comparison_repo
 from zaxbygraph.extract import (
     ABSENT,
     CLOSES_REF_MARKER,
@@ -528,7 +529,7 @@ _LINK_RELATIONS = LINK_CONNECTIONS
 
 def rebuild_links(
     conn: sqlite3.Connection, repo: str, number: int, links: dict | None,
-    links_incomplete: object,
+    links_incomplete: object, *, current_repo: str | None = None,
 ) -> None:
     """GitHub-reported link edges (issue #27): per connection, a COMPLETE
     fetch replaces this item's edges of that relation exactly; an OVERFLOWED
@@ -550,8 +551,11 @@ def rebuild_links(
     # unrecognized marker silently retracted edges from a truncated page).
     if incomplete - set(_LINK_RELATIONS):
         incomplete = set(_LINK_RELATIONS) & set(links)
-    union_only = incomplete | malformed_link_connections(repo, number, links)
-    emitted = edges_from_links(repo, number, links)
+    # Match the owning payload's current name, but keep all writes under repo.
+    union_only = incomplete | malformed_link_connections(
+        repo, number, links, current_repo=current_repo,
+    )
+    emitted = edges_from_links(repo, number, links, current_repo=current_repo)
     for connection, relation in _LINK_RELATIONS.items():
         if connection not in links:
             continue
@@ -1116,6 +1120,8 @@ def rebuild_edges(
     timeline: list[dict] | None = None,
     links: dict | None = None,
     links_incomplete: object = None,
+    *,
+    legacy_zero: bool = False,
 ) -> bool:
     def merge_commit_lookup(sha: str) -> int | None:
         row = conn.execute(
@@ -1151,10 +1157,10 @@ def rebuild_edges(
     # propagates and fails the run, per the report-don't-swallow invariant.
     faulted: list[str] = []
 
-    def contained(label: str, fn, *args):
+    def contained(label: str, fn, *args, **kwargs):
         conn.execute("SAVEPOINT extract")
         try:
-            return fn(*args)
+            return fn(*args, **kwargs)
         except sqlite3.Error:
             conn.execute("ROLLBACK TO SAVEPOINT extract")
             conn.execute("RELEASE SAVEPOINT extract")
@@ -1176,7 +1182,7 @@ def rebuild_edges(
         contained("timeline edges", edges_from_timeline, repo, number,
                   timeline or [], merge_commit_lookup),
         contained("pr-state edges", edges_from_pr_state, repo, item_raw,
-                  title_lookup, issue_number_lookup),
+                  title_lookup, issue_number_lookup, legacy_zero=legacy_zero),
     ):
         if edges:
             collected.extend(edges)
@@ -1326,7 +1332,10 @@ def rebuild_edges(
     # GitHub-reported links replace/union per connection BEFORE the keyword
     # edges insert (issue #27): the link stream's own exemption keeps a
     # degraded re-ingest from retracting them.
-    rebuild_links(conn, repo, number, links, links_incomplete)
+    current_repo = comparison_repo(repo, item_raw, legacy_zero=legacy_zero)
+    if current_repo is not None:
+        rebuild_links(conn, repo, number, links, links_incomplete,
+                      current_repo=current_repo)
     for edge in collapse_edges(collected):
         insert_edge(conn, repo, edge)
     return True
@@ -1768,6 +1777,7 @@ def ingest_item(
     pr_commits: list[dict] | None = None,
     advance_watermark: bool = True,
     is_replay: bool = False,
+    legacy_zero: bool = False,
 ) -> bool:
     """One item, caller owns the transaction.
 
@@ -1813,6 +1823,8 @@ def ingest_item(
             "closed_at",
             "html_url",
             "url",
+            "repository_url",
+            "repository",
             "comments",
             "locked",
             "pull_request",
@@ -1998,8 +2010,15 @@ def ingest_item(
         timeline=timeline,
         links=links,
         links_incomplete=incomplete_links,
+        legacy_zero=legacy_zero,
     )
-    malformed_links = malformed_link_connections(repo, number, links)
+    current_repo = comparison_repo(repo, merged, legacy_zero=legacy_zero)
+    # Without a reliable owner we applied no connection. Mark carried reads
+    # partial, including empty results that would normally retract old links.
+    malformed_links = (
+        set(LINK_CONNECTIONS) if current_repo is None
+        else malformed_link_connections(repo, number, links, current_repo=current_repo)
+    )
     observed = {}
     partial = False
     for name in LINK_CONNECTIONS:

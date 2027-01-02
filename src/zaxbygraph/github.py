@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Protocol
 from urllib.parse import quote
 
-from zaxbygraph.repo import validate_slug
+from zaxbygraph.repo import RepoError, validate_slug
 
 #: Issues listing page size (also the "is there another page" threshold).
 ISSUES_PAGE_SIZE = 100
@@ -464,6 +464,17 @@ class GhApiSource:
         if not isinstance(data, dict):
             raise GitHubError(f"unexpected pull payload for #{number}")
         return data
+
+    def canonical_repository(self) -> str:
+        """Resolve a possible rename independently of a redirected issue."""
+        data = self._api(f"repos/{self.slug}")
+        full = data.get("full_name") if isinstance(data, dict) else None
+        if isinstance(full, str):
+            try:
+                return validate_slug(full)
+            except RepoError:
+                pass
+        raise GitHubError("repository response did not identify its full_name")
 
     def probe_repository(self) -> bool:
         """ONE repository-level read: is this repository readable at all?

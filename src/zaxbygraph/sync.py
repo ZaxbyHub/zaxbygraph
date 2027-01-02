@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import TextIO
+from typing import Callable, TextIO
 
 from zaxbygraph import change_tracking, changes
 from zaxbygraph.extract import item_kind
@@ -28,7 +28,7 @@ from zaxbygraph.github import (
     strict_int,
 )
 from zaxbygraph.graphql import GH_TIMEOUT_S
-from zaxbygraph.repo import validate_slug
+from zaxbygraph.repo import RepoError, item_repository, validate_slug
 from zaxbygraph.db import get_meta, set_meta
 from zaxbygraph.store import (
     ISO_Z,
@@ -208,6 +208,19 @@ def _pin_listing_floor(
         (candidate, repo),
     )
     return True
+
+
+def _persist_listing_floor(
+    conn: sqlite3.Connection, repo: str, candidate: str | None
+) -> None:
+    """Commit a floor pin before a retry item can advance the watermark."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _pin_listing_floor(conn, repo, candidate)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def _pin_malformed_floor(
@@ -1495,6 +1508,212 @@ def _number_of(raw: object) -> int | None:
     return None
 
 
+def _is_transfer_candidate(number: int, payload: object) -> bool:
+    """Admit only typed numbered rows to repository-transfer identity checks."""
+    payload_number = _number_of(payload)
+    return (
+        isinstance(payload, dict)
+        and payload_number is not None
+        and (payload_number != 0 or number == 0)
+    )
+
+
+def _transfer_check(conn: sqlite3.Connection, source: GitHubSource, repo: str):
+    """Cache identity for the main listing walk, where a mismatch only skips a row."""
+    canonical: str | None = None
+
+    def transferred(number: int, row: dict) -> bool:
+        nonlocal canonical
+        try:
+            # Legacy imports may explicitly request item zero. Only that
+            # exact row may carry /0, and its owner must still be checked.
+            reported = item_repository(row, legacy_zero=number == 0 and _number_of(row) == 0)
+        except RepoError as exc:
+            raise SyncError(f"ambiguous repository for #{number}: {exc}") from exc
+        if reported is None or reported == repo.lower():
+            return False
+        # A redirected item can keep BOTH its number and its database ID.
+        # Resolve the repository independently, not through the issue URL.
+        lookup = getattr(source, "canonical_repository", None)
+        if callable(lookup):
+            if canonical is None:
+                try:
+                    full = _call_with_rate_retry(lookup)
+                    if not isinstance(full, str):
+                        raise RepoError("missing repository full_name")
+                    canonical = validate_slug(full)
+                except (GitHubError, RepoError) as exc:
+                    raise SyncError(f"repository {repo} could not be identified: {exc}") from exc
+            return reported != canonical
+        # Offline sources may have no repository read. Only an unchanged
+        # number AND an existing matching issues-list ID can support a rename.
+        prior = conn.execute(
+            "SELECT id FROM items WHERE repo = ? AND number = ?", (repo, number)
+        ).fetchone()
+        return not (
+            _number_of(row) == number and prior is not None and prior[0] is not None
+            and strict_int(row.get("id")) == prior[0]
+        )
+
+    return transferred
+
+
+def _confirm_transfer_candidates(
+    conn: sqlite3.Connection,
+    source: GitHubSource,
+    repo: str,
+    candidates: list[tuple[int, dict]],
+    reread: Callable[[list[int]], dict],
+) -> tuple[set[int], dict[int, dict]]:
+    """Confirm ambiguous exact-number redirects between two item reads.
+
+    The caller supplies only the first item reads (R1). One current-repository
+    lookup is made for this batch, followed by a batched R2 read of candidates
+    whose R1 identity still disagrees with that lookup. Torn retries call this
+    helper with one candidate at a time, so every check gets a fresh lookup.
+    """
+    moved: set[int] = set()
+    pending: list[tuple[int, dict, str]] = []
+    lookup = getattr(source, "canonical_repository", None)
+
+    if not callable(lookup):
+        transferred = _transfer_check(conn, source, repo)
+        for number, row in candidates:
+            if transferred(number, row):
+                moved.add(number)
+        return moved, {}
+
+    for number, row in candidates:
+        try:
+            reported = item_repository(
+                row,
+                legacy_zero=number == 0 and _number_of(row) == 0,
+            )
+        except RepoError as exc:
+            raise SyncError(f"ambiguous repository for #{number}: {exc}") from exc
+        if reported is None or reported == repo.lower():
+            continue
+        pending.append((number, row, reported))
+
+    if not pending:
+        return moved, {}
+
+    try:
+        full = _call_with_rate_retry(lookup)
+        if not isinstance(full, str):
+            raise RepoError("missing repository full_name")
+        canonical = validate_slug(full)
+    except Exception as exc:
+        raise SyncError(f"repository {repo} could not be identified: {exc}") from exc
+
+    needs_reread = [candidate for candidate in pending if candidate[2] != canonical]
+    if not needs_reread:
+        return moved, {}
+
+    numbers = sorted({number for number, _row, _reported in needs_reread})
+    try:
+        results = reread(numbers)
+    except Exception as exc:
+        first_number = numbers[0]
+        raise SyncError(
+            f"repository identity for #{first_number} could not be confirmed: {exc}"
+        ) from exc
+    if not isinstance(results, dict):
+        raise SyncError(
+            f"repository identity for #{numbers[0]} could not be confirmed: "
+            "the item reread was not a response map"
+        )
+
+    refreshed: dict[int, dict] = {}
+    for number, _row, reported in needs_reread:
+        entry = results.get(number)
+        row = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
+            entry if isinstance(entry, dict) else None
+        )
+        status = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else None
+        if status is not None and (
+            not isinstance(status, int) or status < 200 or status >= 300
+        ):
+            raise SyncError(
+                f"repository identity for #{number} could not be confirmed: "
+                f"HTTP {status}"
+            )
+        if not isinstance(row, dict):
+            detail = f"HTTP {status}" if status is not None else "no item row"
+            raise SyncError(
+                f"repository identity for #{number} could not be confirmed: {detail}"
+            )
+        if not _is_transfer_candidate(number, row):
+            raise SyncError(
+                f"repository identity for #{number} could not be confirmed: "
+                "the item reread did not provide a valid number"
+            )
+        try:
+            reread_repo = item_repository(
+                row,
+                legacy_zero=number == 0 and _number_of(row) == 0,
+            )
+        except RepoError as exc:
+            raise SyncError(f"ambiguous repository for #{number}: {exc}") from exc
+        if reread_repo == canonical:
+            if _number_of(row) != number:
+                raise SyncError(
+                    f"repository identity for #{number} could not be confirmed: "
+                    "the current-repository item reread returned another number"
+                )
+            refreshed[number] = row
+        elif reread_repo == reported:
+            moved.add(number)
+        else:
+            detail = reread_repo if reread_repo is not None else "missing repository identity"
+            raise SyncError(
+                f"repository identity for #{number} changed during confirmation: "
+                f"R1={reported}, lookup={canonical}, R2={detail}"
+            )
+
+    return moved, refreshed
+
+
+def _mark_transfer(
+    conn: sqlite3.Connection, repo: str, number: int, jsonl_handle: TextIO | None,
+) -> None:
+    """Keep the last local evidence, never the redirected item or its children."""
+    note = "exact-number response belongs to a different repository"
+    stored = conn.execute(
+        "SELECT 1 FROM items WHERE repo = ? AND number = ?", (repo, number)
+    ).fetchone()
+    if stored is not None:
+        # Transfer verdicts share the v16 gone-record commit boundary: an
+        # uncommitted new bundle must not masquerade as a legacy replay record.
+        _gone_token = uuid.uuid4().hex if jsonl_handle is not None else None
+        with _sidecar_write_lock(jsonl_handle):
+            _settle_sidecar_for_handle(conn, jsonl_handle, repo)
+            _gone_offset = None
+            if jsonl_handle is not None:
+                jsonl_handle.seek(0, os.SEEK_END)
+                _gone_offset = jsonl_handle.tell()
+            _write_gone_bundle(
+                jsonl_handle, number, _stored_list_raw(conn, repo, number), note, "transferred",
+                token=_gone_token, owner=_sidecar_owner(conn, repo),
+            )
+            _mark_gone(
+                conn, repo, number, "transferred", note,
+                sidecar_token=_gone_token, sidecar_dir=_sidecar_dir_of(jsonl_handle),
+                sidecar_handle=jsonl_handle, sidecar_offset=_gone_offset,
+            )
+            if jsonl_handle is not None:
+                _acknowledge_sidecar_bundle(jsonl_handle, _gone_token)
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            log_fetch(conn, repo, "item", str(number),
+                      note=f"skipped transferred item: {note}, never stored")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+
 def _targeted_listing(source: GitHubSource):
     """Restart a fallback listing without changing the targeted run's floor."""
     budget = _ReadRetryBudget()
@@ -1525,7 +1744,11 @@ def _numbered_payloads(
     or, when never stored, only leaves a fetch_log note. A source WITHOUT
     `get_issues` (test fakes, replay) falls back to an UNFILTERED listing -
     the stored watermark is ignored, so explicitly requested items older than
-    it are still found - filtered per page to the requested numbers."""
+    it are still found - filtered per page to the requested numbers.
+
+    When an item reports another repository, the current repository lookup
+    follows its first read. Any remaining mismatch is reread in one batch
+    before the shell is yielded; unresolved identity aborts before ingest."""
     getter = getattr(source, "get_issues", None)
     if callable(getter):
         results = _call_with_rate_retry(getter, sorted(wanted), retry_transient=True) or {}
@@ -1544,17 +1767,42 @@ def _numbered_payloads(
             for entry in results.values()
         ):
             _assert_repository_readable(source, repo)
+        candidates: list[tuple[int, dict]] = []
+        for n in sorted(wanted):
+            entry = results.get(n)
+            payload = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
+                entry if isinstance(entry, dict) else None
+            )
+            if _is_transfer_candidate(n, payload):
+                candidates.append((n, payload))
+
+        def reread(numbers: list[int]) -> dict:
+            return _call_with_rate_retry(
+                getter, numbers, retry_transient=True
+            ) or {}
+
+        moved, refreshed = _confirm_transfer_candidates(
+            conn, source, repo, candidates, reread,
+        )
+        for n, payload in refreshed.items():
+            results[n] = (payload, 200)
+
         shells: list[dict] = []
         for n in sorted(wanted):
             entry = results.get(n)
             payload = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
                 entry if isinstance(entry, dict) else None
             )
-            if isinstance(payload, dict) and _number_of(payload) == n:
-                shells.append(payload)
+            if isinstance(payload, dict):
+                if n not in moved and _number_of(payload) == n:
+                    shells.append(payload)
         if shells:
             yield shells
         for n in sorted(wanted):
+            if n in moved:
+                _mark_transfer(conn, repo, n, jsonl_handle)
+                state["target_unavailable"].add(n)
+                continue
             entry = results.get(n)
             payload = entry[0] if isinstance(entry, tuple) and len(entry) > 1 else (
                 entry if isinstance(entry, dict) else None
@@ -1776,6 +2024,10 @@ def _retry_torn_pending(
     stays pending for the next run. A later healthy item's watermark
     advance can therefore never seal a skipped item.
 
+    A mismatched owner is checked against a fresh repository lookup after its
+    item read. If the item still disagrees, one reread must establish either
+    the rename or a stable transfer before the retry obligation can clear.
+
     A number the source now answers 404/410 is NOT still torn — the item
     is gone, and the plan's rule is that a 404 during the refresh follows
     the existing per-item error path (the item is not lost): the
@@ -1794,6 +2046,7 @@ def _retry_torn_pending(
         return 0, False
     ingested = 0
     malformed_seen = False
+    floor_pinned = False
     for n in numbers:
         results = _call_with_rate_retry(getter, [n], retry_transient=True) or {}
         entry = results.get(n)
@@ -1802,6 +2055,21 @@ def _retry_torn_pending(
         )
         status = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else None
         if isinstance(row, dict):
+            moved, refreshed = _confirm_transfer_candidates(
+                conn,
+                source,
+                repo,
+                [(n, row)] if _is_transfer_candidate(n, row) else [],
+                lambda candidates: _call_with_rate_retry(
+                    getter, candidates, retry_transient=True
+                ) or {},
+            )
+            if n in moved:
+                _mark_transfer(conn, repo, n, jsonl_handle)
+                clear_pending(conn, repo, [n], "torn")
+                continue
+            if n in refreshed:
+                row = refreshed[n]
             reason, row_number = _malformed_listing(row)
             if reason is None and row_number != n:
                 reason = f"torn retry response did not identify #{n}"
@@ -1932,6 +2200,12 @@ def _retry_torn_pending(
             and pull_ts > list_ts
         ):
             continue  # still torn: stays pending
+        if not floor_pinned:
+            # This is the first operation in the retry that can advance the
+            # watermark. Pin the original listing floor before its transaction;
+            # an earlier identity failure therefore leaves no new floor behind.
+            _persist_listing_floor(conn, repo, run_floor)
+            floor_pinned = True
         # Sidecar lock before the SQLite transaction (R26 order); held across
         # offset capture, bundle append, commit and the rollback truncate/ack,
         # released exactly once in the except/finally paths below (SC-11).
@@ -1965,6 +2239,7 @@ def _retry_torn_pending(
                 links_incomplete=links_incomplete,
                 pr_commits=pr_commits,
                 advance_watermark=True,
+                legacy_zero=n == 0 and _number_of(row) == 0,
             ))
             # Issue #229 R1: a capped inventory is truncated, so it must persist
             # as incomplete and be re-fetched on resume, never skipped — the
@@ -3110,8 +3385,8 @@ def sync_repo(
             # non-NULL watermark to the floor), and if this run then fails
             # for an unrelated reason the floor must still be there for the
             # next one. It clears on a clean finish like any other run's.
-            # Keep this reset in the same transaction as the pre-listing
-            # coverage pin below.  Committing the reset first would create a
+            # Keep this reset in the same transaction as a pre-listing
+            # coverage marker below (floor or full-sync pending).  Committing the reset first would create a
             # crash window that falsely advertises a clean, from-zero store.
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
@@ -3188,12 +3463,17 @@ def sync_repo(
             # sync that never derived deletions) or fabricate candidates.
             # The from-the-beginning walk subsumes any recovery floor.
             since = None
-        if numbers is None and floor_cols:
+        pending_torn = (
+            pending_numbers(conn, repo, "torn")["torn"] if numbers is None else []
+        )
+        if numbers is None and floor_cols and not pending_torn:
             # Listing items commit independently.  Make the coverage
             # obligation visible *before* opening the iterator, so a reader
             # between an item commit and a later transport failure cannot
             # mistake a partial listing for a completed one.  This survives a
-            # crash; only a clean ordinary listing clears the floor.
+            # crash; only a clean ordinary listing clears the floor. When a
+            # torn retry is owed, its identity check runs first; the retry
+            # pins the floor immediately before its first watermark advance.
             if not force_reset_open:
                 conn.execute("BEGIN IMMEDIATE")
             try:
@@ -3203,9 +3483,13 @@ def sync_repo(
                 conn.rollback()
                 raise
         elif force_reset_open:
-            # Pre-v12 stores cannot carry a floor.  Preserve their existing
-            # compatibility behavior rather than leaving a write transaction
-            # open through the listing.
+            # A deferred floor must not leave the reset looking complete if
+            # the process dies before the later full-sync setup.
+            if since is None:
+                conn.execute(
+                    "UPDATE sync_state SET full_sync_pending = 1 WHERE repo = ?",
+                    (repo,),
+                )
             conn.commit()
         if numbers is not None:
             # Targeted refresh (issue #23): never starts or completes a full
@@ -3311,7 +3595,6 @@ def sync_repo(
         # resolve are refreshed first, through the exact-number seam, so
         # the advancing watermark can never seal them.
         if numbers is None:
-            pending_torn = pending_numbers(conn, repo, "torn")["torn"]
             if pending_torn:
                 added, torn_malformed = _retry_torn_pending(
                     conn, source, repo, pending_torn, include_patches,
@@ -3322,6 +3605,11 @@ def sync_repo(
                 for n in pending_torn:
                     if n in seen_numbers and n not in ingested_numbers:
                         ingested_numbers.add(n)
+                if floor_cols and added == 0:
+                    # The retry made no watermark advance. Any failed identity
+                    # check above therefore left no listing floor to roll back;
+                    # pin now, before the listing iterator can commit rows.
+                    _persist_listing_floor(conn, repo, since)
 
         # Capability probe (issue #23): hydrate the cached field map or run
         # the introspection once per host+gh-version, so a schema drift never
@@ -3368,6 +3656,7 @@ def sync_repo(
         # resolution would burn the refresh budget twice and re-log the
         # same fault — the durable pending set already holds them.
         torn_skipped: set[int] = set()
+        torn_transfer = _transfer_check(conn, source, repo)
         # The updated_at each number was ingested with this run, so a
         # verification pass can skip an unchanged re-delivery (no children
         # re-fetch, no re-ingest) while still re-ingesting a NEWER row and
@@ -3733,8 +4022,8 @@ def sync_repo(
                                 last_number = number
                                 continue
                             refreshed = _resolve_torn_row(source, list_raw, pull_ts)
-                            if refreshed is None:
-                                # The listing never caught up: skip the item,
+                            if refreshed is None or torn_transfer(number, refreshed):
+                                # No usable local refresh: skip the item,
                                 # leave its stored row byte-unchanged, and
                                 # record the durable retry.
                                 torn_skipped.add(number)
@@ -3841,6 +4130,10 @@ def sync_repo(
                                 pr_commits=pr_commits,
                                 advance_watermark=numbers is None,
                                 is_replay=is_replay,
+                                legacy_zero=(
+                                    numbers is not None and 0 in numbers
+                                    and number == 0 and _number_of(list_raw) == 0
+                                ),
                             ))
                             # The note covers the fetch-fallback sections
                             # only. The v10 connection gates (links_*/,
