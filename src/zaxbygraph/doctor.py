@@ -524,6 +524,11 @@ _COPY_TABLES = (
     # not evidence: dropping it would let an adopted corpus forget that the
     # next sync still owes those numbers a retry.
     ("sync_pending", None),
+    # v16 per-item skip memory (issue #229): keyed (repo, number, attempt,
+    # occurrence), so it leads with (repo, number) like the other children and
+    # the drift guard demands it. Rows for the active attempt can preserve its
+    # skip evidence; stale rows are harmless but are pruned at attempt rotation.
+    ("sync_attempt_items", None),
 )
 
 

@@ -323,20 +323,23 @@ class LegacyTablePreservationTests(unittest.TestCase):
                 # set; v5's stamp predates the v7/v8/v9 slots too, so the
                 # tables those migrations introduce are preserved as well —
                 # the version rule, not just the absent-table rule. Both
-                # versions predate v12's `sync_pending` slot — the fixture's
-                # candidate physically carries the current schema's table
-                # (_pair stamps the version, it does not drop v12 DDL), but
-                # the VERSION is what makes it "never had", so its empty
-                # rows stand in both (PR #76 review PRR-042).
+                # versions predate v12's `sync_pending` slot AND v16's
+                # `sync_attempt_items` slot — the fixture's candidate
+                # physically carries the current schema's tables (_pair stamps
+                # the version, it does not drop the v12/v16 DDL), but the
+                # VERSION is what makes them "never had", so their empty rows
+                # stand in both (PR #76 review PRR-042).
                 # `revisions` is excluded: it has its own per-item scoping
                 # (issue #40) and never enters the preserved list.
                 expected = {
-                    9: sorted(set(_V10_TABLES) | {"sync_pending"}),
+                    9: sorted(set(_V10_TABLES) | {"sync_pending",
+                                                  "sync_attempt_items"}),
                     5: sorted((set(_V10_TABLES) | {"assignees",
                                                    "issue_field_values",
                                                    "item_path_refs",
                                                    "item_signatures",
-                                                   "sync_pending"})),
+                                                   "sync_pending",
+                                                   "sync_attempt_items"})),
                 }[version]
                 self.assertEqual(
                     envelope.get("tables_preserved"), expected,
@@ -409,11 +412,12 @@ class LegacyTablePreservationTests(unittest.TestCase):
         # candidate's stamp) is NOT preserved: a genuine v9 candidate that
         # carries the table makes a claim about it, and replace-the-slug
         # honours that claim. Only the tables whose slot the stamp predates
-        # are preserved — which now includes v12's `sync_pending`, whose
-        # empty rows stand rather than being deleted for a repo the
-        # candidate never ran a v12 sync against.
+        # are preserved — which now includes v12's `sync_pending` and v16's
+        # `sync_attempt_items`, whose empty rows stand rather than being
+        # deleted for a repo the candidate never ran a v12/v16 sync against.
         preserved = sorted(
-            set(_V10_TABLES) - {"issue_field_values"} | {"sync_pending"}
+            set(_V10_TABLES) - {"issue_field_values"}
+            | {"sync_pending", "sync_attempt_items"}
         )
         before = {t: _count(store, t) for t in preserved}
         cwd = _prep(root / "cwd")
@@ -487,12 +491,12 @@ class LegacyTablePreservationTests(unittest.TestCase):
                 # v8->v9 backfill populates item_path_refs and the
                 # candidate's own rows are adopted. item_events/pr_commits
                 # have no backfill at all, and a v1 schema never carried
-                # v12's sync_pending either.
+                # v12's sync_pending or v16's sync_attempt_items either.
                 self.assertEqual(
                     envelope.get("tables_preserved"),
                     sorted(("assignees", "issue_field_values",
                             "item_signatures", "item_events", "pr_commits",
-                            "sync_pending")),
+                            "sync_pending", "sync_attempt_items")),
                     f"v{version}: the envelope does not name the preserved"
                     f" tables: {envelope.get('tables_preserved')}")
                 # The candidate's own derived rows landed — the invariant

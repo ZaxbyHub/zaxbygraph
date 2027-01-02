@@ -12,13 +12,13 @@ from zaxbygraph.extract import (
 )
 
 SCHEMA_NAME = "schema.sql"
-SCHEMA_VERSION = "15"
+SCHEMA_VERSION = "16"
 
 #: `PRAGMA user_version` is the authoritative schema state. Databases created
 #: before this framework (v1) carry 0 with the tables already present and are
 #: migrated in place; fresh databases are created at the current shape. The
 #: `meta.schema_version` row is informational only.
-CURRENT_USER_VERSION = 15
+CURRENT_USER_VERSION = 16
 
 #: Feature gates compare against the slot that INTRODUCED a capability, never
 #: against CURRENT_USER_VERSION: a read-only store several slots behind must
@@ -360,6 +360,10 @@ _LOSER_CHILD_TABLES = (
     # the loser's obligation, so they go with it — leaving them would attach
     # another item's retry debt to the winner's number.
     "sync_pending",
+    # v16's per-item skip memory (issue #229): a loser's attempt rows are the
+    # loser's skip evidence, so they go with it — leaving them would let a
+    # later attempt skip an item the winner never completed.
+    "sync_attempt_items",
 )
 
 
@@ -734,6 +738,13 @@ _FOLD_TABLES = (
     # so the fold collapses it like every other number-scoped child.
     ("sync_pending",
      "ON CONFLICT(repo, number, reason) DO NOTHING",
+     "rowid"),
+    # v16's per-item skip memory (issue #229): the same (repo, number,
+     # attempt, occurrence) observation recorded under two casings of one
+     # repo is ONE skip fact, so the fold collapses it like every other
+     # number-scoped child. The conflict clause matches the primary key.
+    ("sync_attempt_items",
+     "ON CONFLICT(repo, number, attempt, occurrence) DO NOTHING",
      "rowid"),
 )
 
@@ -2204,6 +2215,39 @@ def migrate_v14_to_v15(conn: sqlite3.Connection) -> None:
     )
 
 
+def migrate_v15_to_v16(conn: sqlite3.Connection) -> None:
+    """v16 (issue #229): the durable per-item skip memory of a full sync.
+
+    Adds sync_state.full_sync_attempt (the attempt id whose per-item skip
+    memory sync_attempt_items carries), sync_pending.torn_occurrence (the
+    delivery ordinal a torn observation tore at, so the torn retry records at
+    that ordinal), and the sync_attempt_items table itself. All three are
+    guarded so an interrupted upgrade or a store that already carries them is
+    a no-op, and the column order matches schema.sql's declared order."""
+    state_cols = {row[1] for row in conn.execute("PRAGMA table_info(sync_state)")}
+    if "full_sync_attempt" not in state_cols:
+        conn.execute("ALTER TABLE sync_state ADD COLUMN full_sync_attempt TEXT")
+    pending_cols = {row[1] for row in conn.execute("PRAGMA table_info(sync_pending)")}
+    if "torn_occurrence" not in pending_cols:
+        conn.execute("ALTER TABLE sync_pending ADD COLUMN torn_occurrence INTEGER")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sync_attempt_items (
+            repo TEXT NOT NULL,
+            number INTEGER NOT NULL,
+            attempt TEXT NOT NULL,
+            occurrence INTEGER NOT NULL,
+            updated_at TEXT,
+            details_complete INTEGER NOT NULL DEFAULT 0,
+            bulk_children INTEGER NOT NULL DEFAULT 0,
+            include_patches INTEGER NOT NULL DEFAULT 0,
+            fetched_at TEXT NOT NULL,
+            PRIMARY KEY (repo, number, attempt, occurrence)
+        )
+        """
+    )
+
+
 #: Forward-only, ordered. Each entry runs in its own transaction that ends by
 #: stamping `PRAGMA user_version` (the pragma is transactional).
 MIGRATIONS = [
@@ -2221,6 +2265,7 @@ MIGRATIONS = [
     (13, migrate_v12_to_v13),
     (14, migrate_v13_to_v14),
     (15, migrate_v14_to_v15),
+    (16, migrate_v15_to_v16),
 ]
 
 
@@ -2246,6 +2291,7 @@ _TABLE_INTRODUCED_VERSION = {
     "change_repos": 13,
     "change_events": 13,
     "inventory_epoch": 14,
+    "sync_attempt_items": 16,
 }
 
 

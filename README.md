@@ -459,6 +459,22 @@ evidence) are gated: withheld from the default ranking
 (`ranked: false` under `--include-gated`), never enter stage 2, and are
 excluded from bundle pools by default (the bundle command's in-pool
 blocker relaxation can admit blocked-only rows, flagged `gate_relaxed`).
+
+A known open local blocker holds an issue. When GitHub reports more open
+blockers than the known open IDs account for, `triage` and `bundle` also
+check for foreign or missing targets and gaps in the reported totals.
+An unresolved open dependency keeps the issue out of a bundle even if all
+known open blockers are in its pool. A stale count alone does not reopen
+a fully accounted set of closed local blockers. In the decision view,
+`blocking.open_items` lists only known open local IDs. When the edge data
+is partial, `blocking.unresolved` explains the excess reported count.
+For that result, `blocking.count` includes the unresolved excess and
+`blocking.source` is `dependencies_blocked_by`. No foreign issue is
+looked up or treated as a local issue. Malformed or negative
+dependency counts are unavailable. For older stores, the reader also checks
+counts against the original listing summary when the item still contains it.
+An omitted summary preserves prior counts. Known open blockers still apply.
+
 The payload reports the gated block `{count, by_gate, numbers}` for every
 gated open issue. Order is `total_score DESC, number ASC`; `triage_asof`
 (the store's latest sync stamp, or the explicit `--as-of T` instant)
@@ -798,7 +814,7 @@ zaxbygraph sync --repo OWNER/REPO [--force] [--numbers N,M] [--include-patches] 
 | `--force` | Ignore the watermark and do a full pull. Needed when you suspect updates that did not bump `updated_at` (review-only changes), and required to backfill patches after a no-patch sync. |
 | `--numbers N,M` | Refresh exactly these items (GraphQL source: through the bulk children path; `--source rest` fetches each item's children per item over REST). Each token must be a canonical issue number: ASCII digits only (a sign, an underscore, or a non-ASCII digit is refused), at least `1` (issue numbers start at 1), and leading zeros are accepted and normalized (`007` means 7); an oversized digit run is refused the same way rather than raising. The watermark and freshness stamps are untouched, the deletion oracle never runs, and the run never completes a full sync: a store that has never had one stays marked pending, so a numbers-only corpus reads incomplete. A targeted run cannot clear an active ordinary-listing recovery floor, and one that ingests nothing leaves a previous `last_error` standing. A number that 404/410s marks that stored item `deleted` (recorded in the sidecar); a never-stored missing number only leaves a `fetch_log` note. Cannot be combined with `--force`. |
 | `--include-patches` | Store unified diffs in `pr_files.patch`. A fresh store starts without patches — they dominate the database size — but a store that has stored patches keeps storing them on later runs (the recorded flag is inherited, and there is no `--no-patches`; disclosed in the PR body). |
-| `--jsonl [DIR]` | Also append one `item_bundle` record per ingested item to `DIR/events.jsonl` (default: a `jsonl/` directory beside the database). Each record is an envelope `{"resource": "item_bundle", "payload": {...}}` whose payload carries `number`, `item`, `pull`, every child section, the timeline, `children_complete` (the exact per-section completeness map the ingest saw, since schema v8), and `gone`/`gone_status` (present on every bundle; `gone: true` marks a recorded deletion, with `gone_note` carrying the exact deletion reason). Every deletion shape is recorded — first-sighting 404/410, an already-stored item that later disappears, the deletion oracle, and targeted refreshes. **Do not deduplicate bundles by `(number, item.updated_at)`**: that pair is not unique — a resumed sync may duplicate lines (collapse only *adjacent* byte-identical records for a number), and distinct same-timestamp observations are real history that LAST-WINS would silently discard. Replay (`JsonlReplaySource`, in the repository's `tests/replay.py`, not part of the installed package) treats bundles as ordered observations, keeps nonconsecutive repeats, serves each version with its own children, applies `children_complete` verbatim, and fails pre-v8 bundles (no `children_complete` key) closed so replay never fabricates deletion evidence the original run did not observe. Replay does not support `--include-patches` replays. The format replaced the pre-0.4.x per-resource records — pre-upgrade `events.jsonl` files contain no bundles and cannot be replayed (start a fresh sidecar file). The file records include patch bodies only when patch capture is enabled. Releases are appended as separate `release` records. |
+| `--jsonl [DIR]` | Also append one `item_bundle` record per ingested item to `DIR/events.jsonl` (default: a `jsonl/` directory beside the database). Each record is an envelope `{"resource": "item_bundle", "payload": {...}}` whose payload carries `number`, `item`, `pull`, every child section, the timeline, `children_complete` (the exact per-section completeness map the ingest saw, since schema v8), and `gone`/`gone_status` (present on every bundle; `gone: true` marks a recorded deletion, with `gone_note` carrying the exact deletion reason). Every deletion shape is recorded — first-sighting 404/410, an already-stored item that later disappears, the deletion oracle, and targeted refreshes. **Do not deduplicate bundles by `(number, item.updated_at)`**: that pair is not unique — a resumed sync may duplicate lines (the reference replay collapses only adjacent records of the same number whose payloads are identical apart from the per-bundle `token` — never by `(number, updated_at)` alone), and distinct same-timestamp observations are real history that LAST-WINS would silently discard. Replay (`JsonlReplaySource`, in the repository's `tests/replay.py`, not part of the installed package) treats bundles as ordered observations, keeps nonconsecutive repeats, serves each version with its own children, applies `children_complete` verbatim, and fails pre-v8 bundles (no `children_complete` key) closed so replay never fabricates deletion evidence the original run did not observe. Replay does not support `--include-patches` replays. The format replaced the pre-0.4.x per-resource records — pre-upgrade `events.jsonl` files contain no bundles and cannot be replayed (start a fresh sidecar file). The file records include patch bodies only when patch capture is enabled. Item bundles carry an `owner` and `token`; `item_bundle_commit` acknowledges a token only after its database transaction commits. Replay rejects unacknowledged bundles and never settles them. Keep the same `--jsonl` directory when resuming, or use `--force` with a fresh one. If `events.jsonl.recovery` exists, sync and replay stop; delete that marker file to clear the recorded truncation-recovery obligation after you have repaired the sidecar. Releases are commit-bound snapshots, not per-record appends: each ordinary full release replacement appends ONE `release_bundle` record (`{"resource": "release_bundle", "payload": {"token", "owner", "releases": [...]}}`) under the sidecar write lock, binds its commit token in the same SQLite transaction as the releases, and appends a post-commit `release_bundle_commit` acknowledgement. An EMPTY replacement is recorded too, because a deletion is something replay must reproduce. Replay applies a snapshot only once its token is acknowledged and replaces the release set per acknowledged snapshot; an unacknowledged snapshot is refused rather than replayed as stale, and settlement re-acknowledges a committed tail on the next sync settlement. Pre-0.4.x `release` records are legacy and still accepted by replay. Durability boundary: appends are flushed but not `fsync`ed, so the sidecar survives a process exit but not an OS power loss; the SQLite database is the authoritative record and the sidecar is a derived, replayable recording. |
 
 Sync is sequential and resumable. With the default `graphql` source, cost is
 roughly one listing call per 100 items plus one bulk-children query per up
@@ -1159,6 +1175,13 @@ The query agents used to hand-write against `pr_files`: for each unordered
 pair of the given numbers, the file paths both PRs touch (`data.pairs[].shared`,
 sorted; `[]` for disjoint pairs). The collision check before stacking PRs,
 productized so nobody has to guess the join (issue #7).
+
+Both `overlap` and the open-PR collision check in `bundle` include a renamed
+file’s current and stored former paths. A rename with no usable former path
+still contributes its current path. In that case `data.unknown_rename_origins`
+counts affected files across the selected PRs for `overlap` or all scanned
+open PRs for `bundle`. The same path renamed in two PRs counts twice. Repeating
+a PR number does not increase the count. Complete answers omit the field.
 
 ### `file-history` — which PRs touched a path
 

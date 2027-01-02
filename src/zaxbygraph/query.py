@@ -2975,12 +2975,30 @@ def _require_item(conn: sqlite3.Connection, number: int, repo: str | None) -> No
         raise LookupError(f"item #{number} not found")
 
 
+def _collision_file_columns(conn: sqlite3.Connection) -> str:
+    """The two collision queries share the same pre-v15 read fallback."""
+    previous = "pf.previous_path" if has_previous_path(conn) else "NULL AS previous_path"
+    return f"pf.path, pf.status, {previous}"
+
+
+def _collision_paths(row: sqlite3.Row) -> tuple[tuple[str, ...], bool]:
+    """Return paths touched by this file and whether its rename origin is missing."""
+    path = row["path"]
+    if row["status"] != "renamed":
+        return (path,), False
+    previous = row["previous_path"]
+    if not isinstance(previous, str) or not previous.strip() or previous == path:
+        return (path,), True
+    return (path, previous), False
+
+
 def pr_overlap(conn: sqlite3.Connection, numbers, repo: str | None = None) -> dict:
     """Shared file paths for each unordered pair of the given items.
 
     One pair entry per i<j combination of the caller's number list, in the
     caller's order; "shared" is the sorted intersection of the two items'
-    pr_files paths ([] for disjoint pairs). Numbers naming no stored item
+    current and known former paths ([] for disjoint pairs). Missing rename
+    origins are counted once per PR file. Numbers naming no stored item
     raise LookupError; an existing issue simply contributes an empty file
     set."""
     numbers = [int(n) for n in numbers]
@@ -2989,25 +3007,29 @@ def pr_overlap(conn: sqlite3.Connection, numbers, repo: str | None = None) -> di
     numbers = list(dict.fromkeys(numbers))
     repo = _fold_repo(repo)
     paths: dict[int, set[str]] = {}
+    unknown_origins = 0
+    columns = _collision_file_columns(conn)
     for n in numbers:
-        if n in paths:
-            continue
         _require_item(conn, n, repo)
+        sql = f"SELECT {columns} FROM pr_files pf WHERE pf.number = ?"
+        params = (n,)
         if repo:
-            rows = conn.execute(
-                "SELECT path FROM pr_files WHERE repo = ? AND number = ?", (repo, n)
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT path FROM pr_files WHERE number = ?", (n,)
-            ).fetchall()
-        paths[n] = {r["path"] for r in rows}
+            sql += " AND pf.repo = ?"
+            params = (n, repo)
+        paths[n] = set()
+        for row in conn.execute(sql, params):
+            touched, unknown = _collision_paths(row)
+            paths[n].update(touched)
+            unknown_origins += unknown
     pairs = []
     for i in range(len(numbers)):
         for j in range(i + 1, len(numbers)):
             a, b = numbers[i], numbers[j]
             pairs.append({"a": a, "b": b, "shared": sorted(paths[a] & paths[b])})
-    return {"pairs": pairs}
+    result = {"pairs": pairs}
+    if unknown_origins:
+        result["unknown_rename_origins"] = unknown_origins
+    return result
 
 
 class UnknownFilePathError(Exception):
