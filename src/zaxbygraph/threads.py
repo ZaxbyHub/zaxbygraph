@@ -46,7 +46,9 @@ class ThreadReadError(Exception):
 
 
 class _ResponseTooLarge(ThreadReadError):
-    pass
+    def __init__(self, *, page_limit_exceeded: bool = False) -> None:
+        super().__init__()
+        self.page_limit_exceeded = page_limit_exceeded
 
 
 def _find_gh_executable() -> str:
@@ -103,6 +105,7 @@ def _pipe_reader(fd: int) -> Callable[[int], bytes]:
 def _request_bytes(request: bytes, host: str, allowance: int, timeout: float) -> bytes:
     done = threading.Event()
     output = bytearray()
+    observed = 0
     failures: list[Exception] = []
     try:
         reader, writer = os.pipe()
@@ -110,6 +113,7 @@ def _request_bytes(request: bytes, host: str, allowance: int, timeout: float) ->
         raise ThreadReadError() from None
 
     def drain() -> None:
+        nonlocal observed
         try:
             read = _pipe_reader(reader)
             overflow = False
@@ -118,14 +122,16 @@ def _request_bytes(request: bytes, host: str, allowance: int, timeout: float) ->
                 # Keep consuming after the retained prefix is full. Closing
                 # the read end here can break a successful provider that is
                 # still writing its response. Once the provider is done, stop
-                # promptly even if a descendant still holds the pipe open.
-                if overflow and finished:
+                # after classifying the page cap even if a descendant still
+                # holds the pipe open. The observed counter saturates at cap+1.
+                if overflow and finished and observed > _PAGE_BYTES:
                     return
                 chunk = read(
                     min(65536, max(1, allowance + 1 - len(output)))
                     if not overflow else 65536
                 )
                 if chunk:
+                    observed = min(_PAGE_BYTES + 1, observed + len(chunk))
                     if overflow or len(output) + len(chunk) > allowance:
                         keep = max(0, allowance + 1 - len(output))
                         if keep:
@@ -192,18 +198,22 @@ def _request_bytes(request: bytes, host: str, allowance: int, timeout: float) ->
         )
     if proc.returncode != 0:
         raise ThreadReadError()
+    if observed > _PAGE_BYTES:
+        raise _ResponseTooLarge(page_limit_exceeded=True)
     if len(output) > allowance:
         raise _ResponseTooLarge()
     inline = proc.stdout
     if inline is not None:
         if output or not isinstance(inline, (str, bytes)):
             raise ThreadReadError()
-        if len(inline) > allowance:
-            raise _ResponseTooLarge()
+        if len(inline) > _PAGE_BYTES:
+            raise _ResponseTooLarge(page_limit_exceeded=True)
         try:
             data = inline.encode("utf-8") if isinstance(inline, str) else inline
         except UnicodeError:
             raise ThreadReadError() from None
+        if len(data) > _PAGE_BYTES:
+            raise _ResponseTooLarge(page_limit_exceeded=True)
         if len(data) > allowance:
             raise _ResponseTooLarge()
         return data
@@ -272,8 +282,8 @@ def read_threads(repo: str, number: int, host: str) -> dict:
         }}).encode("utf-8")
         try:
             raw = _request_bytes(request, host, allowance, remaining)
-        except _ResponseTooLarge:
-            if head is None or allowance == _PAGE_BYTES:
+        except _ResponseTooLarge as exc:
+            if head is None or allowance == _PAGE_BYTES or exc.page_limit_exceeded:
                 raise
             incomplete = True
             break

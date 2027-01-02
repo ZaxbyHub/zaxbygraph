@@ -362,7 +362,7 @@ class CoverageTests(unittest.TestCase):
             returncodes.append(returncode)
             return subprocess.CompletedProcess(args, returncode)
 
-        with patch.object(threads, "_PAGE_BYTES", len(first) + 1), patch.object(
+        with patch.object(threads, "_PAGE_BYTES", max(len(first), overflow_size + 4096) + 1), patch.object(
             threads, "_TOTAL_BYTES", len(first) + remaining
         ), patch.object(threads, "_pipe_reader", side_effect=observed_reader), patch.object(
             threads.os, "close", side_effect=observed_close
