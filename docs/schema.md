@@ -1,4 +1,4 @@
-# Schema reference (schema version 15, `PRAGMA user_version` = 15)
+# Schema reference (schema version 16, `PRAGMA user_version` = 16)
 
 Canonical column reference for `zaxbygraph sql`. Everything here was read from a
 live database with `PRAGMA table_info`; if you change `src/zaxbygraph/schema.sql`,
@@ -337,11 +337,12 @@ Two boundaries:
 - **REST syncs see no timeline.** `--source rest` captures no timeline events
   and no closing references — both ride the GraphQL page query only — so a
   REST-only sync writes no `closes`/`cross_referenced` edges (keyword edges
-  still derive from bodies). Conversely, a GraphQL-degraded re-ingest can
-  never retract timeline- or closing-ref-backed edges once written: the
-  delete-owned pass exempts `source NOT IN ('timeline','closing_ref')` on
-  every re-ingest, `--force` included — and a `--force` run with a GraphQL
-  source re-fetches these edges and refreshes them via upsert. Recovery for a
+  still derive from text). A degraded re-ingest preserves GitHub-reported
+  facts. The ordinary delete-owned pass excludes `timeline`, `closing_ref`
+  and `link` on every re-ingest, including `--force`. A complete, well-formed
+  connection refresh can retract its own stale `link` rows. An incomplete
+  connection can only add evidence. Timeline and closing-reference facts
+  survive re-ingest and refresh by upsert. Recovery for a
   genuinely stale row is manual SQL against the database file (e.g. the
   `sqlite3` CLI); the `sql` **subcommand** is read-only by design and is
   never a write path.
@@ -490,12 +491,13 @@ deletion. The mechanism that does close it:
   candidates (absence needs complete listing evidence). On a pre-v12 store
   the floor cannot be persisted, so the run aborts after recording rather
   than letting the advancing watermark seal the skip.
-- **the next run re-drains from the earlier of the floor and the
-  watermark**, and a clean, skip-free finish clears the floor. A `NULL` floor
-  with the flag set is a full run's floor (re-drain from the
-  beginning), and a `NULL` watermark is never raised to a non-NULL
-  floor — from-the-beginning already subsumes it, which is what
-  keeps `--force` a real from-scratch read.
+- **when `full_sync_pending` is clear, the next ordinary listing re-drains
+  from the earlier of the floor and watermark**, and a clean, skip-free finish
+  clears the floor. When `full_sync_pending` is set, the listing starts from
+  the beginning regardless of the floor, including for debt left by incremental
+  work. A `NULL` floor with `listing_floor_active = 1` means a full run.
+  A `NULL` watermark is never raised to a non-`NULL` floor. A full run
+  already covers that window, which keeps `--force` a from-scratch read.
 - **a per-item skip is retried from `sync_pending`, never from the
   watermark**: a torn row is skipped (never stored as a mixture),
   and a later healthy item's watermark advance cannot seal it,
@@ -589,6 +591,16 @@ Write rules:
   coverage reports `revision_rows`/`revision_bytes` as `NULL` on pre-v8
   stores and honest zeros on an empty v8 store; `item --history` /
   `--as-of` degrade with an explicit note rather than fabricating history.
+- **State at T.** Item reads undo later dated closures and merges. A merge
+  after T also clears the displayed merge actor and commit. The answer's
+  `as_of_basis` names current-only fields and explains why a reopening that
+  erased the earlier closure cannot be reconstructed from the dates.
+- **Filtered history.** With `--no-bots`, an edited child must match a
+  retained live comment (kind and GitHub ID) or review (ID). A live row
+  whose author is null is retained. Missing live children contribute no
+  text. `deleted_histories_omitted` counts their distinct identities across
+  history, or only those with a matching window at T. This is independent
+  of `bots_omitted`, which counts filtered live rows.
 
 
 ## item_path_refs
@@ -628,6 +640,14 @@ Replaced only when the commits section was fetched complete. The derived
 `commit <sha> closing keyword`) re-derive from these RETAINED rows on every
 ingest, so a REST or overflowed re-ingest never retracts them.
 
+`meta` may also hold commit-bound JSONL sidecar tokens. Keys beginning with
+`sidecar_` embed the resolved sidecar directory path and stay local to the
+store: corpus exports and published snapshots omit them. If
+`events.jsonl.recovery` exists, settlement and replay refuse the sidecar until
+an operator repairs the recording and deletes that marker file. Sidecar appends
+are flushed but not `fsync`ed: the recording survives a process exit but not an
+OS power loss, and the SQLite database is the authoritative record.
+
 ## sync_state
 
 One row per repo. What `zaxbygraph status` reads.
@@ -638,17 +658,18 @@ One row per repo. What `zaxbygraph status` reads.
 | `issues_since` | TEXT | The watermark. Passed back to GitHub verbatim. |
 | `last_full_sync_at` | TEXT | |
 | `last_incr_sync_at` | TEXT | |
-| `last_error` | TEXT | Last failure message, or `NULL`. Non-null means the last sync did not fully discharge its obligations — it stopped early, or a pending retry it attempted failed — and re-running will resume. |
+| `last_error` | TEXT | Last failure message, or `NULL`. Non-null means the last sync did not fully discharge its obligations — it stopped early, or a pending retry it attempted failed — and re-running `sync` retries the work. When `full_sync_pending = 1`, the next ordinary listing starts at the beginning, including for debt from incremental work. Otherwise, an active listing floor re-drains from the earlier of that floor and `issues_since`. |
 | `item_count` | INTEGER | |
 | `comment_count` | INTEGER | |
 | `edge_count` | INTEGER | |
 | `include_patches` | INTEGER | `1` if patches were stored, so a later run can tell a genuine no-patch state from a not-yet-backfilled one. |
 | `fetch_source` | TEXT | v11. The fetch source this store's profile deliberately uses — `graphql` or `rest` — stamped at listing-sync start whenever a run EXPLICITLY stated a source (`--source`, or the `--max-age` refresh honoring the stored value); a run that did not state one (a plain `sync`, a targeted `--numbers` run without `--source`, the MCP surface) never rewrites the stamp, so a store deliberately kept on `--source rest` stays rest until the operator says otherwise. `NULL` on pre-v11 stores or where never recorded, which every reader treats as the documented graphql default. The `--max-age` refresh re-reads it under the sync lock and re-stamps the concrete value it honored; a mid-run GraphQL→REST degradation is a transient fact of one run and never rewrites the stamp. Consolidation adopts a post-v11 candidate's value with its sync_state row; a pre-v11 candidate leaves the column NULL. |
-| `full_sync_pending` | INTEGER | `1` while a full sync has been started but not completed by any clean run, AND whenever any open obligation exists — a `sync_pending` row (torn or deletion, including a torn debt from an incremental run) or a malformed listing row: the sync skipped a listing row it could not parse (issue #88); also set by a targeted `sync --numbers` run against a store that has never completed a full sync, so a numbers-only corpus reads incomplete. `status` derives `complete` only when `full_sync_pending = 0`, `last_error IS NULL`, **and** `listing_floor_active = 0` (when that v12 column exists) per repo. |
+| `full_sync_pending` | INTEGER | `1` while a full sync has been started but not completed by any clean run, AND whenever any open obligation exists — a `sync_pending` row (torn or deletion, including a torn debt from an incremental run) or a malformed listing row: the sync skipped a listing row it could not parse (issue #88); also set by a targeted `sync --numbers` run against a store that has never completed a full sync, so a numbers-only corpus reads incomplete. `status` derives `complete` only when `full_sync_pending = 0`, `last_error IS NULL`, **and** `listing_floor_active = 0` (when that v12 column exists) per repo. When `full_sync_pending` is `1`, the next ordinary listing starts at the beginning, including when the obligation came from incremental work. |
 | `rate_limit_remaining` | INTEGER | `0` when the last clean run observed its budget at the floor (it slept a window through, or proceeded with the floor already reached); `NULL` when the run saw no rate limit. The reset instant is in `rate_limit_reset_at`. |
 | `rate_limit_reset_at` | TEXT | When that window resets (verbatim from the source); `NULL` when the run saw no rate limit. |
-| `listing_floor` | TEXT | v12. The window an ordinary listing must re-drain: it is activated atomically **before** its iterator can commit an item, then remains after any ordinary-run failure or crash (including transport, child-fetch, non-quiescence, or malformed-listing faults). The next listing uses the earlier of this and `issues_since`; this run-start floor deliberately takes precedence over a later malformed-row timestamp, so recovery may replay a broader window. `NULL` **with** `listing_floor_active = 1` is a full run's floor — re-drain from the beginning, which subsumes any timestamp. While active, the store is incomplete even if `last_error` has not yet been recorded; strict export and snapshot publishing refuse it. Cleared only by the next clean, SKIP-FREE **non-targeted** finish (`sync --numbers` never re-drains the listing, so it never clears the floor). The floor tracks LISTING completeness (quiescence plus parseable rows), so an item-level `sync_pending` obligation that outlives the same finish is retried through its own seam and does not keep the floor standing — and folded by `doctor --consolidate` (earliest of the store's and the candidate's). |
-| `listing_floor_active` | INTEGER | v12. `1` from the start of every ordinary non-targeted sync until its clean, SKIP-FREE finish; it therefore remains `1` after any ordinary-run failure or crash (including transport, child-fetch, non-quiescence, or malformed-listing faults). The next non-targeted run raises a stale watermark to the floor (a targeted refresh never moves the watermark at all, never clears the floor, and cannot clear `last_error` while the flag is set); a `NULL` watermark is never narrowed by it (from-the-beginning already covers the floor's window), so `--force` still re-reads everything. |
+| `listing_floor` | TEXT | v12. The window an ordinary listing must re-drain: it is activated atomically **before** its iterator can commit an item, then remains after any ordinary-run failure or crash (including transport, child-fetch, non-quiescence, or malformed-listing faults). When `full_sync_pending` is `0`, the next ordinary listing uses the earlier of this and `issues_since`. When `full_sync_pending` is `1`, it starts from the beginning regardless of this floor. This run-start floor deliberately takes precedence over a later malformed-row timestamp, so recovery may replay a broader window. `NULL` **with** `listing_floor_active = 1` is a full run's floor — re-drain from the beginning, which subsumes any timestamp. While active, the store is incomplete even if `last_error` has not yet been recorded; strict export and snapshot publishing refuse it. Cleared only by the next clean, SKIP-FREE **non-targeted** finish (`sync --numbers` never re-drains the listing, so it never clears the floor). The floor tracks LISTING completeness (quiescence plus parseable rows), so an item-level `sync_pending` obligation that outlives the same finish is retried through its own seam and does not keep the floor standing — and folded by `doctor --consolidate` (earliest of the store's and the candidate's). |
+| `listing_floor_active` | INTEGER | v12. `1` from the start of every ordinary non-targeted sync until its clean, SKIP-FREE finish; it therefore remains `1` after any ordinary-run failure or crash (including transport, child-fetch, non-quiescence, or malformed-listing faults). When `full_sync_pending` is `0`, the next non-targeted run starts at the earlier of the active floor and `issues_since`. When `full_sync_pending` is `1`, it starts from the beginning regardless of the floor. A targeted refresh never moves the watermark, never clears the floor, and cannot clear `last_error` while the floor is active. A `NULL` watermark is never narrowed by the floor because from-the-beginning already covers its window, so `--force` still re-reads everything. |
+| `full_sync_attempt` | TEXT | v16 (issue #229). The attempt id whose per-item skip memory `sync_attempt_items` carries. Rotated to a fresh id on a fresh full-sync start and on `--force`; a resumed full sync KEEPS it (generating one if absent) so its skip memory keeps its identity. Cleared only by a clean, obligation-free finish. `NULL` on a pre-v16 store or before the first full sync; a run with no attempt writes no skip rows and never skips. |
 
 The three counts are recomputed when a sync run finishes (and by
 `doctor --consolidate` and the schema migrations), not per ingested item:
@@ -661,7 +682,7 @@ can disagree with its live `counts[]` for the same reason.
 
 ### Schema versions and migrations
 
-`PRAGMA user_version` is the authoritative schema state (currently `14`). The
+`PRAGMA user_version` is the authoritative schema state (currently `16`). The
 `meta.schema_version` row is informational only. `init_schema` (which runs
 the migration chain) executes only on a WRITABLE open: a `sync`, an
 MCP-triggered sync, or `doctor --consolidate` (adoption migrates its temp
@@ -888,9 +909,14 @@ Two rules that queries and any future ingest code must respect:
   item on the next run, which is harmless because ingest is idempotent — and it
   is the reason no update can fall into a one-second gap.
 
-Each item is ingested in a single `BEGIN IMMEDIATE` transaction that includes
-its own watermark bump, so an interrupted sync leaves the watermark at the last
-**fully committed** item and is resumable.
+In a listing sync, each ingested item and its own watermark update commit
+together in one `BEGIN IMMEDIATE` transaction. A later item can advance the
+watermark past a skipped item. The next ordinary sync retries numbers recorded
+in `sync_pending`. Targeted `sync --numbers` never advances the watermark.
+
+If `full_sync_pending` is set, the next ordinary listing starts from the
+beginning, even for debt from incremental work. Otherwise, an active listing
+floor makes the listing start at the earlier of the floor and watermark.
 
 ## sync_pending
 
@@ -908,6 +934,14 @@ the durable retry set, keyed `(repo, number, reason)`.
  (issue #66); it never moves (`ON CONFLICT DO NOTHING`), so a row pending
  for weeks says so. NULL only on a row written by an intermediate build of
  this unreleased slot — `init_schema` converges that shape on open. |
+| `torn_occurrence` | INTEGER | v16 (issue #229). For a `torn` obligation,
+ the delivery ordinal the observation tore at. The torn retry upserts its
+ `sync_attempt_items` row at THIS ordinal, so a later tear never overwrites
+ an earlier observation's row and the next walk's matching delivery skips
+ it. NULL means "ordinal unknown" (a pre-v16 pending row or a tear that
+ predated the column): the retry then records at occurrence 0, a reserved
+ ordinal no listing delivery consults, so the item is re-fetched rather than
+ wrongly skipped. |
 
 Written **before** the unresolved work is attempted, so any raise
 leaves every number pending for the next run; a clean run of *other*
@@ -931,6 +965,31 @@ keeps the incomplete marker too (PR #76 review). `doctor --consolidate`
 keeps the store's open rows (unioning the candidate's in) and re-imposes
 the marker, so an adopted corpus keeps the
 debts it owes.
+
+## sync_attempt_items
+
+One row per observation OCCURRENCE of a full sync's per-item skip memory
+(v16, issue #229), keyed `(repo, number, attempt, occurrence)`. A resumed
+full sync (`full_sync_pending = 1`, `numbers = None`) reads it to skip the
+detail fetch of an item the SAME attempt already completed with complete
+details, while the deletion oracle still sees the complete listing.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `repo` | TEXT | Folded slug, like every other table. |
+| `number` | INTEGER | The item. |
+| `attempt` | TEXT | The `sync_state.full_sync_attempt` id that produced the observation. |
+| `occurrence` | INTEGER | The delivery ordinal of that observation within the attempt, so two observations of one number (same `updated_at`, different children) are judged by their OWN row. Out-of-band targeted (`--numbers`) ingests write the reserved occurrence 0, which no listing delivery consults. |
+| `updated_at` | TEXT | The listing row's `updated_at` the details were fetched at; a changed value forces a re-fetch. |
+| `details_complete` | INTEGER | `1` when the attempt fetched the item's details completely. A plain-REST item's per-item-fetch provenance counts complete; only a genuine source-flagged truncation, partial observation, or non-REST degradation keeps it `0` (never skipped). |
+| `bulk_children` | INTEGER | `1` when the observation's children came from the bulk children call; a changed profile re-fetches. |
+| `include_patches` | INTEGER | The producing run's patch profile; a changed profile re-fetches. |
+| `fetched_at` | TEXT | When the row was written. |
+
+A NULL `full_sync_attempt` writes no row (so nothing is ever skipped). The
+table is a collision-loser child and a fold table like `sync_pending`, so
+`doctor --consolidate` adopts and folds it with the rest of the corpus. A
+pre-v16 store has no table and keeps current behavior (no skip).
 
 ## fetch_log
 
@@ -1196,8 +1255,9 @@ never-stored invariants as their #29 siblings. Every result carries
   never shares a connection factory with the tier.
 - No new relations: derived pairs never enter `edges` (whose rows remain
   EXTRACTED, GitHub-reported facts only), and the feature needs no schema
-  migration. None of the seven commands is on the MCP surface yet — that
-  surfacing of all seven is issue #32's lane.
+  migration. MCP exposes `similar` as `similar_items` and provides `triage`,
+  `bundle` and `brief`. The CLI also offers `explain`, `coupling` and `eval`,
+  which have no dedicated MCP tool.
 - Raw path strings in `item_path_refs` are resolved at read time against a
   vocabulary built from merged-PR `pr_files` paths (minus `removed`), by
   exact or unique-suffix match in either direction; unresolved mentions

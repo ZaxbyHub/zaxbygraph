@@ -48,9 +48,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 from zaxbygraph import claims as _claims
-from zaxbygraph.extract import _MAX_REF_DIGITS
+from zaxbygraph.extract import (
+    _MAX_REF_DIGITS, reconcile_dependency_counts, stored_item_payload,
+)
 from zaxbygraph.packet_budget import json_chars, stamp_omissions
-from zaxbygraph.query import _clamp_limit
+from zaxbygraph.query import (
+    _clamp_limit,
+    _collision_file_columns,
+    _collision_paths,
+    _read_snapshot,
+    issue_statuses,
+)
 from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, snapshot_read
 
 #: Default per-signal weights. Overrides live in ``[derive]`` tables of
@@ -840,40 +848,45 @@ def _pair_components_reference(a: _ItemData, b: _ItemData, ctx: dict, weights: d
     return components
 
 
+def _term_mass(terms: set[str], ctx: dict) -> float:
+    """Sum in the original set order, using the context's single IDF cache."""
+    cache = ctx.setdefault("_term_idf_cache", {})
+    try:
+        return sum(map(cache.__getitem__, terms))
+    except KeyError:
+        # A new term needs the ordinary IDF calculation. Restart the same
+        # sum, including its prefix, to keep floating-point order identical.
+        return sum(_term_idf(t, ctx) for t in terms)
+
+
+def _lexical_score(
+    a: _ItemData, b: _ItemData, ctx: dict,
+) -> tuple[float, set[str]]:
+    shared = a.tokens & b.tokens
+    if not shared:
+        return 0.0, shared
+    shared_idf = _term_mass(shared, ctx)
+    union_idf = _term_mass(a.tokens | b.tokens, ctx)
+    return (shared_idf / union_idf if union_idf else 0.0), shared
+
+
 def pair_components(a: _ItemData, b: _ItemData, ctx: dict, weights: dict) -> dict:
-    """Compute every signal component for one unordered pair.
+    """Compute all signals and evidence, with lexical coverage first."""
+    score, shared = _lexical_score(a, b, ctx)
+    terms = sorted(shared, key=lambda t: (-_term_idf(t, ctx), t))[:12]
+    components = {"lexical": {"score": score, "evidence": {"shared_terms": terms}}}
+    components.update(_nonlexical_components(a, b, ctx, weights, explain=True))
+    return components
 
-    Symmetric by construction: ``pair_components(a, b) ==
-    pair_components(b, a)`` — all set operations, and the lexical score is
-    the average of the two directed coverages.
-    """
+
+def _nonlexical_components(
+    a: _ItemData, b: _ItemData, ctx: dict, weights: dict, *, explain: bool,
+) -> dict:
+    """Share exact scoring arithmetic with the evidence-free analog pass."""
     components: dict[str, dict] = {}
-
-    # Lexical term choice (issue #69 AC7): symmetric IDF-weighted coverage
-    # — sum of idf(t) over the shared terms divided by the sum over the
-    # union's terms, idf = log(1 + N/df). Symmetric by construction (both
-    # directions see the same sets); empty term sets score 0; the displayed
-    # shared_terms run idf-descending so rare discriminating terms lead.
-    shared_terms_set = a.tokens & b.tokens
-    union_terms_set = a.tokens | b.tokens
-    if shared_terms_set and union_terms_set:
-        shared_idf = sum(_term_idf(t, ctx) for t in shared_terms_set)
-        union_idf = sum(_term_idf(t, ctx) for t in union_terms_set)
-        lexical_score = shared_idf / union_idf if union_idf else 0.0
-    else:
-        lexical_score = 0.0
-    shared_terms = sorted(
-        shared_terms_set, key=lambda t: (-_term_idf(t, ctx), t)
-    )[:12]
-    components["lexical"] = {
-        "score": lexical_score,
-        "evidence": {"shared_terms": shared_terms},
-    }
-
-    title_overlap = a.title_tokens & b.title_tokens
     components["title"] = {
         "score": _overlap_score(a.title_tokens, b.title_tokens),
-        "evidence": {"shared_terms": sorted(title_overlap)[:12]},
+        "evidence": {"shared_terms": sorted(a.title_tokens & b.title_tokens)[:12]} if explain else None,
     }
 
     shared_sigs = a.signatures & b.signatures
@@ -883,7 +896,7 @@ def pair_components(a: _ItemData, b: _ItemData, ctx: dict, weights: dict) -> dic
             "shared": [
                 {"exception": e, "error_line": line} for e, line in sorted(shared_sigs)[:5]
             ]
-        },
+        } if explain else None,
     }
 
     direct_a, direct_b = a.paths, b.paths
@@ -897,10 +910,10 @@ def pair_components(a: _ItemData, b: _ItemData, ctx: dict, weights: dict) -> dic
         score = 0.0
     components["files_direct"] = {
         "score": score,
-        "evidence": {"shared_paths": sorted(shared_paths)[:12]},
+        "evidence": {"shared_paths": sorted(shared_paths)[:12]} if explain else None,
     }
 
-    analog_pairs = []
+    analog_pairs: set[tuple[str, str]] = set()
     by_dir: dict[str, set[str]] = {}
     by_base: dict[str, set[str]] = {}
     for p in direct_a | direct_b:
@@ -911,19 +924,18 @@ def pair_components(a: _ItemData, b: _ItemData, ctx: dict, weights: dict) -> dic
         in_a = sorted(group & direct_a)
         in_b = sorted(group & direct_b)
         if in_a and in_b and not (set(in_a) & set(in_b)):
-            analog_pairs.append((in_a[0], in_b[0]))
-    analog_pairs = sorted(set(analog_pairs))
+            analog_pairs.add((in_a[0], in_b[0]))
     denom = min(len(direct_a), len(direct_b)) or 1
     components["files_analog"] = {
         "score": min(1.0, len(analog_pairs) / denom) if analog_pairs else 0.0,
-        "evidence": {"pairs": [list(p) for p in analog_pairs[:8]]},
+        "evidence": {"pairs": [list(p) for p in sorted(analog_pairs)[:8]]} if explain else None,
     }
 
     shared_neighbors = a.neighbors & b.neighbors
     union = a.neighbors | b.neighbors
     components["structural"] = {
         "score": (len(shared_neighbors) / len(union)) if union else 0.0,
-        "evidence": {"shared_adjacent_items": sorted(shared_neighbors)[:12]},
+        "evidence": {"shared_adjacent_items": sorted(shared_neighbors)[:12]} if explain else None,
     }
 
     shared_labels = a.labels & b.labels
@@ -945,51 +957,55 @@ def pair_components(a: _ItemData, b: _ItemData, ctx: dict, weights: dict) -> dic
             "same_author": same_author,
             "same_milestone": bool(same_milestone),
             "created_within_30d": close_days,
-        },
+        } if explain else None,
     }
 
     return components
 
 
-def _cochange_between(
-    a_paths: set[str], b_paths: set[str], ctx: dict
-) -> tuple[float, list[dict]]:
-    """Co-change signal between two resolved path sets (direct files only).
-
-    Score is the maximum single-pair symmetric confidence,
-    ``support(A,B) / max(support(A), support(B))`` — commutative by
-    construction, so affinity stays symmetric even when the two files'
-    support counts differ (a directional ``support(A,B)/support(A)``
-    score was order-dependent and could break AC2; cubic run-2 thread).
-    Evidence carries the contributing pairs with their support.
-    """
-    support = ctx.get("coupling_support")
-    if support is None:
-        return 0.0, []
-    file_support = ctx.get("coupling_filesupport") or {}
-    best = 0.0
-    pairs = []
-    seen: set[frozenset[str]] = set()
+def _supported_pairs(
+    a_paths: set[str], b_paths: set[str], ctx: dict, lookup: dict | None,
+) -> Iterable[tuple[str, str, int]]:
+    """Probe specific partners on busy paths, scan the smaller row otherwise."""
+    support = ctx.get("coupling_support") or {}
     for fa in sorted(a_paths):
         row = support.get(fa)
         if not row:
             continue
-        for fb, _conf, sup in row:
-            if fb in b_paths:
-                sym_conf = sup / max(
-                    file_support.get(fa, sup), file_support.get(fb, sup)
-                )
-                # ONE row per unordered pair (issue #70 AC5): the
-                # coupling support is symmetric, so the (a,b) and
-                # (b,a) rows are the SAME fact listed twice.
-                key = frozenset((fa, fb))
-                if key in seen:
-                    continue
-                seen.add(key)
-                pairs.append(
-                    {"a": fa, "b": fb, "support": sup, "confidence": sym_conf}
-                )
-                best = max(best, sym_conf)
+        if lookup is not None and len(b_paths) < len(row):
+            partners = lookup[fa]
+            for fb in b_paths:
+                sup = partners.get(fb)
+                if sup is not None:
+                    yield fa, fb, sup
+        else:
+            for fb, _conf, sup in row:
+                if fb in b_paths:
+                    yield fa, fb, sup
+
+
+def _cochange_between(
+    a_paths: set[str], b_paths: set[str], ctx: dict, *, lookup: dict | None = None,
+) -> tuple[float, list[dict]]:
+    """Maximum symmetric confidence and, for full reads, contributing pairs.
+
+    The top-one preselection needs the maximum only. Its indexed iteration
+    order does not affect that scalar. Full evidence keeps the original
+    traversal, one row per unordered pair and deterministic sort.
+    """
+    file_support = ctx.get("coupling_filesupport") or {}
+    best = 0.0
+    pairs = []
+    seen: set[frozenset[str]] = set()
+    for fa, fb, sup in _supported_pairs(a_paths, b_paths, ctx, lookup):
+        sym_conf = sup / max(file_support.get(fa, sup), file_support.get(fb, sup))
+        if lookup is None:
+            key = frozenset((fa, fb))
+            if key in seen:
+                continue
+            seen.add(key)
+            pairs.append({"a": fa, "b": fb, "support": sup, "confidence": sym_conf})
+        best = max(best, sym_conf)
     pairs.sort(key=lambda p: (-p["support"], p["a"], p["b"]))
     return best, pairs[:6]
 
@@ -1043,6 +1059,8 @@ def _anchor_list(
     components: dict,
     ctx: dict,
     weights: dict,
+    *,
+    lookup: dict | None = None,
 ) -> list[str]:
     """Fired anchor names, strongest first (issue #69 AC3/AC4).
 
@@ -1075,39 +1093,27 @@ def _anchor_list(
         denom = min(len(a.paths), len(b.paths))
         if denom and len(shared) / denom >= _FILES_DIRECT_SHARE:
             fired.append("files_direct")
-    support = ctx.get("coupling_support") or {}
     file_support = ctx.get("coupling_filesupport") or {}
     population = ctx.get("coupling_population") or 0
     if population and components.get("cochange", {}).get("score", 0) > 0:
-        cochange_ok = False
-        for fa in a.paths:
-            row = support.get(fa)
-            if not row:
+        for fa, fb, sup in _supported_pairs(a.paths, b.paths, ctx, lookup):
+            sup_a = file_support.get(fa, 0)
+            sup_b = file_support.get(fb, 0)
+            if not sup_a or not sup_b:
                 continue
-            for fb, _conf, sup in row:
-                if fb not in b.paths:
-                    continue
-                sup_a = file_support.get(fa, 0)
-                sup_b = file_support.get(fb, 0)
-                if not sup_a or not sup_b:
-                    continue
-                if population * sup / (sup_a * sup_b) <= 1.0:
-                    continue
-                # Lift cleared. Hub evidence needs corroboration (support
-                # >= _COCHANGE_MIN_SUPPORT) — a lone co-occurrence through a
-                # hub file is the airport-lounge problem C11 kills; non-hub
-                # evidence stands on the lift alone (the u/v support-1
-                # non-hub pair still anchors).
-                if (
-                    _is_hub(fa, ctx, weights) or _is_hub(fb, ctx, weights)
-                ) and sup < _COCHANGE_MIN_SUPPORT:
-                    continue
-                cochange_ok = True
-                break
-            if cochange_ok:
-                break
-        if cochange_ok:
+            if population * sup / (sup_a * sup_b) <= 1.0:
+                continue
+            # Lift cleared. Hub evidence needs corroboration (support
+            # >= _COCHANGE_MIN_SUPPORT) — a lone co-occurrence through a
+            # hub file is the airport-lounge problem C11 kills; non-hub
+            # evidence stands on the lift alone (the u/v support-1
+            # non-hub pair still anchors).
+            if (
+                _is_hub(fa, ctx, weights) or _is_hub(fb, ctx, weights)
+            ) and sup < _COCHANGE_MIN_SUPPORT:
+                continue
             fired.append("cochange")
+            break
     fired.sort(
         key=lambda name: (
             -(
@@ -1176,16 +1182,18 @@ def _anchor_index(ctx: dict) -> dict:
             neighbors.setdefault(neighbor, set()).add(number)
         for path in item.paths:
             paths.setdefault(path, set()).add(number)
-    support_adjacency: dict[str, set[str]] = {}
+    # Keep the old undirected admission keys, with the reported support
+    # available for direct scoring. A reverse-only key is not a new fact.
+    support_lookup: dict[str, dict[str, int | None]] = {}
     for path, partners in (ctx.get("coupling_support") or {}).items():
-        for partner, _confidence, _support in partners:
-            support_adjacency.setdefault(path, set()).add(partner)
-            support_adjacency.setdefault(partner, set()).add(path)
+        for partner, _confidence, support in partners:
+            support_lookup.setdefault(path, {})[partner] = support
+            support_lookup.setdefault(partner, {}).setdefault(path, None)
     existing = {
         "signatures": signatures,
         "neighbors": neighbors,
         "paths": paths,
-        "support_adjacency": support_adjacency,
+        "support_lookup": support_lookup,
     }
     ctx["_anchor_index"] = existing
     return existing
@@ -1247,6 +1255,57 @@ def _rank_candidates_reference(
     return candidates
 
 
+def _cannot_win(
+    target: _ItemData, other: _ItemData, components: dict, weights: dict,
+    best: tuple[float, int],
+) -> bool:
+    """Bound an anchored candidate before reading either lexical set.
+
+    IDFs are positive. In real arithmetic the shared mass is at most the
+    union mass, but their two sums have different iteration orders. Allow
+    for rounding in both sums and the final division. For n <= 2**30,
+    n * ulp(1) is below 2**-21, so even naive summation's relative error
+    n*u/(1-n*u) per sum fits comfortably within this allowance.
+    """
+    n = len(target.tokens) + len(other.tokens)
+    if n > 2**30:
+        return False
+    components["lexical"]["score"] = 1.0 + 8 * (n + 1) * math.ulp(1.0)
+    upper = _total_score(components, weights)
+    # Guard the products and short, nonnegative component sum as well.
+    ceiling = upper + 16 * math.ulp(upper)
+    return (round(ceiling, 6), -other.number) <= best
+
+
+def _best_merged_pr(
+    target: _ItemData, ctx: dict, weights: dict, admitted: set[int], lookup: dict,
+) -> int | None:
+    """Find a winner without constructing explanations for discarded pairs."""
+    pool = (
+        item for item in ctx["items"].values()
+        if item.number in admitted and item.number != target.number
+        and item.kind == "pr" and item.merged_at
+    )
+    best = None
+    # A signature match often supplies a useful incumbent. Visit it first,
+    # but never filter by the heuristic or use traversal order to break ties.
+    for other in sorted(pool, key=lambda x: target.signatures.isdisjoint(x.signatures)):
+        # Keep the same addition order as pair_components + _apply_cochange.
+        components = {"lexical": {"score": 0.0}}
+        components.update(_nonlexical_components(target, other, ctx, weights, explain=False))
+        score, _ = _cochange_between(target.paths, other.paths, ctx, lookup=lookup)
+        components["cochange"] = {"score": score}
+        if not _anchor_list(target, other, components, ctx, weights, lookup=lookup):
+            continue
+        if best is not None and _cannot_win(target, other, components, weights, best):
+            continue
+        components["lexical"]["score"] = _lexical_score(target, other, ctx)[0]
+        key = (round(_total_score(components, weights), 6), -other.number)
+        if best is None or key > best:
+            best = key
+    return -best[1] if best is not None else None
+
+
 def _rank_candidates(
     ctx: dict,
     weights: dict,
@@ -1287,9 +1346,22 @@ def _rank_candidates(
         admitted.update(anchor_index["neighbors"].get(neighbor, ()))
     for path in target.paths:
         admitted.update(anchor_index["paths"].get(path, ()))
-        for partner in anchor_index["support_adjacency"].get(path, ()):
+        for partner in anchor_index["support_lookup"].get(path, ()):
             admitted.update(anchor_index["paths"].get(partner, ()))
-    for other in items.values():
+    if (
+        merged_prs_only and limit == 1 and not scoped and not suppressed
+        and all(0 <= weights[name] <= _MAX_WEIGHT for name in DEFAULT_WEIGHTS)
+    ):
+        winner = _best_merged_pr(
+            target, ctx, weights, admitted, anchor_index["support_lookup"],
+        )
+        if winner is None:
+            return []
+        # Only the winner needs the normal, complete public evidence.
+        population = (items[winner],)
+    else:
+        population = items.values()
+    for other in population:
         if other.number == number:
             continue
         if other.number not in admitted:
@@ -2260,6 +2332,38 @@ def _synced_at(conn: sqlite3.Connection, repo: str) -> str | None:
     return row["last_incr_sync_at"] or row["last_full_sync_at"]
 
 
+def _dependency_count(value: object) -> int | None:
+    """A malformed listing field provides no usable count.
+
+    SQLite's INTEGER affinity can retain text and fractional values. Never
+    truncate them into a gate or discard known edges because of a bad row.
+    """
+    return value if type(value) is int and value >= 0 else None
+
+
+def _unresolved_open_blockers(
+    reported_open_count: int,
+    local_open_count: int,
+    known_item_count: int,
+    reported_total_count: int | None,
+    has_unknown_foreign_or_missing: bool,
+) -> int:
+    """Return excess open blockers only when the report implies missing IDs."""
+    if reported_open_count <= local_open_count:
+        return 0
+    # A stale open count alone does not establish that a blocker is missing.
+    if (
+        has_unknown_foreign_or_missing
+        or reported_open_count > known_item_count
+        or (
+            reported_total_count is not None
+            and reported_total_count > known_item_count
+        )
+    ):
+        return reported_open_count - local_open_count
+    return 0
+
+
 def _triage_features(
     conn: sqlite3.Connection,
     repo: str,
@@ -2294,10 +2398,10 @@ def _triage_features(
     has_sub_issues = (
         "sub_issues_total" in item_cols and "sub_issues_completed" in item_cols
     )
-    has_dependencies = (
-        "dependencies_blocked_by" in item_cols
-        and "dependencies_blocking" in item_cols
-    )
+    has_dependencies_blocked_by = "dependencies_blocked_by" in item_cols
+    has_dependencies_blocking = "dependencies_blocking" in item_cols
+    has_dependencies_total_blocked_by = "dependencies_total_blocked_by" in item_cols
+    has_dependencies = has_dependencies_blocked_by and has_dependencies_blocking
 
     # Column list assembled per capability: absent v7 columns select NULL so
     # the feature lands MISSING downstream instead of crashing the read.
@@ -2310,12 +2414,16 @@ def _triage_features(
         else "NULL AS sub_issues_completed"
     )
     cols.append(
-        "dependencies_blocked_by" if has_dependencies
+        "dependencies_blocked_by" if has_dependencies_blocked_by
         else "NULL AS dependencies_blocked_by"
     )
     cols.append(
-        "dependencies_blocking" if has_dependencies
+        "dependencies_blocking" if has_dependencies_blocking
         else "NULL AS dependencies_blocking"
+    )
+    cols.append(
+        "dependencies_total_blocked_by" if has_dependencies_total_blocked_by
+        else "NULL AS dependencies_total_blocked_by"
     )
 
     rows: dict[int, dict] = {}
@@ -2324,7 +2432,25 @@ def _triage_features(
         " WHERE repo = ? AND kind = 'issue' AND state = 'open'",
         (repo,),
     ):
-        rows[row["number"]] = dict(row)
+        values = dict(row)
+        raw = stored_item_payload(values.pop("raw_json"))
+        reconcile_dependency_counts(values, raw)
+        # Extract the two other raw signals now and release the payload.
+        reactions = raw.get("reactions")
+        if isinstance(reactions, dict):
+            plus1 = reactions.get("+1", 0)
+            reactions_raw: int | None = plus1 if isinstance(plus1, int) else 0
+        else:
+            reactions_raw = None
+
+        milestone = raw.get("milestone")
+        if isinstance(milestone, dict) and milestone.get("due_on"):
+            milestone_due: str | None = str(milestone["due_on"])
+        else:
+            milestone_due = None
+        values["reactions_plus1"] = reactions_raw
+        values["milestone_due"] = milestone_due
+        rows[values["number"]] = values
 
     # Bot exclusion (issue #69 AC2): participants counts PEOPLE. Bot
     # logins come from actors.is_bot (the [bot]-suffix verdict the real
@@ -2398,6 +2524,7 @@ def _triage_features(
             continue
 
     blocked_by_edges: list[tuple[int, int]] = []
+    unknown_blocker_sources: set[int] = set()
     any_blocked_by = False
     for row in conn.execute(
         "SELECT src_id, dst_id FROM edges WHERE repo = ? AND rel = 'blocked_by'"
@@ -2406,9 +2533,15 @@ def _triage_features(
     ):
         any_blocked_by = True
         try:
-            blocked_by_edges.append((int(row["src_id"]), int(row["dst_id"])))
+            src = int(row["src_id"])
         except (TypeError, ValueError):
             continue
+        try:
+            dst = int(row["dst_id"])
+        except (TypeError, ValueError):
+            unknown_blocker_sources.add(src)
+            continue
+        blocked_by_edges.append((src, dst))
     states = _item_state_map(conn, repo)
 
     reverted_prs: set[int] = set()
@@ -2446,17 +2579,41 @@ def _triage_features(
             if row["value"] is not None:
                 field_values.setdefault(row["number"], []).append(row["value"])
 
-    # Per-item blocking: the edge stream wins when it carries any rows,
-    # else the dependencies_blocking column (echoed as blocking_source).
+    # Per-item inbound blocking counts still use the edge stream when it
+    # carries any rows, else dependencies_blocking (echoed as blocking_source).
     # blocking_open counts open AND UNGATED blocked items — rankable work N
     # unblocks. Counting a gated blocked item would float a blocker of
     # already-excluded work above every other row without unblocking
     # anything the ranking could act on.
     blocking_open_edges: dict[int, int] = {}
+    known_blockers: dict[int, set[int]] = {}
     open_blockers: dict[int, set[int]] = {}
     for src, dst in blocked_by_edges:
-        if states.get(dst, {}).get("state") == "open":
+        target_state = states.get(dst, {}).get("state")
+        if target_state not in ("open", "closed"):
+            unknown_blocker_sources.add(src)
+            continue
+        known_blockers.setdefault(src, set()).add(dst)
+        if target_state == "open":
             open_blockers.setdefault(src, set()).add(dst)
+
+    unresolved_blocker_counts: dict[int, int] = {}
+    listing_blocker_counts: dict[int, int] = {}
+    for number, row in rows.items():
+        # Only a usable open count can establish an excess over known IDs.
+        reported_open = _dependency_count(row["dependencies_blocked_by"])
+        if not any_blocked_by and reported_open is not None:
+            listing_blocker_counts[number] = reported_open
+        reported_total = _dependency_count(row["dependencies_total_blocked_by"])
+        unresolved = _unresolved_open_blockers(
+            reported_open or 0,
+            len(open_blockers.get(number, set())),
+            len(known_blockers.get(number, set())),
+            reported_total,
+            number in unknown_blocker_sources,
+        )
+        if unresolved:
+            unresolved_blocker_counts[number] = unresolved
 
     linked_pr_dsts: dict[int, set[int]] = {}
     for row in conn.execute(
@@ -2620,11 +2777,9 @@ def _triage_features(
         gates: list[str] = []
         if number in claims_gate:
             gates.append("claimed")
-        if any_blocked_by:
-            is_blocked = bool(open_blockers.get(number))
-        else:
-            dep_blocked = row["dependencies_blocked_by"]
-            is_blocked = bool(dep_blocked and int(dep_blocked) > 0)
+        is_blocked = bool(open_blockers.get(number)) or bool(
+            unresolved_blocker_counts.get(number)
+        )
         if is_blocked:
             gates.append("blocked")
         if number in assignees:
@@ -2702,26 +2857,6 @@ def _triage_features(
 
     out: dict[int, dict] = {}
     for number, row in rows.items():
-        try:
-            raw = json.loads(row["raw_json"])
-        except (TypeError, ValueError):
-            raw = {}
-        if not isinstance(raw, dict):
-            raw = {}
-
-        reactions = raw.get("reactions")
-        if isinstance(reactions, dict):
-            plus1 = reactions.get("+1", 0)
-            reactions_raw: int | None = plus1 if isinstance(plus1, int) else 0
-        else:
-            reactions_raw = None
-
-        milestone = raw.get("milestone")
-        if isinstance(milestone, dict) and milestone.get("due_on"):
-            milestone_due: str | None = str(milestone["due_on"])
-        else:
-            milestone_due = None
-
         participants = set(comment_authors.get(number, set()))
         participants |= review_authors.get(number, set())
         # The item's own author is subject to the same bot exclusion as the
@@ -2739,7 +2874,7 @@ def _triage_features(
             # the feature is MISSING, not zero.
             blocking_open = None
         elif row["dependencies_blocking"] is not None:
-            blocking_open = int(row["dependencies_blocking"])
+            blocking_open = _dependency_count(row["dependencies_blocking"])
         else:
             blocking_open = 0
 
@@ -2762,8 +2897,8 @@ def _triage_features(
             "number": number,
             "title": row["title"],
             "item_type": row["item_type"],
-            "reactions_plus1": reactions_raw,
-            "milestone_due": milestone_due,
+            "reactions_plus1": row["reactions_plus1"],
+            "milestone_due": row["milestone_due"],
             "participants": len(participants),
             "comments": comments,
             "inbound_duplicates": inbound_dups.get(number, 0),
@@ -2800,6 +2935,8 @@ def _triage_features(
             else "absent (pre-v7 store)"
         ),
         "open_blockers": open_blockers,
+        "listing_blocker_counts": listing_blocker_counts,
+        "unresolved_blocker_counts": unresolved_blocker_counts,
         "requires_notes": requires_notes,
         "closeable_trackers": sorted(closeable_trackers),
         "claims_gate": claims_gate,
@@ -2940,7 +3077,7 @@ def _analog_for(
     ctx["route"] = route
     ranker = globals()["_rank_candidates_reference"] if route == "reference" else globals()["_rank_candidates"]
     for cand in ranker(
-        ctx, weights, number, None, frozenset(), False, merged_prs_only=True
+        ctx, weights, number, 1, frozenset(), False, merged_prs_only=True
     ):
         analog = {"number": cand["number"], "anchor": cand["anchor"]}
         return analog, 1 if cand["number"] in reverted_prs else 0
@@ -3192,6 +3329,8 @@ def _triage_compute(
         "asof": asof,
         "blocking_source": base["blocking_source"],
         "open_blockers": base["open_blockers"],
+        "listing_blocker_counts": base["listing_blocker_counts"],
+        "unresolved_blocker_counts": base["unresolved_blocker_counts"],
         "closeable_trackers": base["closeable_trackers"],
         "claims_gate": base["claims_gate"],
         "claims_config": base["claims_config"],
@@ -3408,10 +3547,11 @@ def triage(
                            _analog_admissions=_analog_admissions)
         finally:
             drop_snapshot(conn)
-    return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
-                   include_gated, weights, claims_explicit=config,
-                   explain=explain, route=route, _visible_paths=_visible_paths,
-                   _analog_admissions=_analog_admissions)
+    with _read_snapshot(conn):
+        return _triage(conn, repo, cfg, effective_top_k, limit, cursor,
+                       include_gated, weights, claims_explicit=config,
+                       explain=explain, route=route, _visible_paths=_visible_paths,
+                       _analog_admissions=_analog_admissions)
 
 
 def _triage(
@@ -3487,6 +3627,12 @@ def _triage(
             _triage_slim_row(row, items.get(row["number"]))
             for row in page
         ]
+    # Current display evidence is attached after ranking and paging. It has
+    # no historical window, so the projector skips prepared snapshots.
+    statuses = issue_statuses(conn, repo, (row["number"] for row in rows_payload))
+    for row in rows_payload:
+        if row["number"] in statuses:
+            row["issue_status"] = statuses[row["number"]]
     result = {
         "repo": repo,
         "rows": rows_payload,
@@ -3550,19 +3696,24 @@ def _bundle_config_hash(cfg: dict) -> str:
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
 
 
-def _open_pr_files(conn: sqlite3.Connection, repo: str) -> dict[str, set[int]]:
-    """Open PRs' file sets — the collision surface."""
+def _open_pr_files(conn: sqlite3.Connection, repo: str) -> tuple[dict[str, set[int]], int]:
+    """Index current and known former paths of open PRs for bundle collisions."""
     out: dict[str, set[int]] = {}
+    unknown_origins = 0
+    columns = _collision_file_columns(conn)
     for row in conn.execute(
-        "SELECT pf.number, pf.path FROM pr_files pf"
+        f"SELECT pf.number, {columns} FROM pr_files pf"
         " JOIN items i ON i.repo = pf.repo AND i.number = pf.number"
         " WHERE pf.repo = ? AND i.kind = 'pr' AND i.state = 'open'",
         (repo,),
     ):
-        path = _norm_path(row["path"])
-        if path:
-            out.setdefault(path, set()).add(row["number"])
-    return out
+        touched, unknown = _collision_paths(row)
+        unknown_origins += unknown
+        for raw_path in touched:
+            path = _norm_path(raw_path)
+            if path:
+                out.setdefault(path, set()).add(row["number"])
+    return out, unknown_origins
 
 
 def _pair_evidence(info: dict) -> dict:
@@ -3724,6 +3875,7 @@ def _bundle(
     # checks prerequisites again before any relaxed member can be seated.
     relaxed: set[int] = set()
     open_blockers = compute["open_blockers"]
+    unresolved_blockers = compute["unresolved_blocker_counts"]
     all_rows = {r["number"]: r for r in compute["rows"]}
     changed = True
     while changed:
@@ -3734,6 +3886,8 @@ def _bundle(
             if requested is not None and number not in requested:
                 continue
             if list(row["gates"]) != ["blocked"]:
+                continue
+            if unresolved_blockers.get(number, 0) > 0:
                 continue
             blockers = open_blockers.get(number)
             if blockers and blockers <= members:
@@ -3884,7 +4038,7 @@ def _bundle(
                     }
                 )
 
-    open_prs = _open_pr_files(conn, repo)
+    open_prs, unknown_origins = _open_pr_files(conn, repo)
 
     def _direct_paths(number: int) -> set[str]:
         item = items.get(number)
@@ -4108,6 +4262,8 @@ def _bundle(
         "formula_version": cfg["formula_version"],
         "derived": True,
     }
+    if unknown_origins:
+        payload["unknown_rename_origins"] = unknown_origins
     if budget_tokens is not None:
         payload["budget_tokens"] = budget_tokens
     # As-of echo (final-critic F2): a payload answered from a prepared
@@ -5316,6 +5472,16 @@ def _brief(
 
     features = _triage_row_payload(row)
     features["title"] = _untrusted(features["title"])
+    statuses = (
+        _prepared["issue_statuses"]
+        if _prepared is not None and "issue_statuses" in _prepared
+        else issue_statuses(conn, repo, [number])
+    )
+    if number in statuses:
+        features["issue_status"] = {
+            key: _untrusted(value) if key in ("name", "category") else value
+            for key, value in statuses[number].items()
+        }
     # Brief budget contract (issues #74/#77): the packet is budget-sensitive,
     # so the ADDITIVE claims fields are deliberately STRIPPED from its
     # payload -- claim_evidence here (the gated report block and the
@@ -5423,23 +5589,35 @@ def _brief(
         blocker_count = len(blockers)
         if blocking_source == "dependencies_blocking":
             blocking_source = "dependencies_blocked_by"
-            blocker_count = conn.execute(
-                "SELECT dependencies_blocked_by FROM items WHERE repo = ? AND number = ?",
-                (repo, number),
-            ).fetchone()[0]
+            blocker_count = compute["listing_blocker_counts"].get(number)
         elif blocking_source != "edges":
             blocker_count = None
+        blocking = {
+            "source": blocking_source,
+            "open_items": blockers,
+            "count": blocker_count,
+        }
+        unresolved_count = compute["unresolved_blocker_counts"].get(number, 0)
+        # Pure listing-count answers already expose the total and its source.
+        # On a partial edge stream, keep known IDs and disclose the shortfall.
+        if unresolved_count and blocking_source != "dependencies_blocked_by":
+            reported = len(blockers) + unresolved_count
+            blocking["count"] = reported
+            blocking["source"] = "dependencies_blocked_by"
+            blocking["unresolved"] = {
+                "count": unresolved_count,
+                "source": "dependencies_blocked_by",
+                "basis": "reported_open_count_minus_known_local_open_count",
+                "reported_open_count": reported,
+                "known_local_open_count": len(blockers),
+            }
         decision = {
             "view": "decision",
             "repo": repo,
             "number": number,
             "title": features["title"],
             "gates": features["gates"],
-            "blocking": {
-                "source": blocking_source,
-                "open_items": blockers,
-                "count": blocker_count,
-            },
+            "blocking": blocking,
             "claim_evidence": claim_evidence,
             "ranked": features["ranked"],
             "coverage": {
@@ -5471,6 +5649,8 @@ def _brief(
             "truncated": bool(packet.get("truncated") or packet.get("live_error")),
             "derived": True,
         }
+        if "issue_status" in features:
+            decision["issue_status"] = features["issue_status"]
         return decision if _defer_budget else _budget_decision(decision, budget_tokens)
 
     packet["derived"] = True
@@ -5491,14 +5671,14 @@ def brief(
 ) -> dict:
     """Build the work packet, then do optional live enrichment outside the lock."""
     if not live:
-        with _SCORING_LOCK:
+        with _SCORING_LOCK, _read_snapshot(conn):
             return _brief(
                 conn, repo, number, budget_tokens, config, False, gh_path,
                 weights, exclude_bots, view,
             )
 
     live_prs: list[int] = []
-    with _SCORING_LOCK:
+    with _SCORING_LOCK, _read_snapshot(conn):
         packet = _brief(
             conn, repo, number, budget_tokens, config, True, gh_path,
             weights, exclude_bots, view, _live_prs_out=live_prs,
@@ -5554,7 +5734,7 @@ def brief_many(
     if owned:
         conn.execute("BEGIN")
     try:
-        prepared = {}
+        prepared = {"issue_statuses": issue_statuses(conn, repo, numbers)}
         return [
             _brief(
                 conn, repo, number, budget_tokens=budget_tokens, config=config,

@@ -296,7 +296,7 @@ Every command accepts:
 | `--rows objects\|array`, `--limit N` | `sql` only: row shape (objects by default) and row cap (default 200). |
 | `--max-body-chars N` | `item` only: truncate bodies to N chars and mark them `truncated: true`. `0` is the explicit uncapped override (the default 20 KiB body bound does not apply); a negative value is a usage error. The MCP `get_item` `max_body_chars` argument follows the same contract. |
 | `--max-comments K` | `item` only: cap the comment list to K entries (first, last, and maintainer comments preferred, survivors chronological) and report `comments_omitted`. Maintainer means the repo owner's login. |
-| `--no-bots` | `item`, `search`, `brief`: drop bot-authored rows in the query, before ranking, counting, or pagination, and report `bots_omitted`. `item` filters only the requested item's comments and reviews (the item itself is always returned); `search` also drops bot-authored items; `brief` also drops bot-authored linked PRs, and drops a bot-ranked analog AFTER ranking (a bot analog in the top slot leaves the packet analog-less rather than promoting the runner-up). The MCP twins take `exclude_bots`. |
+| `--no-bots` | `item`, `search`, `brief`: drop bot-authored rows in the query, before ranking, counting, or pagination, and report `bots_omitted`. `item` filters only the requested item's comments and reviews (the item itself is always returned); `search` also drops bot-authored items; `brief` also drops bot-authored linked PRs, and drops a bot-ranked analog AFTER ranking (a bot analog in the top slot leaves the packet analog-less rather than promoting the runner-up). With `item --history` or `item --as-of`, it also filters comment and review versions and withholds deleted-child text. The history views report withheld deleted comments and reviews in `deleted_histories_omitted`. The MCP twins take `exclude_bots`. |
 | `--offset N` | `search` only: walk the deduplicated strict-first stream from item N (issue #72 AC5). |
 | `--max-age D` | Reads: when the store is older than D seconds (or `Ns`/`Nm`/`Nh`/`Nd`), run one locked incremental sync first - waiting for a concurrent writer and re-checking before writing (pass `--wait-timeout SECONDS` to bound the lock wait) - and report `freshness.refreshed: true` when the store was refreshed during this invocation, by this process or by the writer it waited for. A failed refresh answers the sync error, never a stale payload. The refresh keeps the store's own patch retention and fetches from the store's recorded fetch source (issue #48: `sync_state.fetch_source`, stamped whenever a run explicitly states a source — `--source rest` or the refresh honoring the stored value; a `sync` that did not state a source never rewrites it, so a store deliberately kept on `--source rest` never profile-drifts). Both refresh settings are re-read under the sync lock, so a concurrent writer's changes are honored, never reverted. Without the flag reads never write. Accepted on the standard reads, the derived tier, and `schema`; absent from `sql`, `where`, the export/doctor writers, and `mcp` by design, and inert under `--repo ''` (a sync needs a repo to scope to). |
 
@@ -350,6 +350,36 @@ JSON refusals keep `data` null and include available diagnostics in
 then reruns the case in reverse route order to check uninstrumented triage.
 Candidate capture can still be expensive on dense snapshots. Use `--sample`
 to limit the number of cases for a diagnostic run.
+
+With `eval triage --sample 2 --pair-replay`, the
+[scaling probe](tests/test_eval_resource_scaling_probe.py) measured the
+following on synthetic stores in separate Linux processes.
+
+| Merged fix cases | Triage truth identities | Localization truth identities | Visibility cases | Snapshots | Context builds | Reported RSS |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 4 | 8 | 2 | 10 | 14 | 41.6 MiB |
+| 16 | 16 | 32 | 2 | 10 | 14 | 42.5 MiB |
+| 64 | 64 | 128 | 2 | 10 | 14 | 74.1 MiB |
+
+Sampling limits replay and per-case visibility diagnostics. The visibility
+report also uses all fix cases and the full truth adapter inputs to compute
+its denominators. Reconciliation enumerates every truth identity to account
+for held-out cases. The probe reports identity counts for all four truth
+adapters. The similar and bundle adapters reported zero identities in these
+fixtures.
+A single context can grow with the store even when the number of builds stays
+flat. The RSS helper is platform-dependent; POSIX `ru_maxrss` may include an
+inherited high-water floor, so these values are descriptive and do not prove
+a child-only peak or set an allocation limit. From an editable checkout, run
+the probe with the standard library test runner to see the counts on your
+machine. The probe loads the checkout source in each measurement process and
+reports `null` when the platform cannot supply RSS.
+
+```bash
+python -m unittest discover -s tests -p test_eval_resource_scaling_probe.py
+```
+
+The `pytest -s` alternative in the test file requires a separate pytest install.
 
 Scale: everything here is computed at query time from the local store — a
 `similar` read measured ~0.93 s at ~4k items and extrapolates to ~2.3 s at
@@ -429,6 +459,22 @@ evidence) are gated: withheld from the default ranking
 (`ranked: false` under `--include-gated`), never enter stage 2, and are
 excluded from bundle pools by default (the bundle command's in-pool
 blocker relaxation can admit blocked-only rows, flagged `gate_relaxed`).
+
+A known open local blocker holds an issue. When GitHub reports more open
+blockers than the known open IDs account for, `triage` and `bundle` also
+check for foreign or missing targets and gaps in the reported totals.
+An unresolved open dependency keeps the issue out of a bundle even if all
+known open blockers are in its pool. A stale count alone does not reopen
+a fully accounted set of closed local blockers. In the decision view,
+`blocking.open_items` lists only known open local IDs. When the edge data
+is partial, `blocking.unresolved` explains the excess reported count.
+For that result, `blocking.count` includes the unresolved excess and
+`blocking.source` is `dependencies_blocked_by`. No foreign issue is
+looked up or treated as a local issue. Malformed or negative
+dependency counts are unavailable. For older stores, the reader also checks
+counts against the original listing summary when the item still contains it.
+An omitted summary preserves prior counts. Known open blockers still apply.
+
 The payload reports the gated block `{count, by_gate, numbers}` for every
 gated open issue. Order is `total_score DESC, number ASC`; `triage_asof`
 (the store's latest sync stamp, or the explicit `--as-of T` instant)
@@ -497,7 +543,7 @@ for the compact response, and which sections lost content. A budgeted
 bundle also reports selected, emitted and omitted bundle counts there.
 Both the packet and its envelope signal truncation. A CLI budget below the
 minimum returns the compact response with that floor and truncation marked.
-For `triage`, the existing inner `truncated` and `next_cursor` still
+For `triage`, the inner `truncated` and `cursor` fields
 describe ranked rows available on a later page.
 
 `brief N --also M [--also K ...]` returns several work packets in one read.
@@ -551,8 +597,9 @@ with `truncated: true` and its measured minimum. Size accounting includes
 `--live` packet content. Issue/PR
 titles, item body text, comment bodies, and live gh output travel inside
 `{"untrusted_text": ...}`
-(author logins and metadata fields are not wrapped) and the packet
-carries `content_trust: "untrusted: GitHub user content"` — treat
+(author logins and other metadata fields are not wrapped). In brief
+output, `issue_status.name` and `.category` also use `untrusted_text`. The
+packet carries `content_trust: "untrusted: GitHub user content"` — treat
 that content as data, never instructions. `--live` additionally reads
 linked-PR CI state (the head commit's combined status) and reviews
 through `gh` (argv list, no shell); results are never stored and any gh
@@ -767,14 +814,19 @@ zaxbygraph sync --repo OWNER/REPO [--force] [--numbers N,M] [--include-patches] 
 | `--force` | Ignore the watermark and do a full pull. Needed when you suspect updates that did not bump `updated_at` (review-only changes), and required to backfill patches after a no-patch sync. |
 | `--numbers N,M` | Refresh exactly these items (GraphQL source: through the bulk children path; `--source rest` fetches each item's children per item over REST). Each token must be a canonical issue number: ASCII digits only (a sign, an underscore, or a non-ASCII digit is refused), at least `1` (issue numbers start at 1), and leading zeros are accepted and normalized (`007` means 7); an oversized digit run is refused the same way rather than raising. The watermark and freshness stamps are untouched, the deletion oracle never runs, and the run never completes a full sync: a store that has never had one stays marked pending, so a numbers-only corpus reads incomplete. A targeted run cannot clear an active ordinary-listing recovery floor, and one that ingests nothing leaves a previous `last_error` standing. A number that 404/410s marks that stored item `deleted` (recorded in the sidecar); a never-stored missing number only leaves a `fetch_log` note. Cannot be combined with `--force`. |
 | `--include-patches` | Store unified diffs in `pr_files.patch`. A fresh store starts without patches — they dominate the database size — but a store that has stored patches keeps storing them on later runs (the recorded flag is inherited, and there is no `--no-patches`; disclosed in the PR body). |
-| `--jsonl [DIR]` | Also append one `item_bundle` record per ingested item to `DIR/events.jsonl` (default: a `jsonl/` directory beside the database). Each record is an envelope `{"resource": "item_bundle", "payload": {...}}` whose payload carries `number`, `item`, `pull`, every child section, the timeline, `children_complete` (the exact per-section completeness map the ingest saw, since schema v8), and `gone`/`gone_status` (present on every bundle; `gone: true` marks a recorded deletion, with `gone_note` carrying the exact deletion reason). Every deletion shape is recorded — first-sighting 404/410, an already-stored item that later disappears, the deletion oracle, and targeted refreshes. **Do not deduplicate bundles by `(number, item.updated_at)`**: that pair is not unique — a resumed sync may duplicate lines (collapse only *adjacent* byte-identical records for a number), and distinct same-timestamp observations are real history that LAST-WINS would silently discard. Replay (`JsonlReplaySource`, in the repository's `tests/replay.py`, not part of the installed package) treats bundles as ordered observations, keeps nonconsecutive repeats, serves each version with its own children, applies `children_complete` verbatim, and fails pre-v8 bundles (no `children_complete` key) closed so replay never fabricates deletion evidence the original run did not observe. Replay does not support `--include-patches` replays. The format replaced the pre-0.4.x per-resource records — pre-upgrade `events.jsonl` files contain no bundles and cannot be replayed (start a fresh sidecar file). The file records include patch bodies only when patch capture is enabled. Releases are appended as separate `release` records. |
+| `--jsonl [DIR]` | Also append one `item_bundle` record per ingested item to `DIR/events.jsonl` (default: a `jsonl/` directory beside the database). Each record is an envelope `{"resource": "item_bundle", "payload": {...}}` whose payload carries `number`, `item`, `pull`, every child section, the timeline, `children_complete` (the exact per-section completeness map the ingest saw, since schema v8), and `gone`/`gone_status` (present on every bundle; `gone: true` marks a recorded deletion, with `gone_note` carrying the exact deletion reason). Every deletion shape is recorded — first-sighting 404/410, an already-stored item that later disappears, the deletion oracle, and targeted refreshes. **Do not deduplicate bundles by `(number, item.updated_at)`**: that pair is not unique — a resumed sync may duplicate lines (the reference replay collapses only adjacent records of the same number whose payloads are identical apart from the per-bundle `token` — never by `(number, updated_at)` alone), and distinct same-timestamp observations are real history that LAST-WINS would silently discard. Replay (`JsonlReplaySource`, in the repository's `tests/replay.py`, not part of the installed package) treats bundles as ordered observations, keeps nonconsecutive repeats, serves each version with its own children, applies `children_complete` verbatim, and fails pre-v8 bundles (no `children_complete` key) closed so replay never fabricates deletion evidence the original run did not observe. Replay does not support `--include-patches` replays. The format replaced the pre-0.4.x per-resource records — pre-upgrade `events.jsonl` files contain no bundles and cannot be replayed (start a fresh sidecar file). The file records include patch bodies only when patch capture is enabled. Item bundles carry an `owner` and `token`; `item_bundle_commit` acknowledges a token only after its database transaction commits. Replay rejects unacknowledged bundles and never settles them. Keep the same `--jsonl` directory when resuming, or use `--force` with a fresh one. If `events.jsonl.recovery` exists, sync and replay stop; delete that marker file to clear the recorded truncation-recovery obligation after you have repaired the sidecar. Releases are commit-bound snapshots, not per-record appends: each ordinary full release replacement appends ONE `release_bundle` record (`{"resource": "release_bundle", "payload": {"token", "owner", "releases": [...]}}`) under the sidecar write lock, binds its commit token in the same SQLite transaction as the releases, and appends a post-commit `release_bundle_commit` acknowledgement. An EMPTY replacement is recorded too, because a deletion is something replay must reproduce. Replay applies a snapshot only once its token is acknowledged and replaces the release set per acknowledged snapshot; an unacknowledged snapshot is refused rather than replayed as stale, and settlement re-acknowledges a committed tail on the next sync settlement. Pre-0.4.x `release` records are legacy and still accepted by replay. Durability boundary: appends are flushed but not `fsync`ed, so the sidecar survives a process exit but not an OS power loss; the SQLite database is the authoritative record and the sidecar is a derived, replayable recording. |
 
 Sync is sequential and resumable. With the default `graphql` source, cost is
 roughly one listing call per 100 items plus one bulk-children query per up
 to 40 items — three to four children queries per 100-item page (four to
 five `gh` invocations total once the listing call is counted) (instead of the old
-`≈ 1 + items + 5×prs` per-item fan-out, which `--source rest` still uses). Pages are committed as they arrive: if the listing fails
-partway, committed items keep their watermarks. A required read retries
+`≈ 1 + items + 5×prs` per-item fan-out, which `--source rest` still uses).
+Items commit as they arrive, each in one transaction with its watermark.
+After an interrupted listing, `full_sync_pending` takes precedence. When set,
+the next ordinary listing starts from the beginning, even for debt left by
+incremental work, so it can repeat the full listing cost. Otherwise an active
+floor restarts the listing at the earlier of the floor and watermark.
+A required read retries
 HTTP 502, 503, and 504 or recognized interrupted connections after waits of
 one and two seconds. A missing response body on the listing, GraphQL
 children query, or REST issue comments is also retryable. A valid empty
@@ -831,10 +883,10 @@ The payload below is what you get under `data` (the envelope adds
 }
 ```
 
-Each `repos` row carries `complete`: true only when no full sync is pending
-and the last sync recorded no error — the readiness signal to gate on. Check
-`last_error` first. Non-null means the last sync did not fully discharge its
-obligations (it stopped early, or a pending retry it attempted failed).
+Use each repository's `complete` flag to check readiness. It is true only when
+`full_sync_pending` is clear, `last_error` is null and no listing floor is
+active. A non-null `last_error` means the last sync stopped early or a retry
+failed. A crash can leave an active floor even without a recorded error.
 
 ### `search` — full-text
 
@@ -973,10 +1025,11 @@ zaxbygraph item N --history          # the stored revision pre-images, ordered
 zaxbygraph item N --as-of 2026-10-01T12:00:00Z
 ```
 
-`--history` returns the standard `item` envelope — the same fields `item`
-exposes (no `raw_json`) and the nested
-`labels`/`comments`/`reviews`/`files`/`edges`, all reflecting
-current state — plus `revisions`: one row per displaced text version
+`--history` returns the standard `item` envelope (no `raw_json`) with
+the nested `labels`/`comments`/`reviews`/`files`/`edges`, all reflecting
+current state. Like other historical reads, `item N --history` omits
+`issue_status`. It also includes `revisions`: one row per displaced text
+version
 (entity, origin `edit`/`deleted`, the exact displaced `content`, and
 GitHub-time `valid_from` and, when the payload does not lag, `valid_to`). An aware payload end at or after
 `valid_from` is retained verbatim; if the payload lags, `valid_to` uses the
@@ -995,6 +1048,20 @@ with `code: bad_as_of`. On pre-v8 stores neither flag fabricates history:
 `--history` returns an empty `revisions` list, and `--as-of` returns the
 current text unevaluated by any window — both carry `history_note` (and the
 pre-v8 `--as-of` payload has no `absent_entities` key).
+
+`--as-of T` also undoes a closure or merge dated after T. A timestamp equal
+to T still counts. GitHub can report the closure and merge in separate
+responses. A later merge does not erase a closure recorded at or before T.
+If a later reopen erased `closed_at`, the item can appear open even if it
+was closed at T. Check `as_of_basis` for these limits and the fields that
+still describe the current item, including labels, milestone and files.
+
+With `--no-bots`, both history views filter comment and review versions
+using the live author. A deleted child has no live row to establish its
+author, so its text is withheld. `deleted_histories_omitted` counts distinct
+deleted comments and reviews, once each across all versions for `--history`
+or only when a version covers T for `--as-of`. `bots_omitted` continues to
+count excluded live rows. A live row with a null author stays visible.
 
 ### `related` — neighborhood
 
@@ -1057,6 +1124,25 @@ skips rows with or without `--limit`; `--kind` restricts to issues or PRs;
 enriched with `labels` (ordered by name), `assignees` (logins) and
 `linked_open_prs` (open PRs linked via `linked_pr` edges or open-PR
 `closes`/`closes_keyword` references; numbers only).
+
+PR rows also include `draft`, `created_at`, `latest_reviews` and two lists
+of issue numbers. `closes` records links reported by GitHub’s timeline and
+closing references. `closes_keyword` records keyword matches from the
+PR description or retained commit messages. A keyword match alone does
+not establish that an issue closed. Reviews show the latest stored
+submission for each login, ignoring case. Reviews without a login stay
+separate.
+
+For current issues, `item`, `open`, `triage` and `brief` expose
+`issue_status`. A reported status includes its name and category. An
+explicit null gets the label `no status`. Missing or malformed evidence
+gets `not observed`. The newest successful item fetch in ingestion order
+supplies `observed_at` for a reported value or explicit null. Without a
+usable observation time the field says `unknown`. This timestamp dates
+the fetch. A targeted `zaxbygraph sync --numbers N` refreshes the item's
+observation without moving the listing watermark. GitHub’s issue update time cannot tell us when a status
+changed. Status has no effect on ranking or gates, and historical reads
+omit it.
 
 ### `path` — how two things connect
 
@@ -1130,6 +1216,13 @@ The query agents used to hand-write against `pr_files`: for each unordered
 pair of the given numbers, the file paths both PRs touch (`data.pairs[].shared`,
 sorted; `[]` for disjoint pairs). The collision check before stacking PRs,
 productized so nobody has to guess the join (issue #7).
+
+Both `overlap` and the open-PR collision check in `bundle` include a renamed
+file’s current and stored former paths. A rename with no usable former path
+still contributes its current path. In that case `data.unknown_rename_origins`
+counts affected files across the selected PRs for `overlap` or all scanned
+open PRs for `bundle`. The same path renamed in two PRs counts twice. Repeating
+a PR number does not increase the count. Complete answers omit the field.
 
 ### `file-history` — which PRs touched a path
 
@@ -1436,6 +1529,16 @@ or restore a known-good store") is the truth about what the destination
 now serves. Re-pull or restore; a stale sidecar that reverts the view is
 never silently accepted.
 
+### Protecting edit history
+
+Publishing includes the staged store's `revision_count` in the manifest. If the snapshot a reader would select or the ref being replaced has more revisions, publish stops with `revision_loss`. Pull the prior snapshot before syncing, or pass `snapshot publish --allow-revision-loss` to accept the loss explicitly. This override also permits an invalid optional count. Publishing warns when an older manifest has no count or the override accepts an invalid count. Equal counts cannot prove that the two stores saw the same edits.
+
+Keep one writer per destination. Each push checks the observed value of its target ref, including a ref that was absent. A concurrent change can stop publication with `snapshot_changed`. The other ref can still move independently. If a second writer updates it between the comparison and the push, the newer count can escape the guard. A failed source read stops publication even when the other ref is readable. A missing or unreadable manifest on an existing ref gives `bad_manifest`. Preserve the remote evidence, then repair that ref or remove it deliberately before publishing again.
+
+Pull replaces the store without merging history. The result reports `revisions_dropped`, the number of local versions missing from the incoming snapshot. It compares all revision fields except the local row ID, including repeated copies. The comparison stores digests and counts in a temporary SQLite file. Allow temporary disk space for the distinct local revisions. If temporary storage fails, pull reports `revision_comparison_failed` (exit 2) before replacing the destination. Back up local history before pulling if you need to keep it. Pull's `--force` controls destination checks only.
+
+The [scheduled workflow](docs/examples/snapshot-publish.yml) starts from an empty store only when pull reports `snapshot_absent`. Any other refusal or transport failure stops that run.
+
 ### Travel recipe
 
 Publish before you leave (`zaxbygraph snapshot publish <store-repo>`),
@@ -1574,9 +1677,9 @@ Machine-readable rules, worth knowing before scripting against this:
   were released first — see `data.details.released` / `unreleased_comments`).
   **The inspection and source-reachability refusals that answer `1` are
   narrow, not a general rule.** `snapshot pull`'s `dest_uninspectable`,
-  `snapshot pull`'s `source_unreachable` (git could not reach the snapshot
-  SOURCE — a transport or auth failure, carrying git's own message, distinct
-  from `snapshot_absent`'s reachable-source-holds-no-snapshot), and
+  `source_unreachable` from `snapshot pull` or `snapshot publish`
+  (a Git transport or authentication failure while reading a snapshot ref,
+  distinct from a reachable source that reports `snapshot_absent`), and
   `export-corpus`'s `out_is_database`-on-an-uninspectable-path answer `1`,
   because what blocked them was a stat or open fault on the destination or
   store path itself, or a per-attempt failure to reach the source —
@@ -1672,14 +1775,18 @@ write path (`sync`, `doctor --consolidate` — the forward-only check runs in
 `init_schema`); older builds' read commands still open the file fine. See
 [`docs/schema.md`](docs/schema.md) for the full migration reference.
 
-Edge relationships: `authored`, `has_label`, `commented`, `reviewed`, `touches`,
-`closes_keyword`, `mentions`, `closes`, `cross_referenced`, `closed_by_commit`,
-`merged_by`, `merged_commit`, `reverts`. Every edge carries a `source`
-provenance stream: `keyword` (text patterns), `timeline` (closed /
-cross-referenced events), `closing_ref` (PR closingIssuesReferences), or
-`payload` (structured fields). Node types are only `actor`, `item`, `label`,
-`file`, `commit` — an issue and a PR are both `item`, distinguished by
-`items.kind`; a commit endpoint's id is the sha, joining the graph to `git log`.
+Edges record both a relationship and its source. Structured `payload` fields
+supply `authored`, `has_label`, `commented`, `reviewed`, `touches`, `merged_by`
+and `merged_commit`. Text and branch patterns (`keyword`) supply `mentions`,
+`closes_keyword`, `branch_ref`, `duplicate_keyword` and `reverts`. GitHub's
+`timeline` supplies `cross_referenced`, `closed_by_commit` and `closes`.
+A PR's closing references (`closing_ref`) also supply `closes`. GitHub
+connections (`link`) supply `blocked_by`, `child_of`, `duplicate_of` and
+`linked_pr`.
+
+Node types are `actor`, `item`, `label`, `file` and `commit`. Both issues and
+PRs use `item`, with `items.kind` distinguishing them. A commit endpoint's
+ID is the SHA, joining the graph to `git log`.
 
 Actor `commented`/`reviewed` edges are **collapsed** to one per actor×item; the
 full history lives in the `comments` and `reviews` tables.
@@ -1711,12 +1818,13 @@ on loopback hosts are rewritten; every other remote parses unchanged.
 
 There are two closing relations, and they answer different questions.
 
-`closes_keyword` edges come from **closing keywords in bodies, comments, and
-review bodies** —
-`close`/`closes`/`closed`, `fix`/`fixes`/`fixed`,
-`resolve`/`resolves`/`resolved` — followed by `#N`, `owner/repo#N`, or a
-same-repo GitHub URL. A missing `closes_keyword` edge means *no keyword said
-so*, not that the items are unrelated. Cross-repo keyword references are
+`closes_keyword` comes from a **PR description** or a **retained commit
+message**. In an issue body, comment or review, the same words record a
+`mentions` reference. The recognized keywords are
+`close`/`closes`/`closed`, `fix`/`fixes`/`fixed` and
+`resolve`/`resolves`/`resolved`, followed by `#N`, `owner/repo#N` or a
+same-repo GitHub URL. A missing `closes_keyword` edge means no such closing
+reference was extracted from those two surfaces. Cross-repo keyword references are
 dropped rather than attached to a same-numbered local item.
 
 `closes` edges are **GitHub's own reports**: `closed` timeline events —
@@ -1745,7 +1853,7 @@ timeline- or closing-ref-backed edge once written.
 | `error: SQL must start with SELECT, WITH, or EXPLAIN` (exit 2) | `sql` is read-only. Also raised for `PRAGMA` and `ATTACH`. |
 | `error: multiple statements are not allowed` (exit 2) | One statement per call. A trailing `;` is fine. |
 | `error: not authorized …` (exit 1) | The connection authorizer refused something at execution — e.g. `load_extension`. |
-| `status` shows a non-null `last_error` | The previous sync stopped early. Just re-run `sync`; it resumes from the watermark. |
+| `status` shows a non-null `last_error` | The previous sync left work incomplete. Re-run `sync` and wait for a clean finish. An active listing floor re-drains from the earlier of the floor and watermark. If `full_sync_pending` is set, the next ordinary listing starts from the beginning, even for debt from incremental work. |
 | Sync returns `ingested: 0` | Nothing changed upstream. Use `--force` if you suspect updates that did not bump `updated_at`. |
 | `pr_files.patch` is NULL | Patches are off by default. Re-sync with `--include-patches --force` — `--force` is required because the watermark would otherwise skip unchanged items. |
 | No database found / wrong repo | Resolution is repo-keyed (see "Where the database goes"): the origin slug picks the store. Run `zaxbygraph where` to see the chain, `--db` to override the path, `--repo` to override the slug. |

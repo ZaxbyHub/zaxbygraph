@@ -16,8 +16,10 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import subprocess
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -27,7 +29,10 @@ from zaxbygraph.cli import main
 REPO = "acme/widget"
 PULL_NUMBER = 42
 HEAD_SHA = "8f4c2a1d9b7e6c5f4a3b2d1e0f9a8b7c6d5e4f3a"
-_GH_GRAPHQL_ARGV = ("gh", "api", "graphql", "--input", "-")
+_GH_EXECUTABLE = str(
+    Path(__file__).resolve().parent / ("gh.exe" if os.name == "nt" else "gh")
+)
+_GH_GRAPHQL_ARGV = (_GH_EXECUTABLE, "api", "graphql", "--input", "-")
 
 
 class _FakeGraphQLTransport:
@@ -156,6 +161,10 @@ def _invoke_threads(
         str(PULL_NUMBER),
     ]
     with (
+        patch(
+            "zaxbygraph.threads._find_gh_executable",
+            return_value=_GH_EXECUTABLE,
+        ),
         patch("subprocess.run", side_effect=transport),
         patch("subprocess.Popen", side_effect=block_other_processes),
         contextlib.redirect_stdout(stdout),

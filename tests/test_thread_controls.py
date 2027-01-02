@@ -46,6 +46,10 @@ def _request(*pages, fmt="json", options=(), repo=fixture.REPO, number="42", tra
     if transport is None:
         transport = fixture._FakeGraphQLTransport([(p, 0, "") for p in pages])
     with (
+        patch(
+            "zaxbygraph.threads._find_gh_executable",
+            return_value=fixture._GH_EXECUTABLE,
+        ),
         patch("subprocess.run", side_effect=transport) as called,
         patch("subprocess.Popen", side_effect=AssertionError("unexpected subprocess")),
         patch("sqlite3.connect", side_effect=AssertionError("unexpected database")),
@@ -480,6 +484,13 @@ class CaptureTests(unittest.TestCase):
         from zaxbygraph import threads
 
         self.reader = threads
+        resolver = patch.object(
+            self.reader,
+            "_find_gh_executable",
+            return_value=fixture._GH_EXECUTABLE,
+        )
+        resolver.start()
+        self.addCleanup(resolver.stop)
 
     def run_child(self, program, *, allowance=64, timeout=5):
         original = subprocess.run

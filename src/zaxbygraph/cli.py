@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import difflib
 import errno
 import json
@@ -40,6 +41,7 @@ from zaxbygraph.paths import (
 )
 from zaxbygraph.query import (
     _MAX_FETCH_LIMIT,
+    _MAX_SQL_LIMIT,
     apply_item_bounds,
     assert_read_sql,
     churn,
@@ -49,6 +51,8 @@ from zaxbygraph.query import (
     item,
     item_as_of,
     item_history,
+    _read_snapshot,
+    issue_statuses,
     open_items,
     path_between,
     pr_overlap,
@@ -294,7 +298,7 @@ def _project(row: Any, fields: list[str]) -> Any:
 #: whose list is that command's row stream for --fields projection and
 #: --format jsonl. Commands whose data is already a bare list (open, churn,
 #: multi-number item) need no selector; payloads without an entry here keep
-#: their existing paths (single-number item stays a byte-identical object,
+#: their existing paths (single-number item stays an object with current fields,
 #: sql keeps its {columns, rows} projection).
 _LIST_KEY_BY_COMMAND = {
     "search": "items",
@@ -1343,7 +1347,7 @@ def _open_for_read(
     return conn, slug, db_path
 
 
-def _run_read(args: argparse.Namespace, query_fn, *extra) -> int:
+def _run_read(args: argparse.Namespace, query_fn, *extra, with_truncation=False) -> int:
     repo: str | None = None
     db_path: Path | None = None
     try:
@@ -1352,6 +1356,9 @@ def _run_read(args: argparse.Namespace, query_fn, *extra) -> int:
         return _emit_read_failure(args, exc, repo, db_path)
     try:
         data = query_fn(conn, *extra, repo=repo)
+        truncated = False
+        if with_truncation:
+            data, truncated = data
         fresh = _freshness(conn, repo)
         line = _identity_line(conn, repo, db_path)
     except LookupError as exc:
@@ -1399,7 +1406,8 @@ def _run_read(args: argparse.Namespace, query_fn, *extra) -> int:
     finally:
         conn.close()
     emit_result(
-        args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line
+        args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line,
+        truncated=truncated,
     )
     return 0
 
@@ -1733,15 +1741,15 @@ def cmd_item(args: argparse.Namespace) -> int:
         numbers = list(getattr(args, "number") or [])
         exclude_bots = bool(getattr(args, "no_bots", False))
         if len(numbers) <= 1:
-            # Single number: the historical object payload, byte-identical to
-            # the pre-v8 shape when neither evidence-history flag is passed.
+            # Single number: return the historical object payload when neither
+            # evidence-history flag is passed (including current issue fields).
             number = numbers[0] if numbers else None
-            data = item(conn, number, repo=repo, exclude_bots=exclude_bots)
-            if data is not None:
-                if at is not None:
-                    data = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
-                elif getattr(args, "history", False):
-                    data = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
+            if at is not None:
+                data = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
+            elif getattr(args, "history", False):
+                data = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
+            else:
+                data = item(conn, number, repo=repo, exclude_bots=exclude_bots)
             if data is not None:
                 # --max-body-chars keeps its explicit semantics (issue #25
                 # AC6; 0 = the explicit uncapped override, 08b review Q2);
@@ -1762,26 +1770,42 @@ def cmd_item(args: argparse.Namespace) -> int:
             # input order — unstored numbers answer per-row not_found entries
             # instead of failing the call (all-missing included), and every
             # row gets the same --max-comments/--max-body-chars treatment.
-            rows: list[dict] = []
-            truncated = False
-            for number in numbers:
-                row = item(conn, number, repo=repo, exclude_bots=exclude_bots)
-                if row is not None and at is not None:
-                    row = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
-                elif row is not None and getattr(args, "history", False):
-                    row = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
-                if row is None:
-                    rows.append(_item_not_found_row(number))
-                    continue
-                row_cut = _truncate_bodies(row, args.max_body_chars)
-                row_cut = apply_item_bounds(
-                    row,
-                    repo,
-                    max_body_chars=args.max_body_chars,
-                    max_comments=getattr(args, "max_comments", None),
-                ) or row_cut
-                truncated = truncated or row_cut
-                rows.append(row)
+            with (
+                _read_snapshot(conn)
+                if at is None and not getattr(args, "history", False)
+                else nullcontext()
+            ):
+                rows: list[dict] = []
+                truncated = False
+                for number in numbers:
+                    if at is not None:
+                        row = item_as_of(conn, number, at, repo=repo, exclude_bots=exclude_bots)
+                    elif getattr(args, "history", False):
+                        row = item_history(conn, number, repo=repo, exclude_bots=exclude_bots)
+                    else:
+                        row = item(conn, number, repo=repo, exclude_bots=exclude_bots, _include_status=False)
+                    if row is None:
+                        rows.append(_item_not_found_row(number))
+                        continue
+                    row_cut = _truncate_bodies(row, args.max_body_chars)
+                    row_cut = apply_item_bounds(
+                        row,
+                        repo,
+                        max_body_chars=args.max_body_chars,
+                        max_comments=getattr(args, "max_comments", None),
+                    ) or row_cut
+                    truncated = truncated or row_cut
+                    rows.append(row)
+                if at is None and not getattr(args, "history", False):
+                    by_repo: dict[str, list[dict]] = {}
+                    for row in rows:
+                        if row.get("kind") == "issue":
+                            by_repo.setdefault(row["repo"], []).append(row)
+                    for row_repo, issues in by_repo.items():
+                        statuses = issue_statuses(conn, row_repo, (r["number"] for r in issues))
+                        for row in issues:
+                            if row["number"] in statuses:
+                                row["issue_status"] = statuses[row["number"]]
             data = rows
             fresh = _freshness(conn, repo)
             line = _identity_line(conn, repo, db_path)
@@ -2014,11 +2038,18 @@ def cmd_open(args: argparse.Namespace) -> int:
     label = getattr(args, "label", None)
 
     def _query(conn: sqlite3.Connection, repo: str | None):
-        return open_items(
-            conn, limit, offset, kind=kind, label=label, repo=repo
-        )
+        page_size = _clamp_limit(limit) if limit is not None else None
+        # Keep the default unbounded and never overflow SQLite's signed LIMIT.
+        fetch = page_size
+        if page_size is not None and page_size < _MAX_SQL_LIMIT:
+            fetch += 1
+        rows = open_items(conn, fetch, offset, kind=kind, label=label, repo=repo)
+        truncated = page_size is not None and len(rows) > page_size
+        if truncated:
+            rows.pop()
+        return rows, truncated
 
-    return _run_read(args, _query)
+    return _run_read(args, _query, with_truncation=True)
 
 
 def cmd_path(args: argparse.Namespace) -> int:
@@ -2125,8 +2156,7 @@ def _run_derived_read(args: argparse.Namespace, query_fn, *extra) -> int:
         conn.close()
     emit_result(
         args, data, slug=repo, db_path=db_path, freshness=fresh, identity_line=line,
-        truncated=query_fn in (_brief_batch_query, _brief_query, _bundle_query)
-        and bool(data.get("truncated")),
+        truncated=isinstance(data, dict) and bool(data.get("truncated")),
     )
     return 0
 
@@ -2880,7 +2910,13 @@ def cmd_threads(args: argparse.Namespace) -> int:
     try:
         data = read_threads(repo, args.number, host)
     except ThreadReadError as exc:
-        return emit_failure(args, 6, str(exc), slug=repo, code_key="github_unreachable")
+        return emit_failure(
+            args,
+            exc.exit_code,
+            str(exc),
+            slug=repo,
+            code_key=exc.code_key,
+        )
     emit_result(args, data, slug=repo, identity=False, truncated=data["incomplete"])
     return 0
 
@@ -3929,18 +3965,13 @@ def cmd_snapshot_publish(args: argparse.Namespace) -> int:
     # than the null block the connection-less envelope defaulted to.
     pre_fresh = _snapshot_freshness(store_db, repo)
     try:
-        result = snapshot_publish(store_db, args.target, args.publisher,
-                               expected_repo=repo)
+        result = snapshot_publish(
+            store_db, args.target, args.publisher, expected_repo=repo,
+            allow_revision_loss=args.allow_revision_loss,
+        )
     except SnapshotError as exc:
-        # The refusal's own exit code, honoured here as in cmd_snapshot_pull.
-        # The exit-1 raises are the per-attempt inspection refusal
-        # (dest_uninspectable: a stat/open fault on the destination or store
-        # path). Every publish-reachable raise -- including git_timeout,
-        # whose hint says to retry -- uses the default 2. That is a policy,
-        # not a claim about causes: dest_open can be a busy destination and
-        # dest_sidecar_stale's first leg is an uninspectable -wal, and
-        # git_timeout fires from the transport before the destination is
-        # inspected at all. So this is consistency, not a behaviour change.
+        # Publish reports a source_unreachable fetch failure even when another
+        # snapshot ref is readable. A guard refusal retains its own code.
         return _emit_snapshot_failure(
             args, exc.exit_code, exc.message, slug=repo, db_path=store_db,
             code_key=exc.code, hint=exc.hint, freshness=pre_fresh)
@@ -4234,10 +4265,10 @@ _ITEM_COLUMN_TYPES = {
     "item_type": {"type": ["string", "null"]},
     "labels_text": {"type": ["string", "null"]},
     "locked": {"type": ["boolean", "integer", "null"]},
-    "merge_commit": {"type": ["object", "null"]},
+    "merge_commit": {"type": ["string", "null"]},
     "merged_at": {"type": ["string", "null"]},
-    "merged_by": {"type": ["object", "null"]},
-    "milestone": {"type": ["object", "null"]},
+    "merged_by": {"type": ["string", "null"]},
+    "milestone": {"type": ["string", "null"]},
     "node_id": {"type": ["string", "null"]},
     "paths_text": {"type": ["string", "null"]},
     "reactions_total": {"type": ["integer", "null"]},
@@ -4273,14 +4304,31 @@ def _full_envelope_schema(command: str) -> dict:
         # data.items (typed rows: labels/assignees arrays of string,
         # linked_open_prs array of integer).
         row_props: dict = {}
-        for field in _TOOL_SHAPES["open_items"]["row_fields"]["items"]:
+        open_shape = _TOOL_SHAPES["open_items"]
+        for field in (
+            open_shape["row_fields"]["items"]
+            + open_shape["conditional_row_fields"]["items"]
+        ):
             if field == "number":
                 row_props[field] = {"type": "integer"}
             elif field in ("labels", "assignees"):
                 row_props[field] = {"type": "array", "items": {"type": "string"}}
-            elif field == "linked_open_prs":
+            elif field in ("linked_open_prs", "closes", "closes_keyword"):
                 row_props[field] = {"type": "array", "items": {"type": "integer"}}
-            elif field in ("author", "html_url", "updated_at"):
+            elif field == "draft":
+                row_props[field] = {"type": ["boolean", "null"]}
+            elif field == "latest_reviews":
+                row_props[field] = {"type": "array", "items": {
+                    "type": "object", "properties": {
+                        key: {"type": ["string", "null"]}
+                        for key in ("author", "state", "submitted_at")
+                    },
+                }}
+            elif field == "issue_status":
+                row_props[field] = copy.deepcopy(
+                    _TOOL_SHAPES["get_item"]["data"]["properties"]["issue_status"]
+                )
+            elif field in ("author", "html_url", "updated_at", "created_at"):
                 # PR #98 review P7: genuinely nullable columns (schema.sql
                 # leaves them without NOT NULL) — a ghost/legacy row with
                 # NULL identity fields must still validate.
@@ -4541,7 +4589,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Omit bot-authored comments and reviews (actors.is_bot=1),"
         " filtered in the query before omission counting; reports"
-        " bots_omitted (excluded comment+review rows)",
+        " bots_omitted (excluded live rows). Historical views also omit"
+        " deleted child text and report deleted_histories_omitted.",
     )
     sp.add_argument(
         "--history",
@@ -4553,7 +4602,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_of",
         default=None,
         metavar="T",
-        help="Reconstruct the item's text entities as of GitHub time T (ISO-8601)",
+        help="Reconstruct text and undo later dated closures and merges at T (ISO-8601)",
     )
     sp.set_defaults(func=cmd_item)
 
@@ -4896,6 +4945,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp_pub)
     sp_pub.add_argument("target", help="Target git repository (path or URL)")
     sp_pub.add_argument("--publisher", default=None, help="Publisher name recorded in the manifest")
+    sp_pub.add_argument(
+        "--allow-revision-loss", action="store_true",
+        help="Allow replacing more remote revisions or an invalid revision count",
+    )
     sp_pub.set_defaults(func=cmd_snapshot_publish)
     sp_pull = snap_sub.add_parser("pull", help="Verify and install a snapshot")
     add_common(sp_pull)

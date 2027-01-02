@@ -66,7 +66,7 @@ class RenameSchemaV14Tests(unittest.TestCase):
                 conn = connect(db_path)
                 try:
                     init_schema(conn)
-                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 15)
+                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 16)
                     legacy_file = conn.execute(
                         "SELECT path, previous_path, previous_path_retained FROM pr_files "
                         "WHERE repo=? AND number=500", (REPO,)

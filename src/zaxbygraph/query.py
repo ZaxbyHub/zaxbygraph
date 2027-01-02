@@ -7,11 +7,13 @@ import sqlite3
 import time
 import unicodedata
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from zaxbygraph import __version__, observations
 from zaxbygraph.db import CURRENT_USER_VERSION, _V7_USER_VERSION, _V8_USER_VERSION
+from zaxbygraph.open_prs import enrich_open_prs
 from zaxbygraph.repo import validate_slug
 from zaxbygraph.renames import Identity, Renames, has_file_observation_retained, has_previous_path, snapshot_read
 
@@ -1032,12 +1034,102 @@ def _item_edge_rows(
     ).fetchall()
 
 
+def _status_payload(raw: object) -> dict:
+    """Distinguish a reported null from an unavailable or malformed field."""
+    unknown = {"label": "not observed", "observed_at": "unknown"}
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else None
+    except (ValueError, RecursionError):
+        return unknown
+    if not isinstance(data, dict) or "status" not in data:
+        return unknown
+    status = data["status"]
+    if status is None:
+        return {"label": "no status", "observed_at": "unknown"}
+    if not isinstance(status, dict):
+        return unknown
+    name, category = status.get("name"), status.get("category")
+    if not all(isinstance(x, str) and x.strip() for x in (name, category)):
+        return unknown
+    return {"name": name, "category": category, "observed_at": "unknown"}
+
+
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection):
+    """Own a read transaction only when the caller has none."""
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if owned:
+            conn.rollback()
+
+
+def issue_statuses(conn: sqlite3.Connection, repo: str, numbers, *, item_row=None) -> dict[int, dict]:
+    """Current display data only. Never feed this projection into scoring."""
+    numbers = sorted(set(numbers))
+    if not numbers or conn.execute(
+        "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='asof_meta'"
+    ).fetchone():
+        return {}
+    with _read_snapshot(conn):
+        return _project_issue_statuses(conn, repo, numbers, item_row=item_row)
+
+
+def _project_issue_statuses(conn: sqlite3.Connection, repo: str, numbers, *, item_row=None) -> dict[int, dict]:
+    results = {}
+    if item_row is not None:
+        results[item_row["number"]] = _status_payload(item_row.get("raw_json"))
+    else:
+        # Some old inventories predate the stored raw payload. Project a
+        # missing status there without migrating or disturbing pagination.
+        columns = {c[0] for c in conn.execute("SELECT * FROM items LIMIT 0").description}
+        payload = "raw_json" if "raw_json" in columns else "NULL"
+        for start in range(0, len(numbers), 400):
+            batch = numbers[start:start + 400]
+            slots = ",".join("?" for _ in batch)
+            for number, raw in conn.execute(
+                f"SELECT number, {payload} FROM items WHERE repo = ? AND kind = 'issue'"
+                f" AND number IN ({slots})",
+                [repo, *batch],
+            ):
+                results[number] = _status_payload(raw)
+
+    # A successful item fetch dates the observation, not the status edit.
+    # Invalid times on the newest matching record stay unknown. Using the
+    # old record would incorrectly date the newer value.
+    wanted = {str(n): n for n, value in results.items() if value.get("label") != "not observed"}
+    if not wanted or not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fetch_log'"
+    ).fetchone():
+        return results
+    sql = (
+        "SELECT resource_id, fetched_at FROM fetch_log"
+        " WHERE repo = ? AND resource = 'item' AND http_status = 200 AND note IS NULL"
+    )
+    params = [repo]
+    # One reverse scan even for pages larger than the SQLite variable limit.
+    if len(wanted) <= 400:
+        sql += " AND resource_id IN (" + ",".join("?" for _ in wanted) + ")"
+        params.extend(wanted)
+    for resource_id, when in conn.execute(sql + " ORDER BY id DESC", params):
+        number = wanted.pop(resource_id, None)
+        if number is not None and isinstance(when, str) and _parse_instant_lenient(when) is not None:
+            results[number]["observed_at"] = when
+        if not wanted:
+            break
+    return results
+
+
 def item(
     conn: sqlite3.Connection,
     number: int,
     repo: str | None = None,
     *,
     exclude_bots: bool = False,
+    _include_status: bool = True,
 ) -> dict | None:
     repo = _fold_repo(repo)
     if exclude_bots:
@@ -1045,15 +1137,20 @@ def item(
         # exclude_bots on a pre-v12 store answers the same structured
         # bad_request as search/brief, never a misleading not_found.
         _require_bot_flags(conn)
-    if repo:
-        row = conn.execute(
-            "SELECT * FROM items WHERE repo = ? AND number = ?", (repo, number)
-        ).fetchone()
-    else:
-        row = conn.execute("SELECT * FROM items WHERE number = ?", (number,)).fetchone()
-    if row is None:
-        return None
-    rec = _row_to_dict(row)
+    with _read_snapshot(conn):
+        if repo:
+            row = conn.execute(
+                "SELECT * FROM items WHERE repo = ? AND number = ?", (repo, number)
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM items WHERE number = ?", (number,)).fetchone()
+        if row is None:
+            return None
+        rec = _row_to_dict(row)
+        if _include_status and rec["kind"] == "issue":
+            statuses = issue_statuses(conn, rec["repo"], [number], item_row=rec)
+            if number in statuses:
+                rec["issue_status"] = statuses[number]
     rec.pop("raw_json", None)
     r = rec["repo"]
     n = rec["number"]
@@ -1179,6 +1276,17 @@ _AS_OF_BASIS = {
         " validity starts at the latest revision's valid_to by sequence,"
         " else the entity's current-version timestamp"
     ),
+    "state": (
+        "Undo a closure or merge dated after T. A later reopen can erase"
+        " closed_at, so an item that was closed at T can appear open."
+        " Missing or invalid dates cannot establish a prior state."
+    ),
+    "current_fields": (
+        "Unversioned fields remain current, including labels, labels_text,"
+        " milestone, files, assignees, draft, locked, comment_count, updated_at,"
+        " reactions, and author metadata. State reason and merge metadata are"
+        " current unless cleared with a later close or merge."
+    ),
     "first_sighting": (
         "a store-recorded version is treated as valid from its GitHub"
         " current-version time; text first seen later than T is absent at T"
@@ -1266,6 +1374,60 @@ def _versioned_text(
     return None, {"version_source": None, "origin": "no_version"}
 
 
+def _item_revisions(
+    conn: sqlite3.Connection,
+    rec: dict,
+    *,
+    exclude_bots: bool,
+    at: datetime | None = None,
+    absent: list[dict] | None = None,
+) -> list[sqlite3.Row]:
+    """Filter historical children, preserving absence evidence without their text."""
+    repo, number = rec["repo"], rec["number"]
+    rows = _revision_rows(conn, repo, number)
+    if not exclude_bots:
+        return rows
+
+    # Revisions have no author. Only a child retained by item() can supply
+    # text. Comment IDs are scoped by kind, and reviews have a separate ID space.
+    visible = {("comment", c["github_id"], c["kind"]) for c in rec["comments"]}
+    visible.update(("review", rv["id"], None) for rv in rec["reviews"])
+    kept = []
+    withheld = defaultdict(list)
+    for row in rows:
+        key = (row["entity"], row["entity_id"], row["kind"])
+        if row["entity"] in ("comment", "review") and key not in visible:
+            withheld[key].append(row)
+        else:
+            kept.append(row)
+
+    # A filtered live bot is already counted by bots_omitted. Distinguish
+    # it from a deleted child using IDs alone, without reading excluded text.
+    if withheld:
+        for identity in conn.execute(
+            "SELECT 'comment', github_id, kind FROM comments WHERE repo = ? AND number = ?"
+            " UNION ALL SELECT 'review', id, NULL FROM reviews WHERE repo = ? AND number = ?",
+            (repo, number, repo, number),
+        ):
+            withheld.pop(tuple(identity), None)
+    omitted = 0
+    for (entity, entity_id, kind), versions in withheld.items():
+        if at is None or _matching_revision(versions, at) is not None:
+            omitted += 1
+        elif absent is not None:
+            # No version was valid at T. Preserve the same metadata as the
+            # unfiltered view without returning any deleted revision text.
+            absent.append({
+                "entity": entity, "entity_id": entity_id, "kind": kind,
+                "version": None, "origin": versions[-1]["origin"],
+            })
+    rec["deleted_histories_omitted"] = omitted
+    return kept
+
+
+# Both historical reads must see the same snapshot for retained authors,
+# their revisions and omission counts, even when sync commits between SELECTs.
+@snapshot_read
 def item_history(
     conn: sqlite3.Connection,
     number: int,
@@ -1278,7 +1440,7 @@ def item_history(
     sequence ordered by id. Pre-v8 stores read-degrade with an honest note;
     the plain (no-flag) item surface is untouched. `exclude_bots` (issue #71
     C6) carries into the underlying item fetch."""
-    rec = item(conn, number, repo=repo, exclude_bots=exclude_bots)
+    rec = item(conn, number, repo=repo, exclude_bots=exclude_bots, _include_status=False)
     if rec is None:
         return None
     user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -1297,11 +1459,12 @@ def item_history(
             "valid_from": row["valid_from"],
             "valid_to": row["valid_to"],
         }
-        for row in _revision_rows(conn, rec["repo"], rec["number"])
+        for row in _item_revisions(conn, rec, exclude_bots=exclude_bots)
     ]
     return rec
 
 
+@snapshot_read
 def item_as_of(
     conn: sqlite3.Connection,
     number: int,
@@ -1318,12 +1481,31 @@ def item_as_of(
     two time bases. Pre-v8 stores reconstruct from live rows only, with the
     same note as --history. `exclude_bots` (issue #71 C6) carries into the
     underlying item fetch."""
-    base = item(conn, number, repo=repo, exclude_bots=exclude_bots)
+    base = item(conn, number, repo=repo, exclude_bots=exclude_bots, _include_status=False)
     if base is None:
         return None
     rec: dict = {k: v for k, v in base.items() if k not in ("edges", "index_stale")}
     rec["as_of"] = at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rec["as_of_basis"] = dict(_AS_OF_BASIS)
+    # A later reopen can erase the earlier close. Only undo changes that
+    # have a usable date, even on stores that predate text revisions.
+    closed_at = rec.get("closed_at")
+    merged_at = rec.get("merged_at")
+    closed = _parse_instant_lenient(closed_at)
+    merged = _parse_instant_lenient(merged_at)
+    # The listing owns closed_at and the pull owns merged_at. They can
+    # describe different instants, so roll back each dated fact separately.
+    later_close = closed is not None and closed > at
+    later_merge = merged is not None and merged > at
+    if later_close or (closed_at is None and later_merge):
+        rec["closed_at"] = None
+        rec["state_reason"] = None
+        if merged_at is None or later_merge:
+            rec["state"] = "open"
+    if later_merge:
+        rec["merged_at"] = None
+        rec["merged_by"] = None
+        rec["merge_commit"] = None
     user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if user_version < _V8_USER_VERSION:
         rec["history_note"] = _HISTORY_NOTE
@@ -1332,13 +1514,15 @@ def item_as_of(
         return rec
     r = rec["repo"]
     n = rec["number"]
-    revisions = _revision_rows(conn, r, n)
+    absent: list[dict] = []
+    revisions = _item_revisions(
+        conn, rec, exclude_bots=exclude_bots, at=at, absent=absent,
+    )
     by_entity: dict = defaultdict(list)
     for row in revisions:
         key = (row["entity"], row["entity_id"], row["kind"])
         by_entity[key].append(row)
 
-    absent: list[dict] = []
     title_text, title_version = _versioned_text(
         by_entity[("item_title", None, None)], rec.get("title"),
         rec.get("updated_at") or rec.get("created_at"), at,
@@ -1539,6 +1723,7 @@ def related(
     budget_nodes = max(1, int(max_nodes))
     budget_bytes = max(1, int(max_bytes))
     seen_edges: list[dict] = []
+    edge_keys: set[tuple] = set()
     edges_bytes = 0
     frontier = [str(number)]
     visited = {str(number)}
@@ -1559,6 +1744,15 @@ def related(
             rows = _item_edge_rows(conn, repo, nid, source_available)
             for row in rows:
                 rec = _row_to_dict(row)
+                # An edge can be visited from both endpoints. Charge it only
+                # once, preserving direction and distinct provenance streams.
+                key = (
+                    rec["src_type"], rec["src_id"], rec["rel"],
+                    rec["dst_type"], rec["dst_id"], rec.get("source"),
+                )
+                if key in edge_keys:
+                    continue
+                edge_keys.add(key)
                 size = _serialized_size(rec)
                 if edges_bytes + size > budget_bytes:
                     truncated = True
@@ -1823,52 +2017,58 @@ def open_items(
         # LIMIT is not valid SQLite syntax.
         sql += " LIMIT -1 OFFSET ?"
         params.append(offset)
-    rows = [_row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
+    with _read_snapshot(conn):
+        rows = [_row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
 
-    # Row enrichment, batched per repo over the returned page only.
-    labels_by: dict[tuple[str, int], list[str]] = {}
-    assignees_by: dict[tuple[str, int], list[str]] = {}
-    linked_by: dict[tuple[str, int], list[int]] = {}
-    page: dict[tuple[str, int], dict] = {(r["repo"], r["number"]): r for r in rows}
-    by_repo: dict[str, list[int]] = {}
-    for row_repo, number in page:
-        by_repo.setdefault(row_repo, []).append(number)
-    # The enrichment tables are v7/v10 additions; reads never migrate, so a
-    # store several slots behind keeps the base listing with empty enrichment
-    # instead of failing the whole command (db.py's reads-never-migrate rule).
-    have_enrichment = conn.execute(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
-        " AND name IN ('assignees', 'item_signatures')"
-    ).fetchone()[0] >= 2
-    for row_repo, numbers in by_repo.items():
-        if not have_enrichment:
-            continue
-        for start in range(0, len(numbers), 400):
-            chunk = numbers[start : start + 400]
-            placeholders = ",".join("?" * len(chunk))
-            for lr in conn.execute(
-                "SELECT number, name FROM labels"
-                f" WHERE repo = ? AND number IN ({placeholders})"
-                " ORDER BY number, name",
-                [row_repo, *chunk],
-            ):
-                labels_by.setdefault((row_repo, lr["number"]), []).append(lr["name"])
-            for ar in conn.execute(
-                "SELECT number, login FROM assignees"
-                f" WHERE repo = ? AND number IN ({placeholders})"
-                " ORDER BY number, login",
-                [row_repo, *chunk],
-            ):
-                assignees_by.setdefault((row_repo, ar["number"]), []).append(
-                    ar["login"]
-                )
-        for number, prs in _linked_open_pr_numbers(conn, row_repo, numbers).items():
-            linked_by[(row_repo, number)] = prs
-    for key, row in page.items():
-        row["labels"] = labels_by.get(key, [])
-        row["assignees"] = assignees_by.get(key, [])
-        row["linked_open_prs"] = linked_by.get(key, [])
-    return rows
+        # Row enrichment, batched per repo over the returned page only.
+        labels_by: dict[tuple[str, int], list[str]] = {}
+        assignees_by: dict[tuple[str, int], list[str]] = {}
+        linked_by: dict[tuple[str, int], list[int]] = {}
+        page: dict[tuple[str, int], dict] = {(r["repo"], r["number"]): r for r in rows}
+        by_repo: dict[str, list[int]] = {}
+        for row_repo, number in page:
+            by_repo.setdefault(row_repo, []).append(number)
+        # The enrichment tables are v7/v10 additions; reads never migrate, so a
+        # store several slots behind keeps the base listing with empty enrichment
+        # instead of failing the whole command (db.py's reads-never-migrate rule).
+        have_enrichment = conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
+            " AND name IN ('assignees', 'item_signatures')"
+        ).fetchone()[0] >= 2
+        for row_repo, numbers in by_repo.items():
+            pr_rows = {n: page[row_repo, n] for n in numbers if page[row_repo, n]["kind"] == "pr"}
+            enrich_open_prs(conn, row_repo, pr_rows)
+            issue_numbers = [n for n in numbers if page[row_repo, n]["kind"] == "issue"]
+            for n, status in issue_statuses(conn, row_repo, issue_numbers).items():
+                page[row_repo, n]["issue_status"] = status
+            if not have_enrichment:
+                continue
+            for start in range(0, len(numbers), 400):
+                chunk = numbers[start : start + 400]
+                placeholders = ",".join("?" * len(chunk))
+                for lr in conn.execute(
+                    "SELECT number, name FROM labels"
+                    f" WHERE repo = ? AND number IN ({placeholders})"
+                    " ORDER BY number, name",
+                    [row_repo, *chunk],
+                ):
+                    labels_by.setdefault((row_repo, lr["number"]), []).append(lr["name"])
+                for ar in conn.execute(
+                    "SELECT number, login FROM assignees"
+                    f" WHERE repo = ? AND number IN ({placeholders})"
+                    " ORDER BY number, login",
+                    [row_repo, *chunk],
+                ):
+                    assignees_by.setdefault((row_repo, ar["number"]), []).append(
+                        ar["login"]
+                    )
+            for number, prs in _linked_open_pr_numbers(conn, row_repo, numbers).items():
+                linked_by[(row_repo, number)] = prs
+        for key, row in page.items():
+            row["labels"] = labels_by.get(key, [])
+            row["assignees"] = assignees_by.get(key, [])
+            row["linked_open_prs"] = linked_by.get(key, [])
+        return rows
 
 
 #: Relations the `path` BFS traverses. Every relation the extractors emit
@@ -2772,12 +2972,30 @@ def _require_item(conn: sqlite3.Connection, number: int, repo: str | None) -> No
         raise LookupError(f"item #{number} not found")
 
 
+def _collision_file_columns(conn: sqlite3.Connection) -> str:
+    """The two collision queries share the same pre-v15 read fallback."""
+    previous = "pf.previous_path" if has_previous_path(conn) else "NULL AS previous_path"
+    return f"pf.path, pf.status, {previous}"
+
+
+def _collision_paths(row: sqlite3.Row) -> tuple[tuple[str, ...], bool]:
+    """Return paths touched by this file and whether its rename origin is missing."""
+    path = row["path"]
+    if row["status"] != "renamed":
+        return (path,), False
+    previous = row["previous_path"]
+    if not isinstance(previous, str) or not previous.strip() or previous == path:
+        return (path,), True
+    return (path, previous), False
+
+
 def pr_overlap(conn: sqlite3.Connection, numbers, repo: str | None = None) -> dict:
     """Shared file paths for each unordered pair of the given items.
 
     One pair entry per i<j combination of the caller's number list, in the
     caller's order; "shared" is the sorted intersection of the two items'
-    pr_files paths ([] for disjoint pairs). Numbers naming no stored item
+    current and known former paths ([] for disjoint pairs). Missing rename
+    origins are counted once per PR file. Numbers naming no stored item
     raise LookupError; an existing issue simply contributes an empty file
     set."""
     numbers = [int(n) for n in numbers]
@@ -2786,25 +3004,29 @@ def pr_overlap(conn: sqlite3.Connection, numbers, repo: str | None = None) -> di
     numbers = list(dict.fromkeys(numbers))
     repo = _fold_repo(repo)
     paths: dict[int, set[str]] = {}
+    unknown_origins = 0
+    columns = _collision_file_columns(conn)
     for n in numbers:
-        if n in paths:
-            continue
         _require_item(conn, n, repo)
+        sql = f"SELECT {columns} FROM pr_files pf WHERE pf.number = ?"
+        params = (n,)
         if repo:
-            rows = conn.execute(
-                "SELECT path FROM pr_files WHERE repo = ? AND number = ?", (repo, n)
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT path FROM pr_files WHERE number = ?", (n,)
-            ).fetchall()
-        paths[n] = {r["path"] for r in rows}
+            sql += " AND pf.repo = ?"
+            params = (n, repo)
+        paths[n] = set()
+        for row in conn.execute(sql, params):
+            touched, unknown = _collision_paths(row)
+            paths[n].update(touched)
+            unknown_origins += unknown
     pairs = []
     for i in range(len(numbers)):
         for j in range(i + 1, len(numbers)):
             a, b = numbers[i], numbers[j]
             pairs.append({"a": a, "b": b, "shared": sorted(paths[a] & paths[b])})
-    return {"pairs": pairs}
+    result = {"pairs": pairs}
+    if unknown_origins:
+        result["unknown_rename_origins"] = unknown_origins
+    return result
 
 
 class UnknownFilePathError(Exception):

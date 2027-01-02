@@ -31,12 +31,39 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
 
 
 class ThreadReadError(Exception):
-    def __init__(self, message: str = "Could not read review threads from GitHub.") -> None:
+    def __init__(
+        self,
+        message: str = "Could not read review threads from GitHub.",
+        *,
+        code_key: str = "github_unreachable",
+        exit_code: int = 6,
+    ) -> None:
         super().__init__(message)
+        self.code_key = code_key
+        self.exit_code = exit_code
 
 
 class _ResponseTooLarge(ThreadReadError):
     pass
+
+
+def _find_gh_executable() -> str:
+    """Find gh in absolute, non-current-directory PATH entries."""
+    executable = "gh.exe" if os.name == "nt" else "gh"
+    current_directory = os.path.normcase(os.path.realpath(os.getcwd()))
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory or not os.path.isabs(directory):
+            continue
+        if os.name == "nt" and not os.path.splitdrive(directory)[0]:
+            continue
+        if os.path.normcase(os.path.realpath(directory)) == current_directory:
+            continue
+        candidate = os.path.join(directory, executable)
+        if os.path.isfile(candidate) and (
+            os.name == "nt" or os.access(candidate, os.X_OK)
+        ):
+            return candidate
+    raise FileNotFoundError("gh")
 
 
 def _pipe_reader(fd: int) -> Callable[[int], bytes]:
@@ -124,7 +151,7 @@ def _request_bytes(request: bytes, host: str, allowance: int, timeout: float) ->
             env = os.environ.copy()
             env["GH_HOST"] = host
             proc = subprocess.run(
-                ["gh", "api", "graphql", "--input", "-"],
+                [_find_gh_executable(), "api", "graphql", "--input", "-"],
                 input=request, stdout=writer, stderr=subprocess.DEVNULL,
                 timeout=timeout, env=env,
             )
@@ -132,7 +159,11 @@ def _request_bytes(request: bytes, host: str, allowance: int, timeout: float) ->
             done.set()
             worker.join()
     except FileNotFoundError:
-        raise ThreadReadError("GitHub CLI executable (gh) was not found") from None
+        raise ThreadReadError(
+            "GitHub CLI executable (gh) was not found",
+            code_key="gh_missing",
+            exit_code=1,
+        ) from None
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
         raise ThreadReadError() from None
     finally:
@@ -143,7 +174,11 @@ def _request_bytes(request: bytes, host: str, allowance: int, timeout: float) ->
     # An over-limit prefix may also come from a provider failure. Preserve
     # that failure instead of treating a truncated response as a size limit.
     if proc.returncode == 4:
-        raise ThreadReadError("GitHub CLI requires authentication for this host")
+        raise ThreadReadError(
+            "GitHub CLI requires authentication for this host",
+            code_key="gh_unauthenticated",
+            exit_code=1,
+        )
     if proc.returncode != 0:
         raise ThreadReadError()
     if len(output) > allowance:

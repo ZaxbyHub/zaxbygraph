@@ -1,0 +1,128 @@
+[
+  {
+    "id": 4931334425,
+    "verdict": "stale-anchor",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L1130",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L1854",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L990"
+    ],
+    "reason": "The cited per-cutoff cache is absent. Visibility projects replayed cases, and paired replay drops each prepared snapshot in a finally block. The full truth inventory still grows with the population. The scaling probe measures that separate cost."
+  },
+  {
+    "id": 4931334433,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L2552",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_feedback_r2.py#L278"
+    ],
+    "reason": "The case now assigns the collected disclosures once. The regression checks that both modes retain text_as_of_unknown."
+  },
+  {
+    "id": 4931334439,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_reconciliation_review_supp.py#L906",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_reconciliation_review_supp.py#L926",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_reconciliation_review_supp.py#L935"
+    ],
+    "reason": "The observed lock holds the first acquisition until the other worker signals an attempt. A finite wait exposes a missing contender."
+  },
+  {
+    "id": 4931334453,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_localize_prefilter_parity.py#L320",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_localize_prefilter_parity.py#L328"
+    ],
+    "reason": "The helper checks frame 2 for localize_files or _scan_candidate_items. When frame 2 is a generator expression, it checks frame 3 as the generator's parent for either name."
+  },
+  {
+    "id": 4933728353,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L1461",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L995",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_reconciliation_review_supp.py#L506"
+    ],
+    "reason": "Reconciliation requests bundle identities only in bundle mode. The triage regression checks that pair expansion never runs even when bundle truth exists."
+  },
+  {
+    "id": 4933728371,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L505",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L1371",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_feedback_temporal.py#L26"
+    ],
+    "reason": "Closing declarations follow endpoint visibility. Diagnostics check the declaration at creation time separately from timeline closures and the excluded fix PR."
+  },
+  {
+    "id": 4933728392,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L423",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_feedback_temporal.py#L94"
+    ],
+    "reason": "Snapshot construction parses timestamps before admitting discussion rows. The regression includes malformed comment and review dates."
+  },
+  {
+    "id": 4933728402,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/derive.py#L1821",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_feedback_temporal.py#L108"
+    ],
+    "reason": "Localization skips a discussion reference when the origin timestamp cannot be parsed and records the unresolved origin."
+  },
+  {
+    "id": 4933728412,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L1415",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_reconciliation_review_supp.py#L508"
+    ],
+    "reason": "The estimate subtracts undated fix PRs from triage and bundle only. The localization regression keeps eligible targets in its denominator."
+  },
+  {
+    "id": 4933728438,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L1826",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L1896",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_feedback_replay_round.py#L24"
+    ],
+    "reason": "Forward and reverse paired scoring now request the same capped ungated page. A targeted regression detects divergence on that page."
+  },
+  {
+    "id": 4933728453,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L1843",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_feedback_replay_round.py#L46"
+    ],
+    "reason": "Capture reads the effective affinity weights returned by triage. The regression compares the eligible targets for empty and default weights."
+  },
+  {
+    "id": 4933728470,
+    "verdict": "fixed-at-head",
+    "head_sha": "20295e95b00a084c06309a7d756436f36fcb7b76",
+    "evidence": [
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L2729",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/src/zaxbygraph/evaluate.py#L2744",
+      "https://github.com/ZaxbyHub/zaxbygraph/blob/20295e95b00a084c06309a7d756436f36fcb7b76/tests/test_eval_reconciliation_review_supp.py#L521"
+    ],
+    "reason": "Triage constructs the sample block before refusing an empty population, so the refusal retains sample size and shortfall diagnostics."
+  }
+]
